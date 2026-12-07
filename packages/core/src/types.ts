@@ -1,0 +1,39 @@
+import type { AssistantMessage, ImageContent, TextContent } from "@earendil-works/pi-ai";
+
+/** 信任域：内核据此过滤记忆、历史、工具和凭证。 */
+export type TrustDomain = { kind: "owner" | "group" | "visitor" | "persona"; id: string };
+
+/** 一条对话线的身份：哪个分身、哪段对话、属于哪个信任域。 */
+export type ThreadKey = { persona: string; thread: string; trust: TrustDomain };
+
+export type StopReason = "done" | "budget" | "max_steps" | "loop_detected" | "error" | "aborted";
+
+export type InboxSource = "owner" | "schedule" | "event" | "delegate" | "persona" | "approval";
+
+export type EventBody =
+  | { type: "inbox/received"; source: InboxSource; text: string; external: boolean; mode: "steer" | "followUp" }
+  /** 冻结的提示前缀；只在变化时写一条。 */
+  | { type: "context/snapshot"; systemPrompt: string; toolNames: string[] }
+  | { type: "turn/start" }
+  | { type: "turn/end"; stop: StopReason; error?: string }
+  | { type: "llm/request"; model: string; snapshotSeq: number; upToSeq: number }
+  | { type: "llm/response"; message: AssistantMessage }
+  | { type: "tool/call"; callId: string; name: string; args: unknown }
+  | { type: "tool/started"; callId: string }
+  | { type: "tool/result"; callId: string; name: string; content: (TextContent | ImageContent)[]; isError: boolean }
+  | { type: "budget/charged"; usd: number; inputTokens: number; outputTokens: number; model: string }
+  /** 系统注入给模型的话，例如打转提示。 */
+  | { type: "notice"; text: string }
+  /** 占位：后续块细化。 */
+  | {
+      type:
+        | "policy/decision"
+        | "approval/requested"
+        | "approval/answered"
+        | "memory/read"
+        | "memory/write"
+        | "context/compacted";
+      [k: string]: unknown;
+    };
+
+export type HarnessEvent = EventBody & ThreadKey & { seq: number; ts: string; turn?: number; step?: number };
