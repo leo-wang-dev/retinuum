@@ -1,0 +1,7 @@
+{"type":"turn/start","persona":"main","thread":"owner-dm","trust":{"kind":"owner","id":"leo"},"seq":1,"ts":"2026-12-07T01:00:00.000Z","turn":1}
+{"type":"inbox/received","source":"owner","text":"建个 hello.txt","external":false,"mode":"steer","persona":"main","thread":"owner-dm","trust":{"kind":"owner","id":"leo"},"seq":2,"ts":"2026-12-07T01:00:00.100Z","turn":1}
+{"type":"tool/call","callId":"c1","name":"write","args":{"path":"hello.txt","content":"hi"},"persona":"main","thread":"owner-dm","trust":{"kind":"owner","id":"leo"},"seq":3,"ts":"2026-12-07T01:00:01.000Z","turn":1,"step":1}
+{"type":"tool/started","callId":"c1","persona":"main","thread":"owner-dm","trust":{"kind":"owner","id":"leo"},"seq":4,"ts":"2026-12-07T01:00:01.010Z","turn":1,"step":1}
+{"type":"tool/result","callId":"c1","name":"write","content":[{"type":"text","text":"wrote 2 bytes"}],"isError":false,"persona":"main","thread":"owner-dm","trust":{"kind":"owner","id":"leo"},"seq":5,"ts":"2026-12-07T01:00:01.020Z","turn":1,"step":1}
+{"type":"turn/end","stop":"done","persona":"main","thread":"owner-dm","trust":{"kind":"owner","id":"leo"},"seq":6,"ts":"2026-12-07T01:00:02.000Z","turn":1}
+{"type":"turn/start","persona":"main","thread":"owner-dm","trust":{"kind":"owner","id":"leo"},"seq":7,"ts":"2026-12-07T01:05:00.000Z","turn":2}

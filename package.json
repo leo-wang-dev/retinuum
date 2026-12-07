@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc -p ."
+    "typecheck": "tsc -p .",
+    "rt-trace": "tsx packages/core/bin/trace.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
