@@ -22,7 +22,8 @@ export function projectContext(events: HarnessEvent[], upToSeq: number, tools: T
         messages.push({ role: "user", content: `[系统提示] ${e.text}`, timestamp });
         break;
       case "llm/response":
-        messages.push(e.message);
+        // 失败的回复（出错/中断）留在日志里供排查，但不进上下文
+        if (e.message.stopReason !== "error" && e.message.stopReason !== "aborted") messages.push(e.message);
         break;
       case "tool/result":
         messages.push({ role: "toolResult", toolCallId: e.callId, toolName: e.name, content: e.content, isError: e.isError, timestamp });

@@ -59,6 +59,16 @@ describe("projectContext", () => {
     expect(ctx.messages[0]).toMatchObject({ role: "user", content: "[系统提示] 你在原地打转" });
   });
 
+  it("skips failed model responses", async () => {
+    const log = await tempLog();
+    await log.append({ type: "context/snapshot", systemPrompt: "p", toolNames: [] });
+    await log.append({ type: "inbox/received", source: "owner", text: "hi", external: false, mode: "steer" });
+    await log.append({ type: "llm/response", message: fauxAssistantMessage([], { stopReason: "error", errorMessage: "500" }) });
+    await log.append({ type: "llm/response", message: fauxAssistantMessage([], { stopReason: "aborted" }) });
+    const ctx = projectContext(await log.readAll(), log.lastSeq(), []);
+    expect(ctx.messages.map((m) => m.role)).toEqual(["user"]);
+  });
+
   it("uses latest snapshot before upToSeq", async () => {
     const log = await tempLog();
     await log.append({ type: "context/snapshot", systemPrompt: "old", toolNames: [] });
