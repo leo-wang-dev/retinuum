@@ -1,0 +1,40 @@
+import type { Context, Message, Tool } from "@earendil-works/pi-ai";
+import type { HarnessEvent } from "@retinuum/core";
+
+/**
+ * 从日志投影出发给模型的上下文：只看 seq ≤ upToSeq 的事件。
+ * 系统提示取范围内最近一条 context/snapshot；消息的 timestamp 由事件 ts 得出，保证每次投影逐字一致。
+ */
+export function projectContext(events: HarnessEvent[], upToSeq: number, tools: Tool[]): Context {
+  let systemPrompt: string | undefined;
+  const messages: Message[] = [];
+  for (const e of events) {
+    if (e.seq > upToSeq) break;
+    const timestamp = Date.parse(e.ts);
+    switch (e.type) {
+      case "context/snapshot":
+        systemPrompt = e.systemPrompt;
+        break;
+      case "inbox/received":
+        messages.push({ role: "user", content: e.text, timestamp });
+        break;
+      case "notice":
+        messages.push({ role: "user", content: `[系统提示] ${e.text}`, timestamp });
+        break;
+      case "llm/response":
+        messages.push(e.message);
+        break;
+      case "tool/result":
+        messages.push({ role: "toolResult", toolCallId: e.callId, toolName: e.name, content: e.content, isError: e.isError, timestamp });
+        break;
+    }
+  }
+  return { systemPrompt, messages, tools };
+}
+
+/** 还原日志里某次 llm/request 当时发给模型的上下文。 */
+export function rebuildRequest(events: HarnessEvent[], requestSeq: number, tools: Tool[]): Context {
+  const req = events.find((e) => e.seq === requestSeq);
+  if (req?.type !== "llm/request") throw new Error(`seq ${requestSeq} is not an llm/request`);
+  return projectContext(events, req.upToSeq, tools);
+}
