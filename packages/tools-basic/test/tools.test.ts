@@ -1,0 +1,106 @@
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ThreadKey } from "@retinuum/core";
+import type { ToolContext } from "@retinuum/loop";
+import { beforeEach, describe, expect, it } from "vitest";
+import { basicTools, bash, edit, read, write } from "../src/index.ts";
+
+const key: ThreadKey = { persona: "main", thread: "t", trust: { kind: "owner", id: "leo" } };
+let ctx: ToolContext;
+
+beforeEach(async () => {
+  ctx = { cwd: await mkdtemp(join(tmpdir(), "retinuum-tools-")), signal: new AbortController().signal, key };
+});
+
+const text = (r: { content: { type: string; text?: string }[] }) => r.content.map((c) => c.text ?? "").join("");
+
+function alive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe("basic tools", () => {
+  it("declares idempotency", () => {
+    expect(Object.fromEntries(basicTools().map((t) => [t.tool.name, t.idempotent]))).toEqual({
+      read: true,
+      write: false,
+      edit: false,
+      bash: false,
+    });
+  });
+
+  it("write then read returns the same content (relative to cwd)", async () => {
+    const w = await write.execute({ path: "sub/a.txt", content: "line1\nline2\nline3" }, ctx);
+    expect(w.isError).toBeFalsy();
+    expect(await readFile(join(ctx.cwd, "sub/a.txt"), "utf8")).toBe("line1\nline2\nline3");
+    expect(text(await read.execute({ path: "sub/a.txt" }, ctx))).toBe("line1\nline2\nline3");
+  });
+
+  it("read honours offset and limit (1-based lines)", async () => {
+    await writeFile(join(ctx.cwd, "a.txt"), "l1\nl2\nl3\nl4");
+    expect(text(await read.execute({ path: "a.txt", offset: 2, limit: 2 }, ctx))).toBe("l2\nl3");
+  });
+
+  it("read of a missing file is an error result, not a throw", async () => {
+    expect((await read.execute({ path: "nope.txt" }, ctx)).isError).toBe(true);
+  });
+
+  it("edit replaces a unique match", async () => {
+    await writeFile(join(ctx.cwd, "a.txt"), "hello world");
+    const r = await edit.execute({ path: "a.txt", old_text: "world", new_text: "leo" }, ctx);
+    expect(r.isError).toBeFalsy();
+    expect(await readFile(join(ctx.cwd, "a.txt"), "utf8")).toBe("hello leo");
+  });
+
+  it("edit with non-unique old_text is an error and leaves the file unchanged", async () => {
+    await writeFile(join(ctx.cwd, "a.txt"), "ab ab");
+    const r = await edit.execute({ path: "a.txt", old_text: "ab", new_text: "x" }, ctx);
+    expect(r.isError).toBe(true);
+    expect(await readFile(join(ctx.cwd, "a.txt"), "utf8")).toBe("ab ab");
+  });
+
+  it("bash runs in cwd", async () => {
+    expect(text(await bash.execute({ command: "echo hi" }, ctx)).trim()).toBe("hi");
+    await writeFile(join(ctx.cwd, "marker"), "");
+    expect(text(await bash.execute({ command: "ls" }, ctx))).toContain("marker");
+  });
+
+  it("bash non-zero exit is an error with the exit code", async () => {
+    const r = await bash.execute({ command: "echo oops >&2; exit 3" }, ctx);
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("oops");
+    expect(text(r)).toContain("3");
+  });
+
+  it("bash timeout is an error and kills the whole process group", async () => {
+    const r = await bash.execute({ command: "sleep 30 & echo $! > child.pid; wait", timeout_ms: 300 }, ctx);
+    expect(r.isError).toBe(true);
+    expect(text(r)).toMatch(/timed out/i);
+    const childPid = Number(await readFile(join(ctx.cwd, "child.pid"), "utf8"));
+    await new Promise((res) => setTimeout(res, 100));
+    expect(alive(childPid)).toBe(false);
+  });
+
+  it("bash abort signal kills the process", async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 200);
+    const started = Date.now();
+    const r = await bash.execute({ command: "sleep 30" }, { ...ctx, signal: ac.signal });
+    expect(r.isError).toBe(true);
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
+  it("bash truncates huge output keeping head and tail", async () => {
+    const r = await bash.execute({ command: "echo START; head -c 100000 /dev/zero | tr '\\0' x; echo; echo END" }, ctx);
+    const out = text(r);
+    expect(out.length).toBeLessThan(31000);
+    expect(out).toContain("START");
+    expect(out).toContain("END");
+    expect(out).toMatch(/省略了 \d+ 个字符/);
+  });
+});
