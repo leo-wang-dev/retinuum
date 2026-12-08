@@ -21,7 +21,9 @@ export type SendOptions = { source?: InboxSource; mode?: "steer" | "followUp"; e
 export interface ThreadRunner {
   send(text: string, opts?: SendOptions): Promise<void>;
   subscribe(fn: (e: ThreadEvent) => void): () => void;
-  /** 等到队列清空、循环停下；返回最近一轮的停止原因。 */
+  /** 只停当前这一轮：掐断模型流、杀掉运行中的工具；排队的消息留到下次 send 再处理。 */
+  abort(): void;
+  /** 等到循环停下；返回最近一轮的停止原因。 */
   whenIdle(): Promise<StopReason | undefined>;
 }
 
@@ -36,7 +38,9 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   const toolMap = new Map(cfg.tools.map((t) => [t.tool.name, t]));
   const toolSpecs = cfg.tools.map((t) => t.tool);
   const listeners = new Set<(e: ThreadEvent) => void>();
-  const queue: Pending[] = [];
+  const steerQ: Pending[] = []; // 插话：下次调模型前进上下文
+  const followQ: Pending[] = []; // 排队：本轮结束后开新一轮
+  let ac: AbortController | undefined; // 当前这一轮的中断开关
   let running: Promise<void> | undefined;
   let lastStop: StopReason | undefined;
   let turn = Math.max(0, ...(await log.readAll()).map((e) => e.turn ?? 0));
@@ -79,13 +83,14 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     }
     await append({ type: "tool/call", callId: call.id, name: call.name, args: call.arguments, parsedArgs }, at);
 
+    if (!rejected && ac!.signal.aborted) rejected = fail("已中断，未执行。");
     let out: ToolOutput;
     if (rejected) {
       out = rejected;
     } else {
       await append({ type: "tool/started", callId: call.id }, at);
       try {
-        out = await def!.execute(parsedArgs, { cwd: cfg.cwd, signal: new AbortController().signal, key: log.key });
+        out = await def!.execute(parsedArgs, { cwd: cfg.cwd, signal: ac!.signal, key: log.key });
       } catch (err) {
         out = fail(errText(err));
       }
@@ -101,9 +106,15 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
 
     for (let step = 1; ; step++) {
       const at = { turn, step };
+      if (ac!.signal.aborted) {
+        await append({ type: "turn/end", stop: "aborted" }, { turn });
+        return "aborted";
+      }
+      for (const m of steerQ.splice(0)) await append({ type: "inbox/received", ...m }, at);
       const upToSeq = log.lastSeq();
       await append({ type: "llm/request", model: llm.modelId, snapshotSeq: snap, upToSeq }, at);
       const message = await llm.call(projectContext(await log.readAll(), upToSeq, toolSpecs), {
+        signal: ac!.signal,
         onDelta: (delta) => emit({ type: "delta", delta }),
       });
       await append({ type: "llm/response", message }, at);
@@ -125,27 +136,33 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   }
 
   async function drain() {
-    while (queue.length > 0) {
-      const next = queue.shift()!;
+    for (let next = steerQ.shift() ?? followQ.shift(); next; next = steerQ.shift() ?? followQ.shift()) {
+      ac = new AbortController();
       try {
         lastStop = await runTurn(next);
       } catch (err) {
         lastStop = "error";
         await append({ type: "turn/end", stop: "error", error: errText(err) }, { turn }).catch(() => {});
       }
+      if (lastStop === "aborted") break; // 主人叫停：排队的留着，等下一次 send
     }
+    ac = undefined;
     running = undefined;
     emit({ type: "idle" });
   }
 
   return {
     async send(text, opts = {}) {
-      queue.push({ text, source: opts.source ?? "owner", mode: opts.mode ?? "steer", external: opts.external ?? false });
+      const m: Pending = { text, source: opts.source ?? "owner", mode: opts.mode ?? "steer", external: opts.external ?? false };
+      (m.mode === "steer" ? steerQ : followQ).push(m);
       running ??= drain();
     },
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
+    },
+    abort() {
+      ac?.abort();
     },
     async whenIdle() {
       while (running) await running;
