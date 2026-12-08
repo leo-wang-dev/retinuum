@@ -1,7 +1,7 @@
 import type { HarnessEvent } from "@retinuum/core";
 
 export interface Limits {
-  /** 每轮最多几步（一步 = 一次模型调用 + 它的工具）。后台任务由 inbox 块传更小的值。 */
+  /** 每轮最多几步（一步 = 一次模型调用 + 它的工具）。前台默认不限；后台运行由 inbox 块传入上限。 */
   maxSteps: number;
   /** 同一调用连续出现到这个次数，提醒一次。 */
   repeatWarn: number;
@@ -9,7 +9,7 @@ export interface Limits {
   repeatStop: number;
 }
 
-export const defaultLimits: Limits = { maxSteps: 200, repeatWarn: 3, repeatStop: 20 };
+export const defaultLimits: Limits = { maxSteps: Infinity, repeatWarn: 3, repeatStop: 20 };
 
 export interface BudgetSource {
   dailyUsd: number;
