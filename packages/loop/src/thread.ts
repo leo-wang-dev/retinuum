@@ -1,5 +1,6 @@
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import type { EventBody, EventLog, HarnessEvent, InboxSource, LlmClient, LlmDelta, StopReason } from "@retinuum/core";
+import { defaultLimits, repeatCount, spentToday, type BudgetSource, type Limits } from "./gates.ts";
 import { projectContext } from "./project.ts";
 import type { ToolDefinition, ToolOutput } from "./tool.ts";
 
@@ -9,6 +10,8 @@ export interface ThreadConfig {
   tools: ToolDefinition[];
   systemPrompt: string;
   cwd: string;
+  limits?: Partial<Limits>;
+  budget?: BudgetSource;
 }
 
 export type ThreadEvent =
@@ -29,12 +32,15 @@ export interface ThreadRunner {
 
 type Pending = { text: string; source: InboxSource; mode: "steer" | "followUp"; external: boolean };
 type At = { turn: number; step?: number };
+/** 一批工具调用的共享状态：叫停后剩下的调用不再执行；提醒等整批结果写完再发。 */
+type Batch = { halt?: StopReason; notices: string[] };
 
 const fail = (text: string): ToolOutput => ({ content: [{ type: "text", text }], isError: true });
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   const { log, llm } = cfg;
+  const limits: Limits = { ...defaultLimits, ...cfg.limits };
   const toolMap = new Map(cfg.tools.map((t) => [t.tool.name, t]));
   const toolSpecs = cfg.tools.map((t) => t.tool);
   const listeners = new Set<(e: ThreadEvent) => void>();
@@ -66,11 +72,18 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   }
 
   /** 先校验（无副作用），再写 tool/call；真要执行时写 tool/started；最后写 tool/result。没执行的调用不会有 started。 */
-  async function runCall(call: ToolCall, at: At, truncated: boolean) {
+  async function runCall(call: ToolCall, at: At, truncated: boolean, batch: Batch) {
     const def = toolMap.get(call.name);
     let parsedArgs: unknown;
     let rejected: ToolOutput | undefined;
-    if (truncated) {
+    const repeats = repeatCount(await log.readAll(), call.name, call.arguments) + 1;
+    if (!batch.halt && ac!.signal.aborted) batch.halt = "aborted";
+    if (batch.halt) {
+      rejected = fail(batch.halt === "aborted" ? "已中断，未执行。" : "本轮已停止，未执行。");
+    } else if (repeats >= limits.repeatStop) {
+      batch.halt = "loop_detected";
+      rejected = fail(`已连续 ${repeats} 次用相同参数调用 ${call.name}，判定为原地打转，本轮停止。`);
+    } else if (truncated) {
       rejected = fail("回复因长度上限被截断，这个工具调用的参数可能不完整，未执行。请缩短内容后重试。");
     } else if (!def) {
       rejected = fail(`未知工具 ${call.name}。可用工具：${[...toolMap.keys()].join(", ")}`);
@@ -83,7 +96,8 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     }
     await append({ type: "tool/call", callId: call.id, name: call.name, args: call.arguments, parsedArgs }, at);
 
-    if (!rejected && ac!.signal.aborted) rejected = fail("已中断，未执行。");
+    if (repeats === limits.repeatWarn)
+      batch.notices.push(`你已连续 ${repeats} 次用相同参数调用 ${call.name}，重复调用不会得到不同结果。换个思路，或停下来说明卡在哪里。`);
     let out: ToolOutput;
     if (rejected) {
       out = rejected;
@@ -106,11 +120,9 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
 
     for (let step = 1; ; step++) {
       const at = { turn, step };
-      if (ac!.signal.aborted) {
-        await append({ type: "turn/end", stop: "aborted" }, { turn });
-        return "aborted";
-      }
+      if (ac!.signal.aborted) return end("aborted");
       for (const m of steerQ.splice(0)) await append({ type: "inbox/received", ...m }, at);
+      if (cfg.budget && spentToday(await log.readAll(), cfg.budget.timezone, new Date()) >= cfg.budget.dailyUsd) return end("budget");
       const upToSeq = log.lastSeq();
       await append({ type: "llm/request", model: llm.modelId, snapshotSeq: snap, upToSeq }, at);
       const message = await llm.call(projectContext(await log.readAll(), upToSeq, toolSpecs), {
@@ -121,17 +133,20 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       const u = message.usage;
       await append({ type: "budget/charged", usd: u.cost.total, inputTokens: u.input, outputTokens: u.output, model: llm.modelId }, at);
 
-      if (message.stopReason === "error" || message.stopReason === "aborted") {
-        const stop = message.stopReason;
-        await append({ type: "turn/end", stop, error: message.errorMessage }, { turn });
-        return stop;
-      }
+      if (message.stopReason === "error" || message.stopReason === "aborted") return end(message.stopReason, message.errorMessage);
       const calls = message.content.filter((c): c is ToolCall => c.type === "toolCall");
-      if (calls.length === 0) {
-        await append({ type: "turn/end", stop: "done" }, { turn });
-        return "done";
-      }
-      for (const call of calls) await runCall(call, at, message.stopReason === "length");
+      if (calls.length === 0) return end("done");
+
+      const batch: Batch = { notices: [] };
+      for (const call of calls) await runCall(call, at, message.stopReason === "length", batch);
+      for (const text of batch.notices) await append({ type: "notice", text }, at);
+      if (batch.halt) return end(batch.halt);
+      if (step >= limits.maxSteps) return end("max_steps");
+    }
+
+    async function end(stop: StopReason, error?: string): Promise<StopReason> {
+      await append(error === undefined ? { type: "turn/end", stop } : { type: "turn/end", stop, error }, { turn });
+      return stop;
     }
   }
 

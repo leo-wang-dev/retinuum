@@ -47,3 +47,14 @@ export async function harness(tools: ToolDefinition[] = [echoTool, boomTool], pa
 export async function types(log: EventLog) {
   return (await log.readAll()).map((e) => e.type);
 }
+
+/** faux 不算钱；测试里给每次调用记上固定花费。 */
+export function withCost(llm: import("@retinuum/core").LlmClient, usd: number): import("@retinuum/core").LlmClient {
+  return {
+    modelId: llm.modelId,
+    async call(ctx, opts) {
+      const m = await llm.call(ctx, opts);
+      return { ...m, usage: { ...m.usage, cost: { ...m.usage.cost, total: usd } } };
+    },
+  };
+}
