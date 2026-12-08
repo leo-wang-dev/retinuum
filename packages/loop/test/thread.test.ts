@@ -1,5 +1,6 @@
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import type { HarnessEvent } from "@retinuum/core";
+import { num as num_, obj } from "@earendil-works/pi-schema";
 import { describe, expect, it } from "vitest";
 import { createThread, type ThreadEvent, type ToolDefinition } from "../src/index.ts";
 import { echoTool, harness, types } from "./helpers.ts";
@@ -132,6 +133,28 @@ describe("thread loop", () => {
     expect(r!.isError).toBe(true);
     expect(JSON.stringify(r!.content)).toContain("echo");
     expect(JSON.stringify(r!.content)).toContain("boom");
+  });
+
+  it("tool/call records raw and coerced args", async () => {
+    const { faux, log, cfg } = await harness();
+    const num: ToolDefinition<{ n: number }> = {
+      tool: { name: "num", description: "n", parameters: obj({ n: num_() }) },
+      idempotent: true,
+      async execute({ n }) {
+        return { content: [{ type: "text", text: String(n + 1) }] };
+      },
+    };
+    cfg.tools = [num];
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("num", { n: "41" }, { id: "c1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("ok"),
+    ]);
+    const thread = await createThread(cfg);
+    await thread.send("go");
+    await thread.whenIdle();
+    const events = await log.readAll();
+    expect(events.find((e) => e.type === "tool/call")).toMatchObject({ args: { n: "41" }, parsedArgs: { n: 41 } });
+    expect(JSON.stringify(events.find((e) => e.type === "tool/result"))).toContain('"42"');
   });
 
   it("invalid arguments become an error result", async () => {

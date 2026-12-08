@@ -61,33 +61,36 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     return (await append({ type: "context/snapshot", systemPrompt: cfg.systemPrompt, toolNames }, at)).seq;
   }
 
-  /** 先写 tool/call；真要执行时再写 tool/started；最后写 tool/result。没执行的调用不会有 started。 */
+  /** 先校验（无副作用），再写 tool/call；真要执行时写 tool/started；最后写 tool/result。没执行的调用不会有 started。 */
   async function runCall(call: ToolCall, at: At, truncated: boolean) {
-    await append({ type: "tool/call", callId: call.id, name: call.name, args: call.arguments }, at);
     const def = toolMap.get(call.name);
-    let out: ToolOutput;
+    let parsedArgs: unknown;
+    let rejected: ToolOutput | undefined;
     if (truncated) {
-      out = fail("回复因长度上限被截断，这个工具调用的参数可能不完整，未执行。请缩短内容后重试。");
+      rejected = fail("回复因长度上限被截断，这个工具调用的参数可能不完整，未执行。请缩短内容后重试。");
     } else if (!def) {
-      out = fail(`未知工具 ${call.name}。可用工具：${[...toolMap.keys()].join(", ")}`);
+      rejected = fail(`未知工具 ${call.name}。可用工具：${[...toolMap.keys()].join(", ")}`);
     } else {
-      let args: unknown;
       try {
-        args = validateToolArguments(def.tool, call);
+        parsedArgs = validateToolArguments(def.tool, call);
       } catch (err) {
-        args = undefined;
-        out = fail(`参数不合法：${errText(err)}`);
-      }
-      if (args !== undefined) {
-        await append({ type: "tool/started", callId: call.id }, at);
-        try {
-          out = await def.execute(args, { cwd: cfg.cwd, signal: new AbortController().signal, key: log.key });
-        } catch (err) {
-          out = fail(errText(err));
-        }
+        rejected = fail(`参数不合法：${errText(err)}`);
       }
     }
-    await append({ type: "tool/result", callId: call.id, name: call.name, content: out!.content, isError: out!.isError ?? false }, at);
+    await append({ type: "tool/call", callId: call.id, name: call.name, args: call.arguments, parsedArgs }, at);
+
+    let out: ToolOutput;
+    if (rejected) {
+      out = rejected;
+    } else {
+      await append({ type: "tool/started", callId: call.id }, at);
+      try {
+        out = await def!.execute(parsedArgs, { cwd: cfg.cwd, signal: new AbortController().signal, key: log.key });
+      } catch (err) {
+        out = fail(errText(err));
+      }
+    }
+    await append({ type: "tool/result", callId: call.id, name: call.name, content: out.content, isError: out.isError ?? false }, at);
   }
 
   async function runTurn(first: Pending): Promise<StopReason> {

@@ -18,7 +18,8 @@ export type EventBody =
   | { type: "turn/end"; stop: StopReason; error?: string }
   | { type: "llm/request"; model: string; snapshotSeq: number; upToSeq: number }
   | { type: "llm/response"; message: AssistantMessage }
-  | { type: "tool/call"; callId: string; name: string; args: unknown }
+  /** args：模型给的原文；parsedArgs：校验并转换后实际用于执行的参数（未执行的调用没有）。 */
+  | { type: "tool/call"; callId: string; name: string; args: unknown; parsedArgs?: unknown }
   | { type: "tool/started"; callId: string }
   | { type: "tool/result"; callId: string; name: string; content: (TextContent | ImageContent)[]; isError: boolean }
   | { type: "budget/charged"; usd: number; inputTokens: number; outputTokens: number; model: string }
