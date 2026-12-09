@@ -27,8 +27,8 @@
 - 续跑时遇到"有 `tool/started` 但没有 `tool/result`"的调用：
   - 工具声明了 `idempotent: true` 的，重新执行；
   - 否则补写一条 `isError: true` 的结果，文本固定为：`执行被中断，结果未知，请自行确认后再决定是否重试。`
+- 上下文压缩按设计文档 5.2.1 做（12-09 定，原计划放第 4 块，提前到本块 Task 9–11）。触发阈值 = min(窗口 × 0.5, 150000)，尾部保留 20000 token，可配置。
 - 本块**不做**以下内容（会在后续块实现，但本块要先把事件类型定义好）：
-  - 压缩 `context/compacted` → 第 4 块
   - 后台运行时文字不自动发出 → 第 2 块 inbox
   - 跨对话线按分身汇总预算 → 第 5 块
   - policy 和沙箱 → 第 3、6 块
@@ -61,9 +61,13 @@ retinuum/
     gates.ts         预算、步数、打转检测
     thread.ts        ThreadRunner：循环本体，包括插话、排队、中断
     resume.ts        续跑：扫描日志，补齐未完成的操作
+    tokens.ts        token 估算（中文按字计）
+    compact.ts       清理旧工具输出、摘要检查点、兜底记录
+    history.ts       history_read 工具：按编号读本线日志原文
     index.ts
   packages/tools-basic/src/{read,write,edit,bash,index}.ts
   apps/chat/src/main.ts        终端里和一个分身对话的演示程序
+  apps/compact-eval/src/main.ts 压缩评测（真实模型，不进单元测试）
 ```
 
 ---
@@ -333,7 +337,76 @@ type ResumePlan =
 - [ ] **Step 4：** 运行测试，确认 PASS。
 - [ ] **Step 5：** 提交。
 
-### Task 9：终端对话演示 + 真机冒烟测试
+### Task 9：token 计量 + 清理旧工具输出 + history_read
+
+**Files：** Create `packages/loop/src/tokens.ts`、`packages/loop/src/history.ts`、`packages/loop/src/compact.ts`；Modify `core/types.ts`、`core/llm.ts`、`project.ts`、`thread.ts`；Test `packages/loop/test/tokens.test.ts`、`packages/loop/test/clear.test.ts`
+
+**Interfaces：**
+- `types.ts`：新增事件 `{ type: "context/cleared"; seqs: number[] }`；`context/compacted` 定为 `{ summary: string; firstKeptSeq: number; tokensBefore: number; model: string; fallback: boolean }`；`StopReason` 加 `"context_full"`。
+- `LlmClient` 加 `contextWindow: number`、`maxOutput: number`（取自 pi-ai `Model.contextWindow`、`maxTokens`）。
+- `estimateTokens(text: string): number`：CJK（含全角标点）每字 1，其余每 4 字符 1，向上取整。
+- `contextTokens(events, upToSeq): number`：最近一条成功 `llm/response` 的 `usage`（input + output + cacheRead + cacheWrite）加之后事件文本的估算；没有回复时全部估算。
+- `Limits` 加 `compaction: { ratio: 0.5; cap: 150000; keepTailTokens: 20000; clearMinChars: 2000; clearAtLeastTokens: 10000 }`，`threshold(llm) = min(contextWindow × ratio, cap, contextWindow − maxOutput)`。
+- `planClear(events, keepFromSeq, opts): number[]`：保留区之前、内容长于 `clearMinChars`、尚未清理的 `tool/result` 的 seq；总量不足 `clearAtLeastTokens` 返回 `[]`。
+- 投影：被清理的 `tool/result` 内容换成 `[旧工具输出已清除，原文见事件 #<seq>，需要时用 history_read 取回]`，保持 `toolCallId` 不变。
+- `historyReadTool(log): ToolDefinition`：参数 `{ seq: int, count?: int(默认 1，最大 20) }`，只读本线日志，返回 `formatEvent` 加完整内容；idempotent。
+
+- [ ] **Step 1：写失败测试**
+  - `estimates Chinese by character`：`estimateTokens("你好世界")===4`，`estimateTokens("abcdefgh")===2`。
+  - `uses last usage plus estimate of newer events`
+  - `clears old large tool results when over threshold`：小窗口 faux 模型，造几次大工具结果，越过阈值后日志出现 `context/cleared`，下一次请求里旧结果是占位文本，尾部的结果原样。
+  - `rebuild still matches after clearing`：`rebuildRequest` 与 faux 捕获的上下文一致。
+  - `skips clearing below clearAtLeastTokens`
+  - `history_read returns original text of cleared result`
+- [ ] **Step 2：** 运行，确认失败。
+- [ ] **Step 3：实现。** 在 runTurn 每次 `llm/request` 之前检查；只清理一次就重算，回到阈值 0.8 以下则不进入 Task 10 的摘要。
+- [ ] **Step 4：** 运行，确认 PASS；全量测试和 typecheck 通过。
+- [ ] **Step 5：** 提交。
+
+### Task 10：摘要检查点
+
+**Files：** Modify `compact.ts`、`project.ts`、`thread.ts`；Test `packages/loop/test/compact.test.ts`
+
+**Interfaces：**
+- `pickCut(events, keepTailTokens): number`：返回 firstKeptSeq，落在某个 `turn/start` 或 `inbox/received` 上，保证不拆开 `tool/call` 和它的 `tool/result`；尾部不足一轮时保留整个最后一轮。
+- `SUMMARY_SECTIONS`：九个标题，文本固定为：`## 当前目标`、`## 主人的规矩和偏好`、`## 已完成`、`## 进行中和下一步`、`## 关键决定`、`## 错误和修法`、`## 未回应的请求`、`## 精确标识`、`## 承诺`。
+- `checkSummary(text, events): string | null`：缺标题或引用了不存在的 `#seq` 返回原因，否则 null。
+- `fallbackSummary(events, fromSeq, toSeq): string`：不调模型；含工具调用清单（名字、截短参数、`#seq`）和最后一条助手回复。
+- `redact(text): string`：遮掉 `sk-…`、`AKIA…`、`Bearer …`、`-----BEGIN … KEY-----` 块。
+- 摘要请求：当前投影上下文 + 末尾一条 user 指令（含九节要求；已有摘要时要求增量更新）。回复带工具调用、出错或质检不过就重试一次，再不行用 `fallbackSummary`，`fallback: true`。
+- 投影：最新 `context/compacted` 之后，消息 = 一条 user 消息（前言 + 摘要 + 代码附上的主人原话）+ firstKeptSeq 起的原文。前言固定为：`以下是之前对话的摘要，仅作参考，只回应最新的消息。需要细节用 history_read 按编号取原文。`
+- 主人原话：上一个检查点以来所有 `inbox/received`（主人来源）原文，超过 20000 token 时保留最新的。
+- `ThreadConfig.beforeCompact?: (span: { fromSeq: number; toSeq: number }) => Promise<void>`，超时 10 秒，异常和超时都记 notice 后继续。
+- 超长错误：`isContextOverflow(msg, contextWindow)` 为真时压缩并重试该步一次。
+- 防死循环：压缩后仍超阈值，或两次压缩之间没有新的成功回复，以 `context_full` 结束本轮。
+
+- [ ] **Step 1：写失败测试**
+  - `cut never splits a tool call from its result`
+  - `compacts when over threshold and projects summary + tail`
+  - `owner messages are quoted verbatim by code`：faux 摘要里故意不提主人原话，投影里仍有。
+  - `second compaction updates the previous summary`：第二次摘要请求的上下文里含第一份摘要。
+  - `bad summary retried then falls back`：两次都缺标题 → `fallback: true`，对话继续。
+  - `overflow error triggers compaction and one retry`
+  - `thrash guard ends turn with context_full`
+  - `beforeCompact receives the span; a throwing hook does not block`
+  - `secrets are redacted from summary`
+  - `rebuild matches after compaction`
+- [ ] **Step 2：** 运行，确认失败。
+- [ ] **Step 3：实现。**
+- [ ] **Step 4：** 运行，确认 PASS；全量测试和 typecheck 通过。
+- [ ] **Step 5：** 提交。
+
+### Task 11：压缩评测
+
+**Files：** Create `apps/compact-eval/src/main.ts`、`apps/compact-eval/package.json`、`apps/compact-eval/fixtures/*.jsonl`
+
+**Interfaces：** 用法 `pnpm compact-eval --model <provider/id>`。读取埋好事实的长对话日志（路径、数字、单号、主人原话、承诺、一个失败过的做法），强制压缩一次，然后逐题提问；判分 = 答案包含期望字符串，或模型调用了 history_read 取到对应 seq。输出每题对错和总分，结果追加到 `docs/insights.md`。
+
+- [ ] **Step 1：** 造两份夹具（中文为主），每份至少 10 个埋点。
+- [ ] **Step 2：** 实现评测程序，用真实模型跑一次，记录分数和失分原因。
+- [ ] **Step 3：** 提交。
+
+### Task 12：终端对话演示 + 真机冒烟测试
 
 **Files：** Create `apps/chat/src/main.ts`、`apps/chat/package.json`
 
