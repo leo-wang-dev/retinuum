@@ -1,7 +1,8 @@
-import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
+import { validateToolArguments, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
 import type { EventBody, EventLog, HarnessEvent, InboxSource, LlmClient, LlmDelta, StopReason } from "@retinuum/core";
 import { defaultLimits, repeatCount, spentToday, type BudgetSource, type Limits } from "./gates.ts";
 import { projectContext } from "./project.ts";
+import { INTERRUPTED_TEXT, planResume, type ResumePlan } from "./resume.ts";
 import type { ToolDefinition, ToolOutput } from "./tool.ts";
 
 export interface ThreadConfig {
@@ -71,12 +72,15 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     return (await append({ type: "context/snapshot", systemPrompt: cfg.systemPrompt, toolNames }, at)).seq;
   }
 
-  /** 先校验（无副作用），再写 tool/call；真要执行时写 tool/started；最后写 tool/result。没执行的调用不会有 started。 */
-  async function runCall(call: ToolCall, at: At, truncated: boolean, batch: Batch) {
+  /**
+   * 先校验（无副作用），再写 tool/call；真要执行时写 tool/started；最后写 tool/result。没执行的调用不会有 started。
+   * logged：续跑时这条 tool/call 已经在日志里，不再重写，打转计数也不再加一。
+   */
+  async function runCall(call: ToolCall, at: At, truncated: boolean, batch: Batch, logged = false) {
     const def = toolMap.get(call.name);
     let parsedArgs: unknown;
     let rejected: ToolOutput | undefined;
-    const repeats = repeatCount(await log.readAll(), call.name, call.arguments) + 1;
+    const repeats = repeatCount(await log.readAll(), call.name, call.arguments) + (logged ? 0 : 1);
     if (!batch.halt && ac!.signal.aborted) batch.halt = "aborted";
     if (batch.halt) {
       rejected = fail(batch.halt === "aborted" ? "已中断，未执行。" : "本轮已停止，未执行。");
@@ -94,7 +98,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
         rejected = fail(`参数不合法：${errText(err)}`);
       }
     }
-    await append({ type: "tool/call", callId: call.id, name: call.name, args: call.arguments, parsedArgs }, at);
+    if (!logged) await append({ type: "tool/call", callId: call.id, name: call.name, args: call.arguments, parsedArgs }, at);
 
     if (repeats === limits.repeatWarn)
       batch.notices.push(`你已连续 ${repeats} 次用相同参数调用 ${call.name}，重复调用不会得到不同结果。换个思路，或停下来说明卡在哪里。`);
@@ -112,13 +116,34 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     await append({ type: "tool/result", callId: call.id, name: call.name, content: out.content, isError: out.isError ?? false }, at);
   }
 
-  async function runTurn(first: Pending): Promise<StopReason> {
-    turn++;
-    await append({ type: "inbox/received", ...first }, { turn });
-    await append({ type: "turn/start" }, { turn });
-    const snap = await snapshotSeq({ turn });
+  /** 跑完一条回复里的工具调用；返回本轮该停的原因（没有则继续下一步）。resume：续跑时已有结果的跳过、中断的补结果。 */
+  async function runBatch(
+    message: AssistantMessage,
+    at: Required<At>,
+    resume?: { done: Set<string>; interrupted: Set<string>; logged: Set<string> },
+  ): Promise<StopReason | undefined> {
+    const calls = message.content.filter((c): c is ToolCall => c.type === "toolCall");
+    const batch: Batch = { notices: [] };
+    for (const call of calls) {
+      if (resume?.done.has(call.id)) continue;
+      if (resume?.interrupted.has(call.id)) {
+        await append({ type: "tool/result", callId: call.id, name: call.name, content: fail(INTERRUPTED_TEXT).content, isError: true }, at);
+        continue;
+      }
+      await runCall(call, at, message.stopReason === "length", batch, resume?.logged.has(call.id) ?? false);
+    }
+    for (const text of batch.notices) await append({ type: "notice", text }, at);
+    return batch.halt ?? (at.step >= limits.maxSteps ? "max_steps" : undefined);
+  }
 
-    for (let step = 1; ; step++) {
+  async function end(stop: StopReason, error?: string): Promise<StopReason> {
+    await append(error === undefined ? { type: "turn/end", stop } : { type: "turn/end", stop, error }, { turn });
+    return stop;
+  }
+
+  /** 从第 from 步开始转，直到本轮结束。 */
+  async function steps(from: number, snap: number): Promise<StopReason> {
+    for (let step = from; ; step++) {
       const at = { turn, step };
       if (ac!.signal.aborted) return end("aborted");
       for (const m of steerQ.splice(0)) await append({ type: "inbox/received", ...m }, at);
@@ -134,37 +159,61 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       await append({ type: "budget/charged", usd: u.cost.total, inputTokens: u.input, outputTokens: u.output, model: llm.modelId }, at);
 
       if (message.stopReason === "error" || message.stopReason === "aborted") return end(message.stopReason, message.errorMessage);
-      const calls = message.content.filter((c): c is ToolCall => c.type === "toolCall");
-      if (calls.length === 0) return end("done");
-
-      const batch: Batch = { notices: [] };
-      for (const call of calls) await runCall(call, at, message.stopReason === "length", batch);
-      for (const text of batch.notices) await append({ type: "notice", text }, at);
-      if (batch.halt) return end(batch.halt);
-      if (step >= limits.maxSteps) return end("max_steps");
-    }
-
-    async function end(stop: StopReason, error?: string): Promise<StopReason> {
-      await append(error === undefined ? { type: "turn/end", stop } : { type: "turn/end", stop, error }, { turn });
-      return stop;
+      if (!message.content.some((c) => c.type === "toolCall")) return end("done");
+      const halt = await runBatch(message, at);
+      if (halt) return end(halt);
     }
   }
 
-  async function drain() {
-    for (let next = steerQ.shift() ?? followQ.shift(); next; next = steerQ.shift() ?? followQ.shift()) {
-      ac = new AbortController();
-      try {
-        lastStop = await runTurn(next);
-      } catch (err) {
-        lastStop = "error";
-        await append({ type: "turn/end", stop: "error", error: errText(err) }, { turn }).catch(() => {});
-      }
-      if (lastStop === "aborted") break; // 主人叫停：排队的留着，等下一次 send
+  async function runTurn(first: Pending): Promise<StopReason> {
+    turn++;
+    await append({ type: "inbox/received", ...first }, { turn });
+    await append({ type: "turn/start" }, { turn });
+    return steps(1, await snapshotSeq({ turn }));
+  }
+
+  /** 进程重启后，把上次没跑完的那一轮接着跑完。 */
+  async function resumeTurn(plan: Exclude<ResumePlan, { kind: "clean" }>): Promise<StopReason> {
+    const snap = await snapshotSeq({ turn });
+    if (plan.kind === "end") return end(plan.stop, plan.error);
+    if (plan.kind === "retry-llm") return steps(plan.step, snap);
+    if (plan.kind === "continue") return steps(plan.step + 1, snap);
+    const inStep = (await log.readAll()).filter((e) => e.turn === plan.turn && e.step === plan.step);
+    const res = inStep.findLast((e) => e.type === "llm/response");
+    if (res?.type !== "llm/response") throw new Error("resume: llm/response missing");
+    const ids = (type: string) => new Set(inStep.flatMap((e) => (e.type === type && "callId" in e && typeof e.callId === "string" ? [e.callId] : [])));
+    const at = { turn, step: plan.step };
+    const halt = await runBatch(res.message, at, { done: ids("tool/result"), interrupted: new Set(plan.interrupted), logged: ids("tool/call") });
+    return halt ? end(halt) : steps(plan.step + 1, snap);
+  }
+
+  /** 跑一轮；异常也记成 turn/end。 */
+  async function guarded(run: () => Promise<StopReason>): Promise<StopReason> {
+    ac = new AbortController();
+    try {
+      lastStop = await run();
+    } catch (err) {
+      lastStop = "error";
+      await append({ type: "turn/end", stop: "error", error: errText(err) }, { turn }).catch(() => {});
+    }
+    return lastStop;
+  }
+
+  async function drain(resume?: Exclude<ResumePlan, { kind: "clean" }>) {
+    let stop = resume ? await guarded(() => resumeTurn(resume)) : undefined;
+    while (stop !== "aborted") {
+      // 主人叫停：排队的留着，等下一次 send
+      const next = steerQ.shift() ?? followQ.shift();
+      if (!next) break;
+      stop = await guarded(() => runTurn(next));
     }
     ac = undefined;
     running = undefined;
     emit({ type: "idle" });
   }
+
+  const plan = planResume(await log.readAll(), (name) => toolMap.get(name)?.idempotent ?? false);
+  if (plan.kind !== "clean") running = drain(plan);
 
   return {
     async send(text, opts = {}) {
