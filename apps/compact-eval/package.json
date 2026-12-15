@@ -1,0 +1,11 @@
+{
+  "name": "@retinuum/compact-eval",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@earendil-works/pi-ai": "1.8.0",
+    "@retinuum/core": "workspace:*",
+    "@retinuum/loop": "workspace:*"
+  }
+}
