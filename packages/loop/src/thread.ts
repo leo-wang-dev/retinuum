@@ -1,6 +1,17 @@
-import { validateToolArguments, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
+import { isContextOverflow, validateToolArguments, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
 import type { EventBody, EventLog, HarnessEvent, InboxSource, LlmClient, LlmDelta, StopReason } from "@retinuum/core";
-import { planClear, tailStart, threshold, type CompactionLimits } from "./compact.ts";
+import {
+  assistantText,
+  checkSummary,
+  fallbackSummary,
+  pickCut,
+  planClear,
+  redact,
+  summaryRequest,
+  tailStart,
+  threshold,
+  type CompactionLimits,
+} from "./compact.ts";
 import { historyReadTool } from "./history.ts";
 import { contextTokens } from "./tokens.ts";
 import { defaultLimits, repeatCount, spentToday, type BudgetSource, type Limits } from "./gates.ts";
@@ -16,7 +27,11 @@ export interface ThreadConfig {
   cwd: string;
   limits?: Partial<Omit<Limits, "compaction">> & { compaction?: Partial<CompactionLimits> };
   budget?: BudgetSource;
+  /** 写摘要前，把即将被摘要的那一段交给记忆模块（如 claude-mem）。超时或出错只记日志，不阻塞压缩。 */
+  beforeCompact?: (span: { fromSeq: number; toSeq: number }) => Promise<void>;
 }
+
+const HOOK_TIMEOUT_MS = 10_000;
 
 export type ThreadEvent =
   | { type: "delta"; delta: LlmDelta } // 只推送，不落盘
@@ -146,22 +161,90 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     return stop;
   }
 
-  /** 压缩第 1 层：超过阈值时，把保留区之前的大块旧工具输出换成占位（只追加 context/cleared，日志不改）。 */
-  async function maybeClear(at: At) {
+  const tokensNow = async () => contextTokens(await log.readAll(), log.lastSeq(), toolSpecs);
+
+  /** 记一次模型调用的花费。 */
+  const charge = (m: AssistantMessage, at: At) =>
+    append({ type: "budget/charged", usd: m.usage.cost.total, inputTokens: m.usage.input, outputTokens: m.usage.output, model: llm.modelId }, at);
+
+  /**
+   * 压缩（设计文档 5.2.1），每次调模型前执行。返回 false 表示压不下来，本轮应以 context_full 结束。
+   * 第 1 层清理旧工具输出；仍在阈值 80% 以上再写摘要。
+   */
+  async function maybeCompact(at: At): Promise<boolean> {
+    const c = limits.compaction;
+    const th = threshold(llm, c);
+    if ((await tokensNow()) < th) return true;
     const all = await log.readAll();
-    if (contextTokens(all, log.lastSeq(), toolSpecs) < threshold(llm, limits.compaction)) return;
-    const seqs = planClear(all, tailStart(all, limits.compaction.keepTailTokens), limits.compaction);
+    const seqs = planClear(all, tailStart(all, c.keepTailTokens), c);
     if (seqs.length) await append({ type: "context/cleared", seqs }, at);
+    if ((await tokensNow()) < th * 0.8) return true;
+    // 防死循环：上次压缩之后还没有过一次成功回复，又满了
+    const after = await log.readAll();
+    const prev = after.findLast((e) => e.type === "context/compacted");
+    if (prev && !after.some((e) => e.seq > prev.seq && e.type === "llm/response" && e.message.stopReason !== "error" && e.message.stopReason !== "aborted"))
+      return false;
+    if (!(await compact(at))) return false;
+    return (await tokensNow()) < th;
+  }
+
+  /** 压缩第 2、3 层：交给记忆，然后写摘要检查点。没有可以摘要的内容返回 false。 */
+  async function compact(at: At): Promise<boolean> {
+    const all = await log.readAll();
+    const prev = all.findLast((e) => e.type === "context/compacted");
+    const prevSummary = prev?.type === "context/compacted" ? prev.summary : undefined;
+    const fromSeq = prev?.type === "context/compacted" ? prev.firstKeptSeq : (all[0]?.seq ?? 0);
+    const firstKeptSeq = pickCut(all, limits.compaction.keepTailTokens);
+    if (firstKeptSeq <= fromSeq) return false;
+    const span = { fromSeq, toSeq: firstKeptSeq - 1 };
+
+    if (cfg.beforeCompact) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          cfg.beforeCompact(span),
+          new Promise((_, reject) => (timer = setTimeout(() => reject(new Error("记忆钩子超时")), HOOK_TIMEOUT_MS))),
+        ]);
+      } catch (err) {
+        await append({ type: "memory/write", ok: false, ...span, error: errText(err) }, at);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const tokensBefore = await tokensNow();
+    let summary: string | undefined;
+    for (let attempt = 0; attempt < 2 && summary === undefined; attempt++) {
+      const m = await llm.call(summaryRequest(all, span, prevSummary, cfg.systemPrompt), { signal: ac!.signal });
+      await charge(m, at);
+      if (m.stopReason === "aborted") break;
+      if (m.stopReason === "error" || m.content.some((c) => c.type === "toolCall")) continue;
+      const text = assistantText(m);
+      if (checkSummary(text, all) === null) summary = text;
+    }
+    await append(
+      {
+        type: "context/compacted",
+        summary: redact(summary ?? fallbackSummary(all, span, prevSummary)),
+        firstKeptSeq,
+        tokensBefore,
+        model: llm.modelId,
+        fallback: summary === undefined,
+      },
+      at,
+    );
+    return true;
   }
 
   /** 从第 from 步开始转，直到本轮结束。 */
   async function steps(from: number, snap: number): Promise<StopReason> {
+    let overflowRetried = false; // 每步最多因"上下文超长"压缩重试一次
     for (let step = from; ; step++) {
       const at = { turn, step };
       if (ac!.signal.aborted) return end("aborted");
       for (const m of steerQ.splice(0)) await append({ type: "inbox/received", ...m }, at);
       if (cfg.budget && spentToday(await log.readAll(), cfg.budget.timezone, new Date()) >= cfg.budget.dailyUsd) return end("budget");
-      await maybeClear(at);
+      if (!(await maybeCompact(at))) return end("context_full");
       const upToSeq = log.lastSeq();
       await append({ type: "llm/request", model: llm.modelId, snapshotSeq: snap, upToSeq }, at);
       const message = await llm.call(projectContext(await log.readAll(), upToSeq, toolSpecs), {
@@ -169,8 +252,15 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
         onDelta: (delta) => emit({ type: "delta", delta }),
       });
       await append({ type: "llm/response", message }, at);
-      const u = message.usage;
-      await append({ type: "budget/charged", usd: u.cost.total, inputTokens: u.input, outputTokens: u.output, model: llm.modelId }, at);
+      await charge(message, at);
+
+      if ((message.stopReason === "error" || message.stopReason === "length") && isContextOverflow(message, llm.contextWindow)) {
+        if (overflowRetried || !(await compact(at))) return end("context_full");
+        overflowRetried = true;
+        step--; // 压缩后重试同一步
+        continue;
+      }
+      overflowRetried = false;
 
       if (message.stopReason === "error" || message.stopReason === "aborted") return end(message.stopReason, message.errorMessage);
       if (!message.content.some((c) => c.type === "toolCall")) return end("done");

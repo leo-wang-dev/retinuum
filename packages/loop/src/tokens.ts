@@ -1,16 +1,9 @@
 import type { Message, Tool } from "@earendil-works/pi-ai";
 import type { HarnessEvent } from "@retinuum/core";
+import { IMAGE_TOKENS, estimateTokens } from "./estimate.ts";
 import { projectContext } from "./project.ts";
 
-/** 中日韩文字和全角标点：大约一字一个 token。 */
-const CJK = /[　-〿぀-ヿ㐀-䶿一-鿿가-힯＀-￯]/g;
-const IMAGE_TOKENS = 1200;
-
-/** CJK 每字 1，其余每 4 个字符 1，向上取整。 */
-export function estimateTokens(text: string): number {
-  const cjk = text.match(CJK)?.length ?? 0;
-  return cjk + Math.ceil((text.length - cjk) / 4);
-}
+export { estimateTokens };
 
 function messageTokens(m: Message): number {
   if (typeof m.content === "string") return estimateTokens(m.content);

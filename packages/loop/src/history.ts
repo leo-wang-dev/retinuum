@@ -4,7 +4,7 @@ import type { ToolDefinition } from "./tool.ts";
 
 const params = obj({ seq: int({ description: "事件编号，例如占位文本或摘要里的 #1234" }), count: opt(int({ description: "连续读几条，默认 1，最多 20" })) });
 
-function fullText(e: HarnessEvent): string {
+export function fullText(e: HarnessEvent): string {
   switch (e.type) {
     case "inbox/received":
     case "notice":
