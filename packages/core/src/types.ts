@@ -6,7 +6,7 @@ export type TrustDomain = { kind: "owner" | "group" | "visitor" | "persona"; id:
 /** 一条对话线的身份：哪个分身、哪段对话、属于哪个信任域。 */
 export type ThreadKey = { persona: string; thread: string; trust: TrustDomain };
 
-export type StopReason = "done" | "budget" | "max_steps" | "loop_detected" | "error" | "aborted";
+export type StopReason = "done" | "budget" | "max_steps" | "loop_detected" | "error" | "aborted" | "context_full";
 
 export type InboxSource = "owner" | "schedule" | "event" | "delegate" | "persona" | "approval";
 
@@ -25,6 +25,10 @@ export type EventBody =
   | { type: "budget/charged"; usd: number; inputTokens: number; outputTokens: number; model: string }
   /** 系统注入给模型的话，例如打转提示。 */
   | { type: "notice"; text: string }
+  /** 压缩第 1 层：这些 tool/result 在之后的投影里换成占位文本（日志本身不改）。 */
+  | { type: "context/cleared"; seqs: number[] }
+  /** 压缩第 3 层：之后的投影 = 前缀 → 摘要 → firstKeptSeq 起的原文。 */
+  | { type: "context/compacted"; summary: string; firstKeptSeq: number; tokensBefore: number; model: string; fallback: boolean }
   /** 占位：后续块细化。 */
   | {
       type:
@@ -32,8 +36,7 @@ export type EventBody =
         | "approval/requested"
         | "approval/answered"
         | "memory/read"
-        | "memory/write"
-        | "context/compacted";
+        | "memory/write";
       [k: string]: unknown;
     };
 

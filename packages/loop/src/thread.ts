@@ -1,5 +1,8 @@
 import { validateToolArguments, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
 import type { EventBody, EventLog, HarnessEvent, InboxSource, LlmClient, LlmDelta, StopReason } from "@retinuum/core";
+import { planClear, tailStart, threshold, type CompactionLimits } from "./compact.ts";
+import { historyReadTool } from "./history.ts";
+import { contextTokens } from "./tokens.ts";
 import { defaultLimits, repeatCount, spentToday, type BudgetSource, type Limits } from "./gates.ts";
 import { projectContext } from "./project.ts";
 import { INTERRUPTED_TEXT, planResume, type ResumePlan } from "./resume.ts";
@@ -11,7 +14,7 @@ export interface ThreadConfig {
   tools: ToolDefinition[];
   systemPrompt: string;
   cwd: string;
-  limits?: Partial<Limits>;
+  limits?: Partial<Omit<Limits, "compaction">> & { compaction?: Partial<CompactionLimits> };
   budget?: BudgetSource;
 }
 
@@ -41,9 +44,11 @@ const errText = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   const { log, llm } = cfg;
-  const limits: Limits = { ...defaultLimits, ...cfg.limits };
-  const toolMap = new Map(cfg.tools.map((t) => [t.tool.name, t]));
-  const toolSpecs = cfg.tools.map((t) => t.tool);
+  const limits: Limits = { ...defaultLimits, ...cfg.limits, compaction: { ...defaultLimits.compaction, ...cfg.limits?.compaction } };
+  // history_read 总是在：清理和摘要的占位文本都指望它取回原文
+  const tools = cfg.tools.some((t) => t.tool.name === "history_read") ? cfg.tools : [...cfg.tools, historyReadTool(log) as ToolDefinition];
+  const toolMap = new Map(tools.map((t) => [t.tool.name, t]));
+  const toolSpecs = tools.map((t) => t.tool);
   const listeners = new Set<(e: ThreadEvent) => void>();
   const steerQ: Pending[] = []; // 插话：下次调模型前进上下文
   const followQ: Pending[] = []; // 排队：本轮结束后开新一轮
@@ -141,6 +146,14 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     return stop;
   }
 
+  /** 压缩第 1 层：超过阈值时，把保留区之前的大块旧工具输出换成占位（只追加 context/cleared，日志不改）。 */
+  async function maybeClear(at: At) {
+    const all = await log.readAll();
+    if (contextTokens(all, log.lastSeq(), toolSpecs) < threshold(llm, limits.compaction)) return;
+    const seqs = planClear(all, tailStart(all, limits.compaction.keepTailTokens), limits.compaction);
+    if (seqs.length) await append({ type: "context/cleared", seqs }, at);
+  }
+
   /** 从第 from 步开始转，直到本轮结束。 */
   async function steps(from: number, snap: number): Promise<StopReason> {
     for (let step = from; ; step++) {
@@ -148,6 +161,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       if (ac!.signal.aborted) return end("aborted");
       for (const m of steerQ.splice(0)) await append({ type: "inbox/received", ...m }, at);
       if (cfg.budget && spentToday(await log.readAll(), cfg.budget.timezone, new Date()) >= cfg.budget.dailyUsd) return end("budget");
+      await maybeClear(at);
       const upToSeq = log.lastSeq();
       await append({ type: "llm/request", model: llm.modelId, snapshotSeq: snap, upToSeq }, at);
       const message = await llm.call(projectContext(await log.readAll(), upToSeq, toolSpecs), {

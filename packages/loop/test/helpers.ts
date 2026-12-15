@@ -29,8 +29,12 @@ export async function tempLogPath() {
 }
 
 /** faux 模型 + 临时日志 + 默认配置；返回可覆盖的 cfg。 */
-export async function harness(tools: ToolDefinition[] = [echoTool, boomTool], path?: string) {
-  const faux = fauxProvider();
+export async function harness(
+  tools: ToolDefinition[] = [echoTool, boomTool],
+  path?: string,
+  fauxOptions?: Parameters<typeof fauxProvider>[0],
+) {
+  const faux = fauxProvider(fauxOptions);
   const models = createModels();
   models.setProvider(faux.provider);
   const log: EventLog = await openJsonlEventLog(path ?? (await tempLogPath()), key);
@@ -52,6 +56,8 @@ export async function types(log: EventLog) {
 export function withCost(llm: import("@retinuum/core").LlmClient, usd: number): import("@retinuum/core").LlmClient {
   return {
     modelId: llm.modelId,
+    contextWindow: llm.contextWindow,
+    maxOutput: llm.maxOutput,
     async call(ctx, opts) {
       const m = await llm.call(ctx, opts);
       return { ...m, usage: { ...m.usage, cost: { ...m.usage.cost, total: usd } } };

@@ -45,6 +45,10 @@ function summary(e: HarnessEvent): string {
       return clip(e.text);
     case "context/snapshot":
       return `tools=[${e.toolNames.join(",")}] prompt=${e.systemPrompt.length}ch`;
+    case "context/cleared":
+      return `cleared ${e.seqs.length} results`;
+    case "context/compacted":
+      return `keep from #${e.firstKeptSeq} before=${e.tokensBefore}${e.fallback ? " FALLBACK" : ""} ${clip(e.summary)}`;
     default:
       return "";
   }

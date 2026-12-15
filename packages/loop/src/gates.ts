@@ -1,4 +1,5 @@
 import type { HarnessEvent } from "@retinuum/core";
+import { defaultCompaction, type CompactionLimits } from "./compact.ts";
 
 export interface Limits {
   /** 每轮最多几步（一步 = 一次模型调用 + 它的工具）。前台默认不限；后台运行由 inbox 块传入上限。 */
@@ -7,9 +8,11 @@ export interface Limits {
   repeatWarn: number;
   /** 同一调用连续出现到这个次数，不执行并停下。 */
   repeatStop: number;
+  /** 上下文压缩（设计文档 5.2.1）。 */
+  compaction: CompactionLimits;
 }
 
-export const defaultLimits: Limits = { maxSteps: Infinity, repeatWarn: 3, repeatStop: 20 };
+export const defaultLimits: Limits = { maxSteps: Infinity, repeatWarn: 3, repeatStop: 20, compaction: defaultCompaction };
 
 export interface BudgetSource {
   dailyUsd: number;
