@@ -1,0 +1,11 @@
+{
+  "name": "@retinuum/chat",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@retinuum/core": "workspace:*",
+    "@retinuum/loop": "workspace:*",
+    "@retinuum/tools-basic": "workspace:*"
+  }
+}

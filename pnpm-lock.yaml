@@ -21,6 +21,18 @@ importers:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@22.20.7)(tsx@4.23.15)
 
+  apps/chat:
+    dependencies:
+      '@retinuum/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@retinuum/loop':
+        specifier: workspace:*
+        version: link:../../packages/loop
+      '@retinuum/tools-basic':
+        specifier: workspace:*
+        version: link:../../packages/tools-basic
+
   apps/compact-eval:
     dependencies:
       '@earendil-works/pi-ai':

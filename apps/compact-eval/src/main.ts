@@ -7,10 +7,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { createModels, createProvider, envApiKeyAuth, type Model, type Models } from "@earendil-works/pi-ai";
-import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import { createLlmClient } from "@retinuum/core";
+import { createLlmClient, loadModels, resolveModel } from "@retinuum/core";
 import { loadFixtures, renderReport, runFixture, type Report } from "./eval.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
@@ -21,17 +18,16 @@ const { values } = parseArgs({
     out: { type: "string" },
   },
 });
-if (!values.model?.includes("/")) {
-  console.error("用法：pnpm compact-eval --model <provider/id>，例如 anthropic/claude-sonnet-4-5");
+if (!values.model) {
+  console.error("用法：pnpm compact-eval --model <provider/id>，例如 bailian/deepseek-v4-pro");
   process.exit(2);
 }
-const [provider, ...rest] = values.model.split("/");
-const models = createModels();
-for (const p of builtinProviders()) models.setProvider(p);
-models.setProvider(bailianProvider(models));
-const model = models.getModel(provider!, rest.join("/"));
-if (!model) {
-  console.error(`找不到模型 ${values.model}。${provider} 下可用：${models.getModels(provider).map((m) => m.id).join(", ") || "（没有这个服务商）"}`);
+const models = loadModels();
+let model;
+try {
+  model = resolveModel(models, values.model);
+} catch (err) {
+  console.error((err as Error).message);
   process.exit(2);
 }
 
@@ -50,16 +46,3 @@ await mkdir(dirname(out), { recursive: true });
 await writeFile(out, md);
 console.log(md);
 console.error(`报告：${out}\n日志：${work}`);
-
-/** 阿里云百炼（OpenAI 兼容）上的 DeepSeek 模型。 */
-function bailianProvider(m: Models) {
-  const baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1";
-  return createProvider({
-    id: "bailian",
-    name: "阿里云百炼",
-    baseUrl,
-    auth: { apiKey: envApiKeyAuth("Bailian API key", ["DASHSCOPE_API_KEY"]) },
-    models: m.getModels("deepseek").map((x): Model<"openai-completions"> => ({ ...(x as Model<"openai-completions">), provider: "bailian", baseUrl })),
-    api: openAICompletionsApi(),
-  });
-}
