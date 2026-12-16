@@ -1,5 +1,5 @@
 /**
- * 终端里和一个分身对话：pnpm chat --log ./data/owner.jsonl [--model bailian/deepseek-v4-pro]
+ * 终端里和一个分身对话：pnpm chat --log ./data/owner.jsonl [--model bailian/deepseek-v4.1-flash]
  * 模型也可用环境变量 RETINUUM_MODEL 指定；API key 从环境变量读（百炼用 DASHSCOPE_API_KEY）。
  * 普通一行 = 插话（steer）；">>" 开头 = 排队（followUp）；Ctrl+C 一次中断本轮，两秒内连按两次退出。
  * 进程被杀后用同一个 --log 重启，会先把上次没跑完的一轮跑完。
@@ -15,7 +15,7 @@ import { basicTools } from "@retinuum/tools-basic";
 const { values } = parseArgs({
   options: {
     log: { type: "string", default: "./data/owner.jsonl" },
-    model: { type: "string", default: process.env.RETINUUM_MODEL ?? "bailian/deepseek-v4-pro" },
+    model: { type: "string", default: process.env.RETINUUM_MODEL ?? "bailian/deepseek-v4.1-flash" },
   },
 });
 

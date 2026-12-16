@@ -3,6 +3,8 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 
 const BAILIAN_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+/** pi-ai 目录里的名字 → 百炼上的名字（不同的才列）。 */
+const BAILIAN_IDS: Record<string, string> = { "deepseek-flash": "deepseek-v4.1-flash" };
 
 /** 阿里云百炼（OpenAI 兼容）：目前只挂 DeepSeek 系列，沿用 pi-ai 内置的模型定义，换成百炼地址；key 读 DASHSCOPE_API_KEY。 */
 function bailianProvider(m: Models) {
@@ -11,7 +13,12 @@ function bailianProvider(m: Models) {
     name: "阿里云百炼",
     baseUrl: BAILIAN_URL,
     auth: { apiKey: envApiKeyAuth("Bailian API key", ["DASHSCOPE_API_KEY"]) },
-    models: m.getModels("deepseek").map((x): Model<"openai-completions"> => ({ ...(x as Model<"openai-completions">), provider: "bailian", baseUrl: BAILIAN_URL })),
+    models: m.getModels("deepseek").map((x): Model<"openai-completions"> => ({
+      ...(x as Model<"openai-completions">),
+      id: BAILIAN_IDS[x.id] ?? x.id,
+      provider: "bailian",
+      baseUrl: BAILIAN_URL,
+    })),
     api: openAICompletionsApi(),
   });
 }

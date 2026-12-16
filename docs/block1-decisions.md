@@ -92,7 +92,7 @@
 | 决定 | 为什么 | 错了的代价 |
 |---|---|---|
 | "加载服务商、按 provider/id 选模型"挪到 core（`loadModels` / `resolveModel`），聊天和评测共用，百炼也在里面 | 两处都要用，不重复写 | 无 |
-| 聊天程序默认模型 `bailian/deepseek-v4-pro`，可用 `--model` 或 `RETINUUM_MODEL` 改 | 主人现在用的就是百炼 | 无 |
+| 聊天程序默认模型 `bailian/deepseek-v4.1-flash`（**主人定** 12-16：用 v4 flash），可用 `--model` 或 `RETINUUM_MODEL` 改；pi-ai 目录里叫 `deepseek-flash`，百炼上叫 `deepseek-v4.1-flash`，做了名字映射 | 主人用百炼；flash 便宜、够用 | 无 |
 | 输入用管道喂进来时，输入结束后等这一轮跑完再退出 | 方便脚本化冒烟测试 | 无 |
 | 启动时如果发现上次有一轮没跑完，先打印一行提示 | 主人能看出它在续跑，不是在胡说 | 无 |
 | 冒烟测试用的模型 key 只放在当次命令的环境变量里，没写进任何文件 | 密钥不进仓库 | 无 |
