@@ -2,7 +2,7 @@ import { fauxAssistantMessage, fauxToolCall, normalizeContext, type Context } fr
 import { int, obj } from "@earendil-works/pi-schema";
 import type { HarnessEvent } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
-import { createThread, historyReadTool, planClear, rebuildRequest, type ToolDefinition } from "../src/index.ts";
+import { createThread, historyReadTool, historySearchTool, planClear, rebuildRequest, type ToolDefinition } from "../src/index.ts";
 import { harness } from "./helpers.ts";
 
 /** 每次返回 2000 个字符（约 500 token）的大工具。 */
@@ -57,7 +57,7 @@ describe("tool result clearing", () => {
 
   it("rebuild still matches after clearing", async () => {
     const { events, sent, tools } = await run(6);
-    const specs = [...tools.map((t) => t.tool), historyReadTool(null as never).tool].filter(
+    const specs = [...tools.map((t) => t.tool), historyReadTool(null as never).tool, historySearchTool(null as never).tool].filter(
       (t, i, a) => a.findIndex((x) => x.name === t.name) === i,
     );
     const reqs = events.filter((e) => e.type === "llm/request");

@@ -19,6 +19,10 @@ const clip = (s: string, n = 80) => {
 
 function summary(e: HarnessEvent): string {
   switch (e.type) {
+    case "approval/requested":
+      return `${e.callId} ${e.name} ${clip(e.reason)}`;
+    case "approval/answered":
+      return `${e.callId} ${e.choice}`;
     case "inbox/queued":
       return `${e.source}/${e.mode}${e.msgId ? ` id=${e.msgId}` : ""} ${clip(e.text)}`;
     case "inbox/received":

@@ -8,6 +8,7 @@ import {
   checkSummary,
   createThread,
   historyReadTool,
+  historySearchTool,
   pickCut,
   rebuildRequest,
   redact,
@@ -69,7 +70,7 @@ async function scenario(o: Opts) {
   await t.send(o.ownerText ?? "开始干活");
   const stop = await t.whenIdle();
   const events = await log.readAll();
-  const specs = [...cfg.tools.map((x) => x.tool), historyReadTool(log).tool];
+  const specs = [...cfg.tools.map((x) => x.tool), historyReadTool(log).tool, historySearchTool(log).tool];
   return { stop, events, mainSent, sumSent, log, specs };
 }
 
