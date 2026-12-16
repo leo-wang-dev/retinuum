@@ -4,7 +4,7 @@ import { wrapExternal } from "./policy.ts";
 import type { ToolDefinition } from "./tool.ts";
 
 /** 这条事件的内容来自外部吗：历史工具取回时要重新包好标记，并让上下文沾染。 */
-const isExternal = (e: HarnessEvent) =>
+export const isExternal = (e: HarnessEvent) =>
   ((e.type === "inbox/queued" || e.type === "inbox/received") && e.external) || (e.type === "tool/result" && (e.external === true || e.name === "web_fetch" || e.name === "web_search"));
 
 const params = obj({

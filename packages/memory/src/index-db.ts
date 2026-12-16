@@ -1,0 +1,102 @@
+import { DatabaseSync } from "node:sqlite";
+import type { HarnessEvent, ThreadKey } from "@retinuum/core";
+import { fullText, isExternal } from "@retinuum/loop";
+
+/** 一条检索命中。 */
+export interface Hit {
+  persona: string;
+  thread: string;
+  seq: number;
+  ts: string;
+  /** 谁说的：主人/定时等来源、"助理"、或工具名。 */
+  who: string;
+  text: string;
+  external: boolean;
+}
+
+export interface MemoryIndex {
+  /** 把一条对话线的事件收进索引（已收过的跳过）。 */
+  sync(events: HarnessEvent[]): void;
+  /** 全文检索：空格分开的词都要出现，最新的在前。viewer 决定能看到哪些对话线。 */
+  search(q: { query: string; viewer: ThreadKey; limit?: number }): Hit[];
+  close(): void;
+}
+
+/** 收进索引的事件：主人和外部的消息、助理的回复、工具结果（历史和记忆工具自己的输出是复印件，不收）。 */
+function doc(e: HarnessEvent): { who: string; text: string } | undefined {
+  if (e.type === "inbox/received") return { who: e.source, text: fullText(e) };
+  if (e.type === "llm/response") {
+    const text = fullText(e);
+    return text ? { who: "助理", text } : undefined;
+  }
+  if (e.type === "tool/result" && !e.name.startsWith("history_") && !e.name.startsWith("memory_")) return { who: e.name, text: fullText(e) };
+  return undefined;
+}
+
+/**
+ * 原始消息的全文检索（设计文档 5.8 存储第 1 层）：从事件日志建，永不改写。
+ * SQLite FTS5 trigram 分词支持中文，但词至少 3 个字；更短的词（"周岚"）用 LIKE 兜底。
+ */
+export function openMemoryIndex(path: string): MemoryIndex {
+  const db = new DatabaseSync(path);
+  db.exec(`
+    create table if not exists docs (
+      id integer primary key, persona text not null, thread text not null, trust_kind text not null, trust_id text not null,
+      seq integer not null, ts text not null, who text not null, text text not null, external integer not null,
+      unique (persona, thread, seq));
+    create virtual table if not exists docs_fts using fts5(text, content='docs', content_rowid='id', tokenize='trigram');
+    create trigger if not exists docs_ai after insert on docs begin insert into docs_fts(rowid, text) values (new.id, new.text); end;
+  `);
+  const insert = db.prepare(
+    "insert or ignore into docs (persona, thread, trust_kind, trust_id, seq, ts, who, text, external) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  );
+
+  return {
+    sync(events) {
+      db.exec("begin");
+      try {
+        for (const e of events) {
+          const d = doc(e);
+          if (d && d.text) insert.run(e.persona, e.thread, e.trust.kind, e.trust.id, e.seq, e.ts, d.who, d.text, isExternal(e) ? 1 : 0);
+        }
+        db.exec("commit");
+      } catch (err) {
+        db.exec("rollback");
+        throw err;
+      }
+    },
+    search({ query, viewer, limit = 20 }) {
+      const terms = query.split(/\s+/).filter(Boolean);
+      if (terms.length === 0) return [];
+      const where: string[] = ["d.persona = ?"];
+      const args: (string | number)[] = [viewer.persona];
+      // 信任域（设计文档 5.1）：主人私聊能搜同一分身的主人线和群；群、访客、分身间对话只能搜自己这条线
+      if (viewer.trust.kind === "owner") where.push("d.trust_kind in ('owner', 'group')");
+      else {
+        where.push("d.thread = ?");
+        args.push(viewer.thread);
+      }
+      const long = terms.filter((t) => [...t].length >= 3);
+      for (const t of terms.filter((t) => [...t].length < 3)) {
+        where.push("d.text like ? escape '\\'");
+        args.push(`%${t.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+      }
+      let sql: string;
+      if (long.length > 0) {
+        sql = `select d.* from docs_fts f join docs d on d.id = f.rowid where docs_fts match ? and ${where.join(" and ")}`;
+        args.unshift(long.map((t) => `"${t.replace(/"/g, '""')}"`).join(" AND "));
+      } else sql = `select d.* from docs d where ${where.join(" and ")}`;
+      const rows = db.prepare(`${sql} order by d.ts desc, d.seq desc limit ?`).all(...args, limit) as Record<string, string | number>[];
+      return rows.map((r) => ({
+        persona: String(r.persona),
+        thread: String(r.thread),
+        seq: Number(r.seq),
+        ts: String(r.ts),
+        who: String(r.who),
+        text: String(r.text),
+        external: r.external === 1,
+      }));
+    },
+    close: () => db.close(),
+  };
+}
