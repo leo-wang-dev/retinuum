@@ -256,7 +256,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     if (choice === "once" || choice === "always") return "ok";
     if (choice === "aborted") return "aborted";
     if (choice === "expired") return `没有执行：等了 ${Math.round(ms / 60_000)} 分钟没人回应，按拒绝处理（${d.reason}）`;
-    return `没有执行：主人拒绝了，没有执行（${d.reason}）`;
+    return `主人拒绝了，没有执行（${d.reason}）`;
   }
 
   /** 跑完一条回复里的工具调用；返回本轮该停的原因（没有则继续下一步）。resume：续跑时已有结果的跳过、中断的补结果。 */

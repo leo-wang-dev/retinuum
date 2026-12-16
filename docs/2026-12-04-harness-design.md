@@ -233,6 +233,12 @@ policy 插在这条流水线上，不需要改动 loop。
 - **不可逆动作**（付款、删除）默认每次都问。主人可以在设置里明确改成"永远允许"。
 - **访客用最严的一档，不可放宽**。
 
+**实现（第 3 块，细节和理由见 `block3-decisions.md`）**：
+- 流水线在 `runCall` 里：记 `tool/call` → `decide`（白名单和工具组 → 文件和域名范围 → 只能拒绝的守卫 → 硬规则 → 档案的先问清单）→ 要问就写 `approval/requested`、等 `approval/answered` → 带超时执行 → 外部内容包裹 → `tool/result`。
+- 审批：一次 / 以后都允许（只认一模一样的调用）/ 拒绝；主人在场 5 分钟、后台 30 分钟，过期按拒绝；等审批时崩溃，重启后重新问。
+- 工具标记：`outbound`（对外动作：bash、routine）、`irreversible`（每次都问）、`external`（结果是外部内容：web_search、web_fetch）、`timeoutMs`。
+- 外部内容用带随机编号的标记包起来；本轮读过外部内容后，对外动作一律先问，"以后都允许"不算数。
+
 ### 5.6 sandbox
 
 - 用 sandbox-runtime 实现系统级沙箱：macOS 用 Seatbelt，Linux 用 bwrap。每个分身有自己的工作目录。
