@@ -1,0 +1,18 @@
+{
+  "name": "retinuum",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p .",
+    "rt-trace": "tsx packages/core/bin/trace.ts",
+    "compact-eval": "tsx apps/compact-eval/src/main.ts",
+    "chat": "tsx apps/chat/src/main.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "vitest": "^3.0.0"
+  }
+}

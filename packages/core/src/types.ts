@@ -1,0 +1,47 @@
+import type { AssistantMessage, ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { ProcessInfo } from "./process.ts";
+
+/** 信任域：内核据此过滤记忆、历史、工具和凭证。 */
+export type TrustDomain = { kind: "owner" | "group" | "visitor" | "persona"; id: string };
+
+/** 一条对话线的身份：哪个分身、哪段对话、属于哪个信任域。 */
+export type ThreadKey = { persona: string; thread: string; trust: TrustDomain };
+
+export type StopReason = "done" | "budget" | "max_steps" | "loop_detected" | "error" | "aborted" | "context_full";
+
+export type InboxSource = "owner" | "schedule" | "event" | "delegate" | "persona" | "approval";
+
+export type EventBody =
+  /** text 是进上下文的版本；消息太长时它被截断，原文放 fullText（history_read 取回）。 */
+  | { type: "inbox/received"; source: InboxSource; text: string; fullText?: string; external: boolean; mode: "steer" | "followUp" }
+  /** 冻结的提示前缀；只在变化时写一条。 */
+  | { type: "context/snapshot"; systemPrompt: string; toolNames: string[] }
+  | { type: "turn/start" }
+  | { type: "turn/end"; stop: StopReason; error?: string }
+  | { type: "llm/request"; model: string; snapshotSeq: number; upToSeq: number }
+  | { type: "llm/response"; message: AssistantMessage }
+  /** args：模型给的原文；parsedArgs：校验并转换后实际用于执行的参数（未执行的调用没有）。 */
+  | { type: "tool/call"; callId: string; name: string; args: unknown; parsedArgs?: unknown }
+  | { type: "tool/started"; callId: string }
+  /** 工具起了一个独立进程组（bash）：续跑时据此清理残留。 */
+  | ({ type: "tool/process"; callId: string } & ProcessInfo)
+  | { type: "tool/result"; callId: string; name: string; content: (TextContent | ImageContent)[]; isError: boolean }
+  | { type: "budget/charged"; usd: number; inputTokens: number; outputTokens: number; model: string }
+  /** 系统注入给模型的话，例如打转提示。 */
+  | { type: "notice"; text: string }
+  /** 压缩第 1 层：这些 tool/result 在之后的投影里换成占位文本（日志本身不改）。 */
+  | { type: "context/cleared"; seqs: number[] }
+  /** 压缩第 3 层：之后的投影 = 前缀 → 摘要 → firstKeptSeq 起的原文。 */
+  | { type: "context/compacted"; summary: string; firstKeptSeq: number; tokensBefore: number; model: string; fallback: boolean }
+  /** 占位：后续块细化。 */
+  | {
+      type:
+        | "policy/decision"
+        | "approval/requested"
+        | "approval/answered"
+        | "memory/read"
+        | "memory/write";
+      [k: string]: unknown;
+    };
+
+export type HarnessEvent = EventBody & ThreadKey & { seq: number; ts: string; turn?: number; step?: number };
