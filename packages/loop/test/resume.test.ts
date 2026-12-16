@@ -187,5 +187,33 @@ describe("planResume", () => {
     expect(planResume(events, () => true)).toEqual({ kind: "clean" });
     expect(lastTurn(events)).toBe(1);
   });
-});
 
+  it("a batch halted by loop detection stays halted after resume", async () => {
+    const path = await tempLogPath();
+    const tool = counter("echo", true);
+    const first = await harness([tool.def], path);
+    const same = (id: string) => fauxToolCall("echo", { text: "x" }, { id });
+    first.faux.setResponses([fauxAssistantMessage([same("a"), same("b"), same("c")], { stopReason: "toolUse" })]);
+    const t = await createThread({ ...first.cfg, limits: { repeatWarn: 99, repeatStop: 2 } });
+    await t.send("go");
+    expect(await t.whenIdle()).toBe("loop_detected");
+    // 被杀在第二个调用（触发打转）的结果写完之后、第三个调用记日志之前
+    await cutAfter(path, (e) => e.type === "tool/result" && e.callId === "b");
+    const again = await harness([counter("echo", true).def], path);
+    const t2 = await createThread({ ...again.cfg, limits: { repeatWarn: 99, repeatStop: 2 } });
+    expect(await t2.whenIdle()).toBe("loop_detected");
+    const events = await again.log.readAll();
+    expect(results(events, "c")[0]).toMatchObject({ isError: true, content: [{ type: "text", text: "本轮已停止，未执行。" }] });
+    expect(events.some((e) => e.type === "tool/started" && e.callId === "c")).toBe(false);
+  });
+
+  it("max_steps is checked when resuming into the next step", async () => {
+    const path = await fullTurn("echo", true);
+    await cutAfter(path, (e) => e.type === "tool/result");
+    const { faux, log, cfg } = await harness([counter("echo", true).def], path);
+    faux.setResponses([fauxAssistantMessage("不该被调用")]);
+    const t = await createThread({ ...cfg, limits: { maxSteps: 1 } });
+    expect(await t.whenIdle()).toBe("max_steps");
+    expect((await log.readAll()).filter((e) => e.type === "llm/request")).toHaveLength(1);
+  });
+});

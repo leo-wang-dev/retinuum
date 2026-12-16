@@ -36,7 +36,7 @@ const path = resolve(values.log);
 await mkdir(dirname(path), { recursive: true });
 const log = await openJsonlEventLog(path, { persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "owner" } });
 const tools = basicTools();
-if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? true).kind !== "clean")
+if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? false).kind !== "clean")
   console.log(dim("[上次有一轮没跑完，先接着跑完]"));
 
 const thread = await createThread({ log, llm: createLlmClient(models, model), tools, systemPrompt: SYSTEM_PROMPT, cwd: process.cwd() });
@@ -49,10 +49,9 @@ const print = (s: string) => {
 };
 
 function show(e: HarnessEvent) {
+  // 任何本轮内的事件都说明在忙（包括启动时续跑的那一轮，它没有新的 turn/start）
+  if (e.type !== "turn/end") busy = true;
   switch (e.type) {
-    case "turn/start":
-      busy = true;
-      break;
     case "tool/call":
       print(dim(`[调用 ${e.name} ${clip(JSON.stringify(e.args), 120)}]`));
       break;

@@ -127,4 +127,13 @@ describe("rebuildRequest", () => {
     const events = await log.readAll();
     expect(() => rebuildRequest(events, 1, [])).toThrow(/llm\/request/);
   });
+
+  it("skips empty replies cut off by the length limit", async () => {
+    const log = await openJsonlEventLog(join(await mkdtemp(join(tmpdir(), "rt-proj-")), "a.jsonl"), key);
+    await log.append({ type: "context/snapshot", systemPrompt: "p", toolNames: [] });
+    await log.append({ type: "inbox/received", source: "owner", text: "hi", external: false, mode: "steer" });
+    await log.append({ type: "llm/response", message: fauxAssistantMessage([], { stopReason: "length" }) });
+    const ctx = projectContext(await log.readAll(), log.lastSeq(), []);
+    expect(ctx.messages.map((m) => m.role)).toEqual(["user"]);
+  });
 });

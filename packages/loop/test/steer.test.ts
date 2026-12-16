@@ -161,4 +161,21 @@ describe("steer / followUp / abort", () => {
     // 叫停后主人的新消息（插话）优先，排队的随后处理
     expect(inbox).toEqual(["go", "新的", "排队的"]);
   });
+
+  it("a message sent right after abort is handled, not left waiting", async () => {
+    let thread!: ThreadRunner;
+    const { faux, log, cfg } = await harness([
+      hookTool(() => {
+        thread.abort();
+        void thread.send("新消息");
+      }),
+    ]);
+    faux.setResponses([workCall("c1"), fauxAssistantMessage("收到新消息")]);
+    thread = await createThread(cfg);
+    await thread.send("开始");
+    await thread.whenIdle();
+    const events = await log.readAll();
+    expect(events.filter((e) => e.type === "turn/end").map((e) => (e as { stop: string }).stop)).toEqual(["aborted", "done"]);
+    expect(events.find((e) => e.type === "inbox/received" && e.text === "新消息")).toMatchObject({ turn: 2 });
+  });
 });

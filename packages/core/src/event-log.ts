@@ -44,16 +44,23 @@ export async function openJsonlEventLog(path: string, key: ThreadKey): Promise<E
   const events = await load(path);
   let seq = events.at(-1)?.seq ?? 0;
   const handle = await open(path, "a");
+  // 追加排成一队：并发调用时各自拿到不同的 seq，写进文件的顺序和 seq 一致
+  let queue: Promise<unknown> = Promise.resolve();
 
   return {
     key,
-    async append(body, at) {
-      const event = { ...body, ...key, seq: seq + 1, ts: new Date().toISOString(), ...at } as HarnessEvent;
-      await handle.write(JSON.stringify(event) + "\n");
-      await handle.sync();
-      seq = event.seq;
-      events.push(event);
-      return event;
+    append(body, at) {
+      const write = async () => {
+        const event = { ...body, ...key, seq: seq + 1, ts: new Date().toISOString(), ...at } as HarnessEvent;
+        await handle.write(JSON.stringify(event) + "\n");
+        await handle.sync();
+        seq = event.seq;
+        events.push(event);
+        return event;
+      };
+      const p = queue.then(write, write);
+      queue = p.catch(() => {});
+      return p;
     },
     async readAll() {
       return [...events];

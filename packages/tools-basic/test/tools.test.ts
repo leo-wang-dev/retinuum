@@ -5,6 +5,7 @@ import type { ThreadKey } from "@retinuum/core";
 import type { ToolContext } from "@retinuum/loop";
 import { beforeEach, describe, expect, it } from "vitest";
 import { basicTools, bash, edit, read, write } from "../src/index.ts";
+import { HeadTail, clipMiddle } from "../src/util.ts";
 
 const key: ThreadKey = { persona: "main", thread: "t", trust: { kind: "owner", id: "leo" } };
 let ctx: ToolContext;
@@ -123,5 +124,28 @@ describe("basic tools", () => {
     expect(out).toContain("START");
     expect(out).toContain("END");
     expect(out).toMatch(/省略了 \d+ 个字符/);
+  });
+
+  it("bash keeps only head and tail of huge output", async () => {
+    const r = await bash.execute({ command: "head -c 5000000 /dev/zero | tr '\\0' 'x'; echo END" }, ctx);
+    const t = text(r);
+    expect(t.length).toBeLessThan(70_000);
+    expect(t).toContain("省略");
+    expect(t.trimEnd().endsWith("END")).toBe(true);
+  });
+
+  it("HeadTail keeps bounded memory and matches clipMiddle", () => {
+    const buf = new HeadTail(30000);
+    let all = "";
+    for (let i = 0; i < 5000; i++) {
+      const chunk = `${i}:` + "y".repeat(1000) + "\n";
+      buf.push(chunk);
+      all += chunk;
+      expect(buf.held()).toBeLessThanOrEqual(2 * 30000 + 1000);
+    }
+    expect(buf.text()).toBe(clipMiddle(all));
+    const small = new HeadTail(30000);
+    small.push("abc");
+    expect(small.text()).toBe("abc");
   });
 });

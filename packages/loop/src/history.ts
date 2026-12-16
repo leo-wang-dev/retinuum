@@ -47,7 +47,19 @@ export function historyReadTool(log: EventLog): ToolDefinition<Static<typeof par
         const more = end < t.length ? `；继续读用 offset=${end}` : "";
         return `${t.slice(offset, end)}\n（第 ${offset}–${end} 字，共 ${t.length} 字${more}）`;
       };
-      const text = hits.map((e) => [formatEvent(e), page(fullText(e))].filter(Boolean).join("\n")).join("\n\n");
+      // 一次读多条时总量也有上限：放不下的不显示，告诉模型从哪条接着读
+      const blocks: string[] = [];
+      let size = 0;
+      for (const e of hits) {
+        const block = [formatEvent(e), page(fullText(e))].filter(Boolean).join("\n");
+        if (blocks.length > 0 && size + block.length > PAGE) {
+          blocks.push(`（#${e.seq} 起的条目没有显示：一次最多返回约 ${PAGE} 字，请从 #${e.seq} 接着读，或减小 count）`);
+          break;
+        }
+        blocks.push(block);
+        size += block.length;
+      }
+      const text = blocks.join("\n\n");
       return { content: [{ type: "text", text }] };
     },
   };

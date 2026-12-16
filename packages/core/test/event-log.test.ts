@@ -80,5 +80,13 @@ describe("JsonlEventLog", () => {
     const again = await openJsonlEventLog(path, key);
     expect((await again.readAll()).map((e) => e.seq)).toEqual([1, 2, 3]);
   });
-});
 
+  it("concurrent appends get distinct seqs in file order", async () => {
+    const path = await tempLog();
+    const log = await openJsonlEventLog(path, key);
+    const got = await Promise.all(Array.from({ length: 20 }, (_, i) => log.append({ type: "notice", text: String(i) })));
+    expect(new Set(got.map((e) => e.seq)).size).toBe(20);
+    const reopened = await openJsonlEventLog(path, key);
+    expect((await reopened.readAll()).map((e) => e.seq)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+  });
+});

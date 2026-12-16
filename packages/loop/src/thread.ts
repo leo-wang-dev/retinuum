@@ -55,6 +55,9 @@ type At = { turn: number; step?: number };
 type Batch = { halt?: StopReason; notices: string[] };
 
 const fail = (text: string): ToolOutput => ({ content: [{ type: "text", text }], isError: true });
+const ABORTED_TEXT = "已中断，未执行。";
+const STOPPED_TEXT = "本轮已停止，未执行。";
+const LOOP_MARK = "判定为原地打转";
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
@@ -70,6 +73,8 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   let ac: AbortController | undefined; // 当前这一轮的中断开关
   let running: Promise<void> | undefined;
   let lastStop: StopReason | undefined;
+  let abortRequested = false; // 本次运行里主人按过停止
+  let sentAfterAbort = false; // 按停止之后又发来了消息
   let turn = lastTurn(await log.readAll());
 
   const emit = (e: ThreadEvent) => listeners.forEach((fn) => fn(e));
@@ -103,10 +108,10 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     const repeats = repeatCount(await log.readAll(), call.name, call.arguments) + (logged ? 0 : 1);
     if (!batch.halt && ac!.signal.aborted) batch.halt = "aborted";
     if (batch.halt) {
-      rejected = fail(batch.halt === "aborted" ? "已中断，未执行。" : "本轮已停止，未执行。");
+      rejected = fail(batch.halt === "aborted" ? ABORTED_TEXT : STOPPED_TEXT);
     } else if (repeats >= limits.repeatStop) {
       batch.halt = "loop_detected";
-      rejected = fail(`已连续 ${repeats} 次用相同参数调用 ${call.name}，判定为原地打转，本轮停止。`);
+      rejected = fail(`已连续 ${repeats} 次用相同参数调用 ${call.name}，${LOOP_MARK}，本轮停止。`);
     } else if (truncated) {
       rejected = fail("回复因长度上限被截断，这个工具调用的参数可能不完整，未执行。请缩短内容后重试。");
     } else if (!def) {
@@ -145,10 +150,10 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   async function runBatch(
     message: AssistantMessage,
     at: Required<At>,
-    resume?: { done: Set<string>; interrupted: Set<string>; logged: Set<string> },
+    resume?: { done: Set<string>; interrupted: Set<string>; logged: Set<string>; halt?: StopReason },
   ): Promise<StopReason | undefined> {
     const calls = message.content.filter((c): c is ToolCall => c.type === "toolCall");
-    const batch: Batch = { notices: [] };
+    const batch: Batch = resume?.halt ? { notices: [], halt: resume.halt } : { notices: [] };
     for (const call of calls) {
       if (resume?.done.has(call.id)) continue;
       if (resume?.interrupted.has(call.id)) {
@@ -164,6 +169,8 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     for (const text of batch.notices) await append({ type: "notice", text }, at);
     return batch.halt ?? (at.step >= limits.maxSteps ? "max_steps" : undefined);
   }
+
+  const overBudget = async () => !!cfg.budget && spentToday(await log.readAll(), cfg.budget.timezone, new Date()) >= cfg.budget.dailyUsd;
 
   async function end(stop: StopReason, error?: string): Promise<StopReason> {
     await append(error === undefined ? { type: "turn/end", stop } : { type: "turn/end", stop, error }, { turn });
@@ -271,7 +278,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       const at = { turn, step };
       if (ac!.signal.aborted) return end("aborted");
       for (const m of steerQ.splice(0)) await appendInbox(m, at);
-      if (cfg.budget && spentToday(await log.readAll(), cfg.budget.timezone, new Date()) >= cfg.budget.dailyUsd) return end("budget");
+      if (await overBudget()) return end("budget");
       const fit = await maybeCompact(at);
       if (fit === "aborted" || ac!.signal.aborted) return end("aborted");
       if (fit === "full") return end("context_full");
@@ -286,6 +293,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
 
       if ((message.stopReason === "error" || message.stopReason === "length") && isContextOverflow(message, llm.contextWindow)) {
         if (overflowRetried) return end("context_full");
+        if (await overBudget()) return end("budget"); // 压缩要调模型，也要花钱
         const r = await compact(at);
         if (r === "aborted") return end("aborted");
         if (r === "nothing") return end("context_full");
@@ -314,13 +322,21 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     const snap = await snapshotSeq({ turn });
     if (plan.kind === "end") return end(plan.stop, plan.error);
     if (plan.kind === "retry-llm") return steps(plan.step, snap);
-    if (plan.kind === "continue") return steps(plan.step + 1, snap);
+    if (plan.kind === "continue") return plan.step >= limits.maxSteps ? end("max_steps") : steps(plan.step + 1, snap);
     const inStep = (await log.readAll()).filter((e) => e.turn === plan.turn && e.step === plan.step);
     const res = inStep.findLast((e) => e.type === "llm/response");
     if (res?.type !== "llm/response") throw new Error("resume: llm/response missing");
     const ids = (type: string) => new Set(inStep.flatMap((e) => (e.type === type && "callId" in e && typeof e.callId === "string" ? [e.callId] : [])));
     const at = { turn, step: plan.step };
-    const halt = await runBatch(res.message, at, { done: ids("tool/result"), interrupted: new Set(plan.interrupted), logged: ids("tool/call") });
+    // 这一批里已经叫停过（中断或打转）：剩下没开始的调用照样不执行
+    const texts = inStep.flatMap((e) => (e.type === "tool/result" ? e.content.map((c) => (c.type === "text" ? c.text : "")) : []));
+    const prior: StopReason | undefined = texts.includes(ABORTED_TEXT)
+      ? "aborted"
+      : texts.some((t) => t === STOPPED_TEXT || t.includes(LOOP_MARK))
+        ? "loop_detected"
+        : undefined;
+    const resumeState = { done: ids("tool/result"), interrupted: new Set(plan.interrupted), logged: ids("tool/call") };
+    const halt = await runBatch(res.message, at, prior ? { ...resumeState, halt: prior } : resumeState);
     return halt ? end(halt) : steps(plan.step + 1, snap);
   }
 
@@ -345,6 +361,13 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       stop = await guarded(() => runTurn(next));
     }
     ac = undefined;
+    // 叫停之后才发来的消息，本身就是"下一次 send"：接着处理，不让它干等到再来一条
+    const again = sentAfterAbort && steerQ.length + followQ.length > 0;
+    abortRequested = sentAfterAbort = false;
+    if (again) {
+      running = drain();
+      return;
+    }
     running = undefined;
     emit({ type: "idle" });
   }
@@ -356,6 +379,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     async send(text, opts = {}) {
       const m: Pending = { text, source: opts.source ?? "owner", mode: opts.mode ?? "steer", external: opts.external ?? false };
       (m.mode === "steer" ? steerQ : followQ).push(m);
+      if (running && abortRequested) sentAfterAbort = true;
       running ??= drain();
     },
     subscribe(fn) {
@@ -363,6 +387,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       return () => listeners.delete(fn);
     },
     abort() {
+      if (running) abortRequested = true;
       ac?.abort();
     },
     async whenIdle() {

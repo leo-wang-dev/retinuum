@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { int, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import type { ToolDefinition, ToolOutput } from "@retinuum/loop";
-import { clipMiddle, fail, ok } from "./util.ts";
+import { HeadTail, fail, ok } from "./util.ts";
 
 const params = obj({
   command: str({ description: "在工作目录下用 bash 执行的命令" }),
@@ -16,10 +16,11 @@ export const bash: ToolDefinition<Static<typeof params>> = {
     const startedAt = Date.now();
     const child = spawn("bash", ["-lc", command], { cwd: ctx.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const result = new Promise<ToolOutput>((done) => {
-      let out = "";
+      // 边收边截，命令输出再多内存也有上限；按 utf8 解码，多字节字符不会被块边界切坏
+      const out = new HeadTail();
       let killedFor: string | undefined;
-      child.stdout.on("data", (d) => (out += d));
-      child.stderr.on("data", (d) => (out += d));
+      child.stdout.setEncoding("utf8").on("data", (d: string) => out.push(d));
+      child.stderr.setEncoding("utf8").on("data", (d: string) => out.push(d));
 
       const kill = (why: string) => {
         if (killedFor) return;
@@ -38,7 +39,7 @@ export const bash: ToolDefinition<Static<typeof params>> = {
       child.on("close", (code) => {
         clearTimeout(timer);
         ctx.signal.removeEventListener("abort", onAbort);
-        const body = clipMiddle(out);
+        const body = out.text();
         if (killedFor) done(fail(`${body}\n[${killedFor}]`.trimStart()));
         else if (code !== 0) done(fail(`${body}\n[exit code ${code}]`.trimStart()));
         else done(ok(body));

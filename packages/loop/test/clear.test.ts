@@ -108,5 +108,15 @@ describe("tool result clearing", () => {
     expect(last).toContain("c".repeat(10000));
     expect(last).not.toContain("继续读");
   });
-});
 
+  it("history_read caps the total size of a multi-event read", async () => {
+    const { openJsonlEventLog } = await import("@retinuum/core");
+    const { key, tempLogPath } = await import("./helpers.ts");
+    const log = await openJsonlEventLog(await tempLogPath(), key);
+    for (let i = 0; i < 20; i++) await log.append({ type: "notice", text: String(i % 10).repeat(15000) });
+    const out = await historyReadTool(log).execute({ seq: 1, count: 20 }, { cwd: "/", signal: new AbortController().signal, key });
+    const t = out.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+    expect(t.length).toBeLessThan(25_000);
+    expect(t).toMatch(/#\d+ 起的条目没有显示/);
+  });
+});

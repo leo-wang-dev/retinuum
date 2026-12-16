@@ -282,4 +282,24 @@ describe("summary checkpoint", () => {
     expect(reqs).toHaveLength(mainSent.length);
     for (const [i, r] of reqs.entries()) expect(normalizeContext(rebuildRequest(events, r.seq, specs))).toEqual(mainSent[i]);
   });
+
+  it("overflow retry respects the budget", async () => {
+    const { withCost } = await import("./helpers.ts");
+    const { faux, log, cfg } = await harness([bigTool(10)], undefined, small);
+    let summaries = 0;
+    faux.setResponses(
+      Array.from({ length: 10 }, () => (ctx: Context) => {
+        if (isSummaryReq(ctx)) {
+          summaries++;
+          return fauxAssistantMessage(goodSummary());
+        }
+        return fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long: 213462 tokens > 200000 maximum" });
+      }),
+    );
+    const t = await createThread({ ...cfg, llm: withCost(cfg.llm, 1), budget: { dailyUsd: 0.5, timezone: "Asia/Shanghai" }, limits: { compaction } });
+    await t.send("开始");
+    expect(await t.whenIdle()).toBe("budget");
+    expect(summaries).toBe(0);
+    expect((await log.readAll()).at(-1)).toMatchObject({ type: "turn/end", stop: "budget" });
+  });
 });

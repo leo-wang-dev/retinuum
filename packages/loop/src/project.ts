@@ -50,7 +50,9 @@ export function projectContext(events: HarnessEvent[], upToSeq: number, tools: T
         break;
       case "llm/response":
         // 失败的回复（出错/中断）留在日志里供排查，但不进上下文
-        if (e.message.stopReason !== "error" && e.message.stopReason !== "aborted") messages.push(e.message);
+        // 被长度上限截断、一个字都没有的回复（常见于上下文超长）也不进：空的助手消息会让有些服务商报错
+        if (e.message.stopReason !== "error" && e.message.stopReason !== "aborted" && !(e.message.stopReason === "length" && e.message.content.length === 0))
+          messages.push(e.message);
         break;
       case "tool/result":
         messages.push({
