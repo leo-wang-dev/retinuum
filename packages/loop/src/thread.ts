@@ -261,18 +261,14 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   }
 
   /**
-   * 上下文里还有外部内容吗（网页、陌生来信，或历史工具取回的这类内容）？
-   * 只看还在上下文里的：被清理或被压缩掉的不算（摘要是模型写的转述，风险接受）。
+   * 本轮读过外部内容吗（网页、陌生来信，或历史工具取回的这类内容）？
+   * 只管当前这一轮（主人 12-16 定，和 OpenClaw 一样）：下一轮重新算。
+   * 已知代价：网页里"下一轮再做某事"的话，下一轮不会被拦，见 block3-decisions.md。
    */
   function contextTainted(events: HarnessEvent[]): boolean {
-    const comp = events.findLast((e) => e.type === "context/compacted");
-    const from = comp?.type === "context/compacted" ? comp.firstKeptSeq : 0;
-    const cleared = new Set<number>();
-    for (const e of events) if (e.type === "context/cleared") e.seqs.forEach((s) => cleared.add(s));
     return events.some(
       (e) =>
-        e.seq >= from &&
-        !cleared.has(e.seq) &&
+        e.turn === turn &&
         ((e.type === "inbox/received" && e.external) || (e.type === "tool/result" && !e.isError && (e.external || toolMap.get(e.name)?.external === true))),
     );
   }
