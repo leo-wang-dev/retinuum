@@ -14,9 +14,11 @@ export interface CompactionLimits {
   clearMinChars: number;
   /** 一次能清掉的总量不到这么多 token 就不清（每清一次都会打破提示缓存）。 */
   clearAtLeastTokens: number;
+  /** 单条收到的消息超过这么多字符，进上下文时只留开头和结尾（原文留在日志里）。 */
+  maxMessageChars: number;
 }
 
-export const defaultCompaction: CompactionLimits = { ratio: 0.5, cap: 150_000, keepTailTokens: 20_000, clearMinChars: 2_000, clearAtLeastTokens: 10_000 };
+export const defaultCompaction: CompactionLimits = { ratio: 0.5, cap: 150_000, keepTailTokens: 20_000, clearMinChars: 2_000, clearAtLeastTokens: 10_000, maxMessageChars: 30_000 };
 
 export function threshold(llm: { contextWindow: number; maxOutput: number }, c: CompactionLimits): number {
   return Math.min(llm.contextWindow * c.ratio, c.cap, llm.contextWindow - llm.maxOutput);
@@ -76,12 +78,12 @@ const okResponse = (e: HarnessEvent) => e.type === "llm/response" && e.message.s
 /**
  * 摘要和原样保留的分界：返回 firstKeptSeq。
  * 只切在主人/系统消息（inbox/received）或一条成功回复（它的工具结果都在它后面）上，所以工具调用和结果不会被拆开。
- * 优先选在 tailStart 之后（尾部不超过 keepTailTokens）；之后没有可切的点，就退到之前最近的一个。
+ * 优先选在 tailStart 之后（不含它本身，尾部严格小于 keepTailTokens：一条超大消息不会把自己留在尾部）；之后没有可切的点，就退到它及之前最近的一个。
  */
 export function pickCut(events: HarnessEvent[], keepTailTokens: number): number {
   const start = tailStart(events, keepTailTokens);
   const isCut = (e: HarnessEvent) => e.type === "inbox/received" || okResponse(e);
-  return (events.find((e) => e.seq >= start && isCut(e)) ?? events.findLast((e) => e.seq < start && isCut(e)) ?? events[0])?.seq ?? 0;
+  return (events.find((e) => e.seq > start && isCut(e)) ?? events.findLast((e) => e.seq <= start && isCut(e)) ?? events[0])?.seq ?? 0;
 }
 
 /** 有问题返回原因，合格返回 null。 */
@@ -89,7 +91,9 @@ export function checkSummary(text: string, events: HarnessEvent[]): string | nul
   const missing = SUMMARY_SECTIONS.filter((h) => !text.includes(h));
   if (missing.length) return `缺少：${missing.join("、")}`;
   const seqs = new Set(events.map((e) => e.seq));
-  const bad = [...text.matchAll(/#(\d+)/g)].map((m) => Number(m[1])).filter((n) => !seqs.has(n));
+  // 只核对出处括号里的编号，如 (#12) 或（#8，#11）；正文里的 PR #4821、issue #77 是普通标识，不算引用
+  const cites = [...text.matchAll(/[(（]\s*#\d+(?:\s*[,，、]\s*#\d+)*\s*[)）]/g)].flatMap((g) => [...g[0].matchAll(/#(\d+)/g)]);
+  const bad = cites.map((m) => Number(m[1])).filter((n) => !seqs.has(n));
   if (bad.length) return `引用了不存在的事件 ${bad.map((n) => `#${n}`).join(" ")}`;
   return null;
 }

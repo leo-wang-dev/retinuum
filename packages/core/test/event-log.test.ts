@@ -64,4 +64,21 @@ describe("JsonlEventLog", () => {
       expect(typeof e.ts).toBe("string");
     }
   });
+
+  it("a last line that lost only its newline does not glue the next append onto it", async () => {
+    const path = await tempLog();
+    const log = await openJsonlEventLog(path, key);
+    await log.append({ type: "turn/start" }, { turn: 1 });
+    await log.append({ type: "notice", text: "hi" }, { turn: 1 });
+    const { readFile, writeFile } = await import("node:fs/promises");
+    const text = await readFile(path, "utf8");
+    await writeFile(path, text.slice(0, -1)); // 只丢了最后的换行
+
+    const reopened = await openJsonlEventLog(path, key);
+    expect((await reopened.readAll()).map((e) => e.seq)).toEqual([1, 2]);
+    await reopened.append({ type: "turn/end", stop: "done" }, { turn: 1 });
+    const again = await openJsonlEventLog(path, key);
+    expect((await again.readAll()).map((e) => e.seq)).toEqual([1, 2, 3]);
+  });
 });
+

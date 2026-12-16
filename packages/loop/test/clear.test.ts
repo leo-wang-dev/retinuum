@@ -89,4 +89,24 @@ describe("tool result clearing", () => {
     expect(text).toContain(`#${seq}`);
     expect(text).toMatch(/\d:x{2000}/);
   });
+
+  it("history_read pages very long text with offset", async () => {
+    const { openJsonlEventLog } = await import("@retinuum/core");
+    const { key, tempLogPath } = await import("./helpers.ts");
+    const log = await openJsonlEventLog(await tempLogPath(), key);
+    const long = "a".repeat(20000) + "b".repeat(20000) + "c".repeat(10000);
+    const e = await log.append({ type: "inbox/received", source: "owner", text: "截断版", fullText: long, external: false, mode: "steer" });
+    const read = async (offset?: number) =>
+      (await historyReadTool(log).execute({ seq: e.seq, offset }, { cwd: "/", signal: new AbortController().signal, key })).content
+        .map((c) => (c.type === "text" ? c.text : ""))
+        .join("");
+    const first = await read();
+    expect(first).toContain("a".repeat(20000));
+    expect(first).not.toContain("bbbbb");
+    expect(first).toContain("继续读用 offset=20000");
+    const last = await read(40000);
+    expect(last).toContain("c".repeat(10000));
+    expect(last).not.toContain("继续读");
+  });
 });
+

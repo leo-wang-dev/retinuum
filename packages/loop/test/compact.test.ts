@@ -198,6 +198,84 @@ describe("summary checkpoint", () => {
     expect(checkSummary(goodSummary(" (#99)"), events)).toMatch(/#99/);
   });
 
+  it("checkSummary only checks (#n) citations, not ids like PR #4821", () => {
+    const events = [{ seq: 1 }, { seq: 2 }] as HarnessEvent[];
+    expect(checkSummary(goodSummary("\n- 合并了 PR #4821，关联 issue #77"), events)).toBeNull();
+    expect(checkSummary(goodSummary("\n- 做完了 (#2, #99)"), events)).toMatch(/#99/);
+    expect(checkSummary(goodSummary("\n- 做完了（#1，#98）"), events)).toMatch(/#98/);
+  });
+
+  it("abort during compaction writes no checkpoint and ends the turn aborted", async () => {
+    const { faux, log, cfg } = await harness([bigTool(2000)], undefined, small);
+    let step = 0;
+    let t: Awaited<ReturnType<typeof createThread>> | undefined;
+    faux.setResponses(
+      Array.from({ length: 50 }, () => (ctx: Context) => {
+        if (isSummaryReq(ctx)) {
+          t!.abort();
+          return fauxAssistantMessage("", { stopReason: "aborted", errorMessage: "aborted" });
+        }
+        const n = step++;
+        return fauxAssistantMessage(fauxToolCall("big", { n }, { id: `c${n}` }), { stopReason: "toolUse" });
+      }),
+    );
+    t = await createThread({ ...cfg, limits: { compaction } });
+    await t.send("开始");
+    expect(await t.whenIdle()).toBe("aborted");
+    const events = await log.readAll();
+    expect(events.some((e) => e.type === "context/compacted")).toBe(false);
+    // 叫停之后不再发新的模型请求
+    const lastReq = events.findLast((e) => e.type === "llm/request")!;
+    expect(events.slice(events.indexOf(lastReq)).some((e) => e.type === "llm/response" && e.message.stopReason === "aborted")).toBe(false);
+  });
+
+  it("a context_full turn does not brick the next turn", async () => {
+    const { faux, log, cfg } = await harness([bigTool(12000)], undefined, small);
+    let step = 0;
+    faux.setResponses(
+      Array.from({ length: 50 }, () => (ctx: Context) => {
+        if (isSummaryReq(ctx)) return fauxAssistantMessage(goodSummary());
+        if (step < 3) {
+          const n = step++;
+          return fauxAssistantMessage(fauxToolCall("big", { n }, { id: `c${n}` }), { stopReason: "toolUse" });
+        }
+        return fauxAssistantMessage("回来了");
+      }),
+    );
+    const t = await createThread({ ...cfg, limits: { compaction } });
+    await t.send("开始");
+    expect(await t.whenIdle()).toBe("context_full");
+    step = 99;
+    await t.send("你好");
+    expect(await t.whenIdle()).toBe("done");
+    const turn2 = (await log.readAll()).filter((e) => e.turn === 2);
+    expect(turn2.some((e) => e.type === "llm/request")).toBe(true);
+  });
+
+  it("an oversized owner message is clipped in context but kept whole for history_read", async () => {
+    const { faux, log, cfg } = await harness([bigTool(10)], undefined, small);
+    const sent: Context[] = [];
+    faux.setResponses([
+      (ctx: Context) => {
+        sent.push(structuredClone(ctx));
+        return fauxAssistantMessage("看到了");
+      },
+    ]);
+    const t = await createThread({ ...cfg, limits: { compaction: { ...compaction, maxMessageChars: 1000 } } });
+    const huge = "开头" + "日志行\n".repeat(4000) + "结尾";
+    await t.send(huge);
+    expect(await t.whenIdle()).toBe("done");
+    const user = String(sent[0]!.messages.find((m) => m.role === "user")!.content);
+    expect(user.length).toBeLessThan(1200);
+    expect(user).toContain("开头");
+    expect(user).toContain("结尾");
+    expect(user).toMatch(/history_read/);
+    const inbox = (await log.readAll()).find((e) => e.type === "inbox/received")!;
+    const out = await historyReadTool(log).execute({ seq: inbox.seq }, { cwd: "/", signal: new AbortController().signal, key: log.key });
+    const text = out.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+    expect(text).toContain("日志行\n".repeat(100));
+  });
+
   it("rebuild matches after compaction", async () => {
     const { events, mainSent, specs } = await scenario({ steps: 8 });
     const reqs = events.filter((e) => e.type === "llm/request");

@@ -12,7 +12,8 @@ export type StopReason = "done" | "budget" | "max_steps" | "loop_detected" | "er
 export type InboxSource = "owner" | "schedule" | "event" | "delegate" | "persona" | "approval";
 
 export type EventBody =
-  | { type: "inbox/received"; source: InboxSource; text: string; external: boolean; mode: "steer" | "followUp" }
+  /** text 是进上下文的版本；消息太长时它被截断，原文放 fullText（history_read 取回）。 */
+  | { type: "inbox/received"; source: InboxSource; text: string; fullText?: string; external: boolean; mode: "steer" | "followUp" }
   /** 冻结的提示前缀；只在变化时写一条。 */
   | { type: "context/snapshot"; systemPrompt: string; toolNames: string[] }
   | { type: "turn/start" }

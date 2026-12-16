@@ -4,7 +4,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { obj, str } from "@earendil-works/pi-schema";
 import { groupAlive, type HarnessEvent } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
-import { INTERRUPTED_TEXT, KILLED_NOTE, createThread, planResume, type ToolDefinition } from "../src/index.ts";
+import { INTERRUPTED_TEXT, KILLED_NOTE, createThread, lastTurn, planResume, type ToolDefinition } from "../src/index.ts";
 import { harness, tempLogPath } from "./helpers.ts";
 
 /** 计数工具：记录真正执行了几次。 */
@@ -180,4 +180,12 @@ describe("planResume", () => {
     expect(planResume(events, () => false)).toEqual({ kind: "tools", turn: 1, step: 1, rerun: [], interrupted: ["c1"], notStarted: [] });
     expect(planResume(events, () => true)).toEqual({ kind: "tools", turn: 1, step: 1, rerun: ["c1"], interrupted: [], notStarted: [] });
   });
+
+  it("handles very long logs without blowing the stack", () => {
+    const events = Array.from({ length: 300_000 }, (_, i) => ({ seq: i + 1, type: "notice", text: "x", turn: 1 }) as unknown as HarnessEvent);
+    events.push({ seq: 300_001, type: "turn/end", stop: "done", turn: 1 } as unknown as HarnessEvent);
+    expect(planResume(events, () => true)).toEqual({ kind: "clean" });
+    expect(lastTurn(events)).toBe(1);
+  });
 });
+

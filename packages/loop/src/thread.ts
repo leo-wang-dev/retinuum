@@ -16,7 +16,7 @@ import { historyReadTool } from "./history.ts";
 import { contextTokens } from "./tokens.ts";
 import { defaultLimits, repeatCount, spentToday, type BudgetSource, type Limits } from "./gates.ts";
 import { projectContext } from "./project.ts";
-import { INTERRUPTED_TEXT, KILLED_NOTE, planResume, type ResumePlan } from "./resume.ts";
+import { INTERRUPTED_TEXT, KILLED_NOTE, lastTurn, planResume, type ResumePlan } from "./resume.ts";
 import type { ToolDefinition, ToolOutput } from "./tool.ts";
 
 export interface ThreadConfig {
@@ -70,7 +70,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   let ac: AbortController | undefined; // 当前这一轮的中断开关
   let running: Promise<void> | undefined;
   let lastStop: StopReason | undefined;
-  let turn = Math.max(0, ...(await log.readAll()).map((e) => e.turn ?? 0));
+  let turn = lastTurn(await log.readAll());
 
   const emit = (e: ThreadEvent) => listeners.forEach((fn) => fn(e));
   const append = async (body: EventBody, at: At) => {
@@ -170,6 +170,19 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     return stop;
   }
 
+  /**
+   * 写一条收到的消息。超长的（比如主人贴了一大段日志）只留开头和结尾进上下文，原文放 fullText：
+   * 否则单条消息就能超过压缩阈值，而它又是最新的消息、切不掉，对话线会一直满着。
+   */
+  async function appendInbox(m: Pending, at: At) {
+    const max = limits.compaction.maxMessageChars;
+    if (m.text.length <= max) return append({ type: "inbox/received", ...m }, at);
+    const seq = log.lastSeq() + 1; // append 是串行的，这就是这条消息的编号
+    const half = Math.floor(max / 2);
+    const note = `\n\n…（这条消息原文共 ${m.text.length} 字，太长，中间省略了 ${m.text.length - 2 * half} 字；全文用 history_read 读事件 #${seq}，可用 offset 分段）…\n\n`;
+    return append({ type: "inbox/received", ...m, text: m.text.slice(0, half) + note + m.text.slice(-half), fullText: m.text }, at);
+  }
+
   const tokensNow = async () => contextTokens(await log.readAll(), log.lastSeq(), toolSpecs);
 
   /** 记一次模型调用的花费。 */
@@ -177,34 +190,39 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     append({ type: "budget/charged", usd: m.usage.cost.total, inputTokens: m.usage.input, outputTokens: m.usage.output, model: llm.modelId }, at);
 
   /**
-   * 压缩（设计文档 5.2.1），每次调模型前执行。返回 false 表示压不下来，本轮应以 context_full 结束。
+   * 压缩（设计文档 5.2.1），每次调模型前执行。"full"：压不下来，本轮以 context_full 结束；"aborted"：压缩时主人叫停。
    * 第 1 层清理旧工具输出；仍在阈值 80% 以上再写摘要。
    */
-  async function maybeCompact(at: At): Promise<boolean> {
+  async function maybeCompact(at: At): Promise<"ok" | "full" | "aborted"> {
     const c = limits.compaction;
     const th = threshold(llm, c);
-    if ((await tokensNow()) < th) return true;
+    if ((await tokensNow()) < th) return "ok";
     const all = await log.readAll();
     const seqs = planClear(all, tailStart(all, c.keepTailTokens), c);
     if (seqs.length) await append({ type: "context/cleared", seqs }, at);
-    if ((await tokensNow()) < th * 0.8) return true;
-    // 防死循环：上次压缩之后还没有过一次成功回复，又满了
+    if ((await tokensNow()) < th * 0.8) return "ok";
+    // 防死循环：本轮里上次压缩之后还没有过一次成功回复，又满了。只看本轮：下一轮有新消息，可能切出新的分界，要给它机会
     const after = await log.readAll();
     const prev = after.findLast((e) => e.type === "context/compacted");
-    if (prev && !after.some((e) => e.seq > prev.seq && e.type === "llm/response" && e.message.stopReason !== "error" && e.message.stopReason !== "aborted"))
-      return false;
-    if (!(await compact(at))) return false;
-    return (await tokensNow()) < th;
+    if (
+      prev?.turn === turn &&
+      !after.some((e) => e.seq > prev.seq && e.type === "llm/response" && e.message.stopReason !== "error" && e.message.stopReason !== "aborted")
+    )
+      return "full";
+    const r = await compact(at);
+    if (r === "aborted") return "aborted";
+    if (r === "nothing") return "full";
+    return (await tokensNow()) < th ? "ok" : "full";
   }
 
-  /** 压缩第 2、3 层：交给记忆，然后写摘要检查点。没有可以摘要的内容返回 false。 */
-  async function compact(at: At): Promise<boolean> {
+  /** 压缩第 2、3 层：交给记忆，然后写摘要检查点。"nothing"：没有可以摘要的内容；"aborted"：主人叫停，不写检查点。 */
+  async function compact(at: At): Promise<"done" | "nothing" | "aborted"> {
     const all = await log.readAll();
     const prev = all.findLast((e) => e.type === "context/compacted");
     const prevSummary = prev?.type === "context/compacted" ? prev.summary : undefined;
     const fromSeq = prev?.type === "context/compacted" ? prev.firstKeptSeq : (all[0]?.seq ?? 0);
     const firstKeptSeq = pickCut(all, limits.compaction.keepTailTokens);
-    if (firstKeptSeq <= fromSeq) return false;
+    if (firstKeptSeq <= fromSeq) return "nothing";
     const span = { fromSeq, toSeq: firstKeptSeq - 1 };
 
     if (cfg.beforeCompact) {
@@ -226,7 +244,8 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     for (let attempt = 0; attempt < 2 && summary === undefined; attempt++) {
       const m = await llm.call(summaryRequest(all, span, prevSummary, cfg.systemPrompt), { signal: ac!.signal });
       await charge(m, at);
-      if (m.stopReason === "aborted") break;
+      // 叫停时不写兜底记录：兜底会永久顶替真正的摘要，下一次压缩还会在它基础上增量
+      if (m.stopReason === "aborted" || ac!.signal.aborted) return "aborted";
       if (m.stopReason === "error" || m.content.some((c) => c.type === "toolCall")) continue;
       const text = assistantText(m);
       if (checkSummary(text, all) === null) summary = text;
@@ -242,7 +261,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       },
       at,
     );
-    return true;
+    return "done";
   }
 
   /** 从第 from 步开始转，直到本轮结束。 */
@@ -251,9 +270,11 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     for (let step = from; ; step++) {
       const at = { turn, step };
       if (ac!.signal.aborted) return end("aborted");
-      for (const m of steerQ.splice(0)) await append({ type: "inbox/received", ...m }, at);
+      for (const m of steerQ.splice(0)) await appendInbox(m, at);
       if (cfg.budget && spentToday(await log.readAll(), cfg.budget.timezone, new Date()) >= cfg.budget.dailyUsd) return end("budget");
-      if (!(await maybeCompact(at))) return end("context_full");
+      const fit = await maybeCompact(at);
+      if (fit === "aborted" || ac!.signal.aborted) return end("aborted");
+      if (fit === "full") return end("context_full");
       const upToSeq = log.lastSeq();
       await append({ type: "llm/request", model: llm.modelId, snapshotSeq: snap, upToSeq }, at);
       const message = await llm.call(projectContext(await log.readAll(), upToSeq, toolSpecs), {
@@ -264,7 +285,10 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       await charge(message, at);
 
       if ((message.stopReason === "error" || message.stopReason === "length") && isContextOverflow(message, llm.contextWindow)) {
-        if (overflowRetried || !(await compact(at))) return end("context_full");
+        if (overflowRetried) return end("context_full");
+        const r = await compact(at);
+        if (r === "aborted") return end("aborted");
+        if (r === "nothing") return end("context_full");
         overflowRetried = true;
         step--; // 压缩后重试同一步
         continue;
@@ -280,7 +304,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
 
   async function runTurn(first: Pending): Promise<StopReason> {
     turn++;
-    await append({ type: "inbox/received", ...first }, { turn });
+    await appendInbox(first, { turn });
     await append({ type: "turn/start" }, { turn });
     return steps(1, await snapshotSeq({ turn }));
   }

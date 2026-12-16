@@ -12,14 +12,22 @@ export type ResumePlan =
   | { kind: "continue"; turn: number; step: number } // 第 step 步完整（0 = 还没发过请求），本轮没结束：从下一步继续
   | { kind: "end"; turn: number; stop: StopReason; error?: string }; // 最后的回复已经决定了结局，只差 turn/end
 
+/** 日志里最大的轮次号（没有轮次为 0）。不用 Math.max(...展开)：事件多到十几万条会爆栈。 */
+export function lastTurn(events: HarnessEvent[]): number {
+  let n = 0;
+  for (const e of events) if ((e.turn ?? 0) > n) n = e.turn!;
+  return n;
+}
+
 /** 只看最后一个没有 turn/end 的轮次，判断进程被杀时停在哪里。 */
 export function planResume(events: HarnessEvent[], isIdempotent: (toolName: string) => boolean): ResumePlan {
-  const turn = Math.max(0, ...events.map((e) => e.turn ?? 0));
+  const turn = lastTurn(events);
   if (turn === 0) return { kind: "clean" };
   const inTurn = events.filter((e) => e.turn === turn);
   if (inTurn.some((e) => e.type === "turn/end")) return { kind: "clean" };
 
-  const step = Math.max(0, ...inTurn.map((e) => e.step ?? 0));
+  let step = 0;
+  for (const e of inTurn) if ((e.step ?? 0) > step) step = e.step!;
   if (step === 0) return { kind: "continue", turn, step: 0 };
   const inStep = inTurn.filter((e) => e.step === step);
   const res = inStep.findLast((e) => e.type === "llm/response");

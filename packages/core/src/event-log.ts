@@ -1,4 +1,4 @@
-import { open, readFile, truncate } from "node:fs/promises";
+import { appendFile, open, readFile, truncate } from "node:fs/promises";
 import type { EventBody, HarnessEvent, ThreadKey } from "./types.ts";
 
 export interface EventLog {
@@ -32,8 +32,11 @@ async function load(path: string): Promise<HarnessEvent[]> {
       if (!isLast) throw new Error(`event log corrupt at line ${i + 1}: ${path}`);
       console.warn(`[event-log] dropped torn last line in ${path}`);
       await truncate(path, goodBytes);
+      return events;
     }
   }
+  // 最后一行完整、只丢了换行：补上换行，否则下一次追加会粘在这一行后面
+  if (text.length > 0 && !text.endsWith("\n")) await appendFile(path, "\n");
   return events;
 }
 

@@ -2,11 +2,18 @@ import { int, obj, opt, type Static } from "@earendil-works/pi-schema";
 import { formatEvent, type EventLog, type HarnessEvent } from "@retinuum/core";
 import type { ToolDefinition } from "./tool.ts";
 
-const params = obj({ seq: int({ description: "事件编号，例如占位文本或摘要里的 #1234" }), count: opt(int({ description: "连续读几条，默认 1，最多 20" })) });
+const params = obj({
+  seq: int({ description: "事件编号，例如占位文本或摘要里的 #1234" }),
+  count: opt(int({ description: "连续读几条，默认 1，最多 20" })),
+  offset: opt(int({ description: "每条原文从第几个字开始读（分段读超长内容），默认 0", minimum: 0 })),
+});
+/** 每条原文一次最多返回这么多字，超长的分段读。 */
+const PAGE = 20_000;
 
 export function fullText(e: HarnessEvent): string {
   switch (e.type) {
     case "inbox/received":
+      return e.fullText ?? e.text;
     case "notice":
       return e.text;
     case "tool/result":
@@ -30,11 +37,17 @@ export function historyReadTool(log: EventLog): ToolDefinition<Static<typeof par
   return {
     tool: { name: "history_read", description: "按事件编号读取本对话的历史原文（被清除的旧工具输出、摘要里引用的 #编号）。", parameters: params },
     idempotent: true,
-    async execute({ seq, count }) {
+    async execute({ seq, count, offset = 0 }) {
       const n = Math.min(Math.max(count ?? 1, 1), 20);
       const hits = (await log.readAll()).filter((e) => e.seq >= seq && e.seq < seq + n);
       if (hits.length === 0) return { content: [{ type: "text", text: `没有编号 #${seq} 的事件。` }], isError: true };
-      const text = hits.map((e) => [formatEvent(e), fullText(e)].filter(Boolean).join("\n")).join("\n\n");
+      const page = (t: string) => {
+        if (offset === 0 && t.length <= PAGE) return t;
+        const end = Math.min(t.length, offset + PAGE);
+        const more = end < t.length ? `；继续读用 offset=${end}` : "";
+        return `${t.slice(offset, end)}\n（第 ${offset}–${end} 字，共 ${t.length} 字${more}）`;
+      };
+      const text = hits.map((e) => [formatEvent(e), page(fullText(e))].filter(Boolean).join("\n")).join("\n\n");
       return { content: [{ type: "text", text }] };
     },
   };
