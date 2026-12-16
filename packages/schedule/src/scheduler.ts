@@ -71,11 +71,14 @@ export function nextAfter(s: Schedule, after: Date, anchor: Date): Date | undefi
 function validate(s: Schedule, now: Date) {
   if (s.kind === "at") {
     const t = new Date(s.at);
-    if (Number.isNaN(t.getTime())) throw new Error(`时间看不懂：${s.at}（要 ISO 格式，带时区，例如 2026-12-16T15:00:00+08:00）`);
+    if (Number.isNaN(t.getTime()) || !/T.*(Z|[+-]\d{2}:?\d{2})$/i.test(s.at))
+      throw new Error(`时间要是 ISO 格式、带时区：${s.at}（例如 2026-12-16T15:00:00+08:00）`);
     if (t <= now) throw new Error(`时间已经过去了：${s.at}`);
   } else if (s.kind === "every") {
     if (!Number.isInteger(s.everyMinutes) || s.everyMinutes < 1) throw new Error("everyMinutes 要是不小于 1 的整数");
   } else {
+    // 只收 5 段（分 时 日 月 周）：6 段带秒，一不小心就是每秒调一次模型
+    if (s.expr.trim().split(/\s+/).length !== 5) throw new Error(`cron 只支持 5 段（分 时 日 月 周），不支持秒级：${s.expr}`);
     new Cron(s.expr, { timezone: s.tz, paused: true }); // 表达式或时区不对会抛错
   }
 }
@@ -83,6 +86,7 @@ function validate(s: Schedule, now: Date) {
 export async function createScheduler(opts: SchedulerOptions): Promise<Scheduler> {
   const now = opts.now ?? (() => new Date());
   let jobs: Job[] = await load(opts.path);
+  let stopRunning: (() => void) | undefined;
   // 所有改动排成一队，tick 和工具调用不会互相覆盖
   let queue: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -134,12 +138,20 @@ export async function createScheduler(opts: SchedulerOptions): Promise<Scheduler
       serial(async () => {
         const t = now();
         const due = jobs.filter((j) => new Date(j.nextRunAt) <= t);
+        // 一个任务投递失败不挡住其他任务；失败的下次 tick 再试
+        let firstError: unknown;
         for (const job of due) {
-          await fire(job, t);
-          await save();
+          try {
+            await fire(job, t);
+            await save();
+          } catch (err) {
+            firstError ??= err;
+          }
         }
+        if (firstError !== undefined) throw firstError;
       }),
     start() {
+      if (stopRunning) return stopRunning; // 只开一个循环
       let timer: NodeJS.Timeout | undefined;
       let stopped = false;
       const loop = async () => {
@@ -149,14 +161,17 @@ export async function createScheduler(opts: SchedulerOptions): Promise<Scheduler
           console.error("[schedule] tick failed:", err);
         }
         if (stopped) return;
-        const soonest = Math.min(...jobs.map((j) => new Date(j.nextRunAt).getTime()), Infinity);
+        // 手改坏的 nextRunAt 是 NaN，跳过，不然 setTimeout(NaN) 会空转
+        const soonest = Math.min(...jobs.map((j) => new Date(j.nextRunAt).getTime()).filter((n) => !Number.isNaN(n)), Infinity);
         timer = setTimeout(loop, Math.max(0, Math.min(soonest - now().getTime(), MAX_SLEEP_MS)));
       };
       void loop();
-      return () => {
+      stopRunning = () => {
         stopped = true;
         clearTimeout(timer);
+        stopRunning = undefined;
       };
+      return stopRunning;
     },
   };
   return scheduler;

@@ -110,4 +110,28 @@ describe("scheduler", () => {
     await s.remove((await s.list()).find((j) => j.name === "取快递")!.id);
     expect(await s.list()).toEqual([]);
   });
+
+  it("rejects per-second cron and times without a timezone", async () => {
+    const r = rig(await jobsPath(), "2026-12-16T00:00:00Z");
+    const s = await r.open();
+    await expect(s.add({ name: "x", prompt: "y", schedule: { kind: "cron", expr: "* * * * * *" }, thread: "t" })).rejects.toThrow(/秒/);
+    await expect(s.add({ name: "x", prompt: "y", schedule: { kind: "at", at: "2026-12-17T15:00" }, thread: "t" })).rejects.toThrow(/时区/);
+    await expect(s.add({ name: "x", prompt: "y", schedule: { kind: "at", at: "2026-12-17" }, thread: "t" })).rejects.toThrow(/时区/);
+    await s.add({ name: "ok", prompt: "y", schedule: { kind: "at", at: "2026-12-17T15:00:00+08:00" }, thread: "t" });
+  });
+
+  it("one job whose delivery keeps failing does not block the others", async () => {
+    const r = rig(await jobsPath(), "2026-12-16T00:00:00Z");
+    const s = await r.open();
+    await s.add({ name: "坏的", prompt: "a", schedule: { kind: "every", everyMinutes: 10 }, thread: "broken" });
+    await s.add({ name: "好的", prompt: "b", schedule: { kind: "every", everyMinutes: 10 }, thread: "ok" });
+    r.at("2026-12-16T00:10:00Z");
+    const s2 = await r.open(async (d) => {
+      if (d.thread === "broken") throw new Error("那条线坏了");
+      r.sent.push(d);
+      return true;
+    });
+    await expect(s2.tick()).rejects.toThrow("那条线坏了");
+    expect(r.sent.map((d) => d.thread)).toEqual(["ok"]);
+  });
 });

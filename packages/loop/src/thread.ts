@@ -90,6 +90,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   const pending: Pending[] = [];
   let firstPendingAt = 0; // 合并窗口：这批第一件和最近一件到达的时间
   let lastPendingAt = 0;
+  let wakeSettle: (() => void) | undefined; // 叫停时提前结束合并窗口
   let ac: AbortController | undefined; // 当前这一轮的中断开关
   let running: Promise<void> | undefined;
   let lastStop: StopReason | undefined;
@@ -214,8 +215,8 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   /** 本步要插进上下文的：主人的插话。 */
   const takeSteer = () => take((m) => m.source === "owner" && m.mode === "steer");
   /** 新一轮要处理的：按优先级（同级按到达顺序），最多 maxPerTurn 件。 */
-  function takeBatch(): Pending[] {
-    const order = [...pending].sort((a, b) => PRIORITY[a.source] - PRIORITY[b.source] || a.queuedSeq - b.queuedSeq);
+  function takeBatch(allow: (m: Pending) => boolean = () => true): Pending[] {
+    const order = pending.filter(allow).sort((a, b) => PRIORITY[a.source] - PRIORITY[b.source] || a.queuedSeq - b.queuedSeq);
     const chosen = new Set(order.slice(0, inboxLimits.maxPerTurn));
     return take((m) => chosen.has(m)).sort((a, b) => PRIORITY[a.source] - PRIORITY[b.source] || a.queuedSeq - b.queuedSeq);
   }
@@ -225,14 +226,17 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     return out;
   }
 
-  /** 合并窗口：等到 debounceMs 内没有新件，或从第一件起已等满 maxWaitMs。 */
+  /** 合并窗口：等到 debounceMs 内没有新件，或从第一件起已等满 maxWaitMs；主人叫停就不等了。 */
   async function settle() {
     const { debounceMs, maxWaitMs } = inboxLimits;
-    for (;;) {
-      const now = Date.now();
-      const wait = Math.min(lastPendingAt + debounceMs, firstPendingAt + maxWaitMs) - now;
+    while (!abortRequested) {
+      const wait = Math.min(lastPendingAt + debounceMs, firstPendingAt + maxWaitMs) - Date.now();
       if (wait <= 0) return;
-      await new Promise((r) => setTimeout(r, wait));
+      await new Promise<void>((r) => {
+        wakeSettle = r;
+        setTimeout(r, wait);
+      });
+      wakeSettle = undefined;
     }
   }
 
@@ -358,7 +362,14 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
 
   async function runTurn(batch: Pending[]): Promise<StopReason> {
     turn++;
-    for (const m of batch) await appendInbox(m, { turn });
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        await appendInbox(batch[i]!, { turn });
+      } catch (err) {
+        pending.unshift(...batch.slice(i)); // 没写进去的放回队列，下次再处理
+        throw err;
+      }
+    }
     await append({ type: "turn/start" }, { turn });
     return steps(1, await snapshotSeq({ turn }));
   }
@@ -400,9 +411,10 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
 
   async function drain(resume?: Exclude<ResumePlan, { kind: "clean" }>) {
     let stop = resume ? await guarded(() => resumeTurn(resume)) : await settle().then(() => undefined);
-    while (stop !== "aborted") {
-      // 主人叫停：排队的留着，等下一次 send
-      const batch = takeBatch();
+    for (;;) {
+      // 主人叫停（在一轮里、两轮之间或合并窗口里）：主人的件留着等下一次 send；定时、事件等照常处理
+      const halted = stop === "aborted" || abortRequested;
+      const batch = takeBatch(halted ? (m) => m.source !== "owner" : undefined);
       if (batch.length === 0) break;
       stop = await guarded(() => runTurn(batch));
     }
@@ -444,11 +456,17 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       const source = opts.source ?? "owner";
       const mode = opts.mode ?? "steer";
       const external = opts.external ?? false;
-      // 不属于任何一轮：不带 turn
-      const q = await log.append({ type: "inbox/queued", source, text, external, mode, ...(msgId === undefined ? {} : { msgId }) });
+      let q: HarnessEvent;
+      try {
+        // 不属于任何一轮：不带 turn
+        q = await log.append({ type: "inbox/queued", source, text, external, mode, ...(msgId === undefined ? {} : { msgId }) });
+      } catch (err) {
+        if (msgId !== undefined) seenMsgIds.delete(msgId); // 没落盘就不算收到过，重投时要能进来
+        throw err;
+      }
       emit({ type: "logged", event: q });
       const now = Date.now();
-      if (pending.length === 0) firstPendingAt = now;
+      if (!running) firstPendingAt = now; // 合并窗口从空闲时来的第一件起算
       lastPendingAt = now;
       pending.push({ text, source, mode, external, queuedSeq: q.seq });
       if (running && abortRequested) sentAfterAbort = true;
@@ -462,6 +480,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     abort() {
       if (running) abortRequested = true;
       ac?.abort();
+      wakeSettle?.();
     },
     async whenIdle() {
       while (running) await running;

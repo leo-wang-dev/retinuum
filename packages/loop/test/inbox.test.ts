@@ -121,4 +121,78 @@ describe("inbox", () => {
     expect(received(events, 2)).toHaveLength(20);
     expect(received(events, 3).map((e) => e.text)).toEqual(["事件20", "事件21", "事件22", "事件23", "事件24"]);
   });
+
+  it("abort during the debounce window stops the turn from starting; the message waits for the next send", async () => {
+    const { faux, log, cfg } = await harness();
+    faux.setResponses(replies(2));
+    const t = await createThread({ ...cfg, inbox: { debounceMs: 5000, maxWaitMs: 5000 } });
+    await t.send("算了");
+    const t0 = Date.now();
+    t.abort();
+    await t.whenIdle();
+    expect(Date.now() - t0).toBeLessThan(1000); // 叫停后不用干等合并窗口
+    expect((await log.readAll()).some((e) => e.type === "turn/start")).toBe(false);
+    await t.send("新问题");
+    await t.whenIdle();
+    const events = await log.readAll();
+    expect(events.filter((e) => e.type === "turn/start")).toHaveLength(1);
+    expect(received(events, 1).map((e) => e.text)).toEqual(["算了", "新问题"]);
+  }, 15_000); // 后半段"新问题"正常等满 5 秒合并窗口
+
+  it("after an abort, items from other sources are still processed", async () => {
+    let thread!: ThreadRunner;
+    const { faux, log, cfg } = await harness([
+      hookTool(async () => {
+        await thread.send("到点：喝水", { source: "schedule" });
+        thread.abort();
+      }),
+    ]);
+    faux.setResponses([workCall("c1"), ...replies(2)]);
+    thread = await createThread(cfg);
+    await thread.send("开始");
+    await thread.whenIdle();
+    const events = await log.readAll();
+    expect(received(events, 2).map((e) => e.text)).toEqual(["到点：喝水"]);
+    expect(events.filter((e) => e.type === "turn/end").map((e) => (e as { stop: string }).stop)).toEqual(["aborted", "done"]);
+  });
+
+  it("re-queued schedule items run after resuming a turn that ended aborted", async () => {
+    const path = await tempLogPath();
+    const raw = await openJsonlEventLog(path, key);
+    await raw.append({ type: "inbox/queued", source: "owner", text: "开始", external: false, mode: "steer" });
+    await raw.append({ type: "inbox/received", source: "owner", text: "开始", external: false, mode: "steer", queuedSeq: 1 }, { turn: 1 });
+    await raw.append({ type: "turn/start" }, { turn: 1 });
+    await raw.append({ type: "inbox/queued", source: "schedule", text: "到点：喝水", external: false, mode: "followUp" });
+    await raw.append({ type: "llm/request", model: "m", snapshotSeq: 0, upToSeq: 3 }, { turn: 1, step: 1 });
+    await raw.append({ type: "llm/response", message: fauxAssistantMessage("", { stopReason: "aborted" }) }, { turn: 1, step: 1 });
+    const { faux, log, cfg } = await harness(undefined, path);
+    faux.setResponses(replies(1));
+    const t = await createThread(cfg);
+    await t.whenIdle();
+    expect(received(await log.readAll(), 2).map((e) => e.text)).toEqual(["到点：喝水"]);
+  });
+
+  it("a msgId whose log write failed can be delivered again", async () => {
+    const { faux, log, cfg } = await harness();
+    faux.setResponses(replies(1));
+    let failOnce = true;
+    const flaky = {
+      ...log,
+      key: log.key,
+      lastSeq: () => log.lastSeq(),
+      readAll: () => log.readAll(),
+      append: (b: Parameters<typeof log.append>[0], at?: Parameters<typeof log.append>[1]) => {
+        if (failOnce && b.type === "inbox/queued") {
+          failOnce = false;
+          return Promise.reject(new Error("磁盘满了"));
+        }
+        return log.append(b, at);
+      },
+    };
+    const t = await createThread({ ...cfg, log: flaky });
+    await expect(t.send("提醒", { msgId: "job:1:x" })).rejects.toThrow("磁盘满了");
+    expect(await t.send("提醒", { msgId: "job:1:x" })).toBe(true);
+    await t.whenIdle();
+    expect(received(await log.readAll()).map((e) => e.text)).toEqual(["提醒"]);
+  });
 });
