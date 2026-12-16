@@ -19,8 +19,10 @@ const clip = (s: string, n = 80) => {
 
 function summary(e: HarnessEvent): string {
   switch (e.type) {
+    case "inbox/queued":
+      return `${e.source}/${e.mode}${e.msgId ? ` id=${e.msgId}` : ""} ${clip(e.text)}`;
     case "inbox/received":
-      return `${e.source}/${e.mode} ${clip(e.text)}`;
+      return `${e.source}/${e.mode}${e.queuedSeq ? ` from=#${e.queuedSeq}` : ""} ${clip(e.text)}`;
     case "turn/end":
       return e.error ? `${e.stop} ${clip(e.error)}` : e.stop;
     case "llm/request":

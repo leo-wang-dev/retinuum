@@ -6,7 +6,7 @@ import { createThread, projectContext, type ThreadRunner, type ToolDefinition } 
 import { harness, types } from "./helpers.ts";
 
 /** 执行时回调 during() 的工具，用来在"工具执行中"这个时刻做事。 */
-function hookTool(during: () => Promise<void> | void): ToolDefinition {
+function hookTool(during: () => unknown): ToolDefinition {
   return {
     tool: { name: "work", description: "does work", parameters: obj({}) },
     idempotent: true,
@@ -86,7 +86,9 @@ describe("steer / followUp / abort", () => {
     const thread = await createThread(cfg);
     await thread.send("hello", { mode: "followUp" });
     expect(await thread.whenIdle()).toBe("done");
-    expect((await log.readAll())[0]).toMatchObject({ type: "inbox/received", text: "hello", turn: 1 });
+    const [queued, received] = await log.readAll();
+    expect(queued).toMatchObject({ type: "inbox/queued", text: "hello" });
+    expect(received).toMatchObject({ type: "inbox/received", text: "hello", turn: 1, queuedSeq: queued!.seq });
   });
 
   it("abort mid-stream", async () => {
@@ -158,8 +160,9 @@ describe("steer / followUp / abort", () => {
     await thread.send("新的");
     await thread.whenIdle();
     const inbox = (await log.readAll()).filter((e) => e.type === "inbox/received").map((e) => e.text);
-    // 叫停后主人的新消息（插话）优先，排队的随后处理
-    expect(inbox).toEqual(["go", "新的", "排队的"]);
+    // 叫停后再发一条：和排队的合成一轮，同是主人的消息，按到达顺序
+    expect(inbox).toEqual(["go", "排队的", "新的"]);
+    expect((await log.readAll()).filter((e) => e.type === "turn/start")).toHaveLength(2);
   });
 
   it("a message sent right after abort is handled, not left waiting", async () => {

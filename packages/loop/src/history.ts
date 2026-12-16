@@ -14,6 +14,8 @@ export function fullText(e: HarnessEvent): string {
   switch (e.type) {
     case "inbox/received":
       return e.fullText ?? e.text;
+    case "inbox/queued":
+      return e.text;
     case "notice":
       return e.text;
     case "tool/result":

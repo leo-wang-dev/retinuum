@@ -12,8 +12,13 @@ export type StopReason = "done" | "budget" | "max_steps" | "loop_detected" | "er
 export type InboxSource = "owner" | "schedule" | "event" | "delegate" | "persona" | "approval";
 
 export type EventBody =
-  /** text 是进上下文的版本；消息太长时它被截断，原文放 fullText（history_read 取回）。 */
-  | { type: "inbox/received"; source: InboxSource; text: string; fullText?: string; external: boolean; mode: "steer" | "followUp" }
+  /** 一件到达收件箱：先落盘再处理。不属于任何一轮，不进上下文；msgId 是渠道的消息编号，用来去重。 */
+  | { type: "inbox/queued"; source: InboxSource; text: string; external: boolean; mode: "steer" | "followUp"; msgId?: string }
+  /**
+   * 一件进入上下文。queuedSeq 指回它的 inbox/queued。
+   * text 是进上下文的版本；消息太长时被截断，原文在 inbox/queued 里（早期日志放在 fullText），用 history_read 取回。
+   */
+  | { type: "inbox/received"; source: InboxSource; text: string; fullText?: string; external: boolean; mode: "steer" | "followUp"; queuedSeq?: number }
   /** 冻结的提示前缀；只在变化时写一条。 */
   | { type: "context/snapshot"; systemPrompt: string; toolNames: string[] }
   | { type: "turn/start" }

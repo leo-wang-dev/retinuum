@@ -44,6 +44,7 @@ export async function harness(
     tools,
     systemPrompt: "you are main",
     cwd: tmpdir(),
+    inbox: { debounceMs: 0 }, // 测试默认不等合并窗口；专门测合并的用例自己设
   };
   return { faux, log, cfg };
 }

@@ -139,7 +139,9 @@ export async function runFixture(llm: LlmClient, fx: Fixture, dir: string): Prom
   const before = contextTokens(await log.readAll(), log.lastSeq(), []);
 
   const cfg = { llm, tools, systemPrompt: fx.systemPrompt, cwd: dir };
+  // 评测一问一答，不需要合并窗口
   const warm = await createThread({
+    inbox: { debounceMs: 0 },
     ...cfg,
     log,
     limits: { compaction: { ratio: 1, cap: Math.floor(before * 0.6), keepTailTokens: Math.floor(before * 0.1), clearMinChars: 1e9, clearAtLeastTokens: 0 } },
@@ -159,7 +161,7 @@ export async function runFixture(llm: LlmClient, fx: Fixture, dir: string): Prom
     await copyFile(base, path);
     const qlog = await openJsonlEventLog(path, key);
     const n = qlog.lastSeq();
-    const t = await createThread({ ...cfg, log: qlog, limits: { maxSteps: 6, compaction: { ratio: 1, cap: 1e9 } } });
+    const t = await createThread({ ...cfg, log: qlog, inbox: { debounceMs: 0 }, limits: { maxSteps: 6, compaction: { ratio: 1, cap: 1e9 } } });
     await t.send(`根据我们之前的对话回答，尽量简短：${q.q}`);
     await t.whenIdle();
     const added = (await qlog.readAll()).filter((e) => e.seq > n);
