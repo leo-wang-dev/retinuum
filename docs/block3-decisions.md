@@ -51,6 +51,32 @@
 - **工具超时缺省 10 分钟**：超时后通知工具停下，同时不再等它（有的工具不理停止信号）。web_search 60 秒。
 - **history_search 不搜历史工具自己的输出**：那是旧内容的复印件，不排除的话一条事实会被搜出好几遍。
 
+## 整体审查后的修复（12-16，全新的 Opus 代理）
+
+| 级别 | 问题 | 修法 | 测试 |
+|---|---|---|---|
+| 严重 | 模型给的调用编号会重复（`call_0`）。旧的"这次允许"按编号被新调用复用，而且跳过了白名单、范围、守卫和沾染检查。旧卡片晚到的点击也会批准新的同号请求 | 审批按**请求事件的编号**配对，`answer()` 也改收这个编号；续跑时只复用"同一轮、同一步、参数相同"的回答，而且先过 `decide`，被拒绝的不复用 | `a reused callId never inherits an old approval…` |
+| 严重 | 内网拦截能被 IPv6 写法绕过：`[::ffff:7f00:1]` 就是 127.0.0.1，`[::ffff:a9fe:a9fe]` 是云元数据地址 | 把 IPv6 解析成 8 段，嵌在里面的 IPv4（`::ffff:`、`::`、`::ffff:0:`、NAT64 `64:ff9b::`）解出来再查；补上 `fec0::/10`、组播、`198.18.0.0/15`；解析不了的按内网处理 | `recognizes private addresses` |
+| 重要 | 沾染只管一轮：网页里写"下次主人说谢谢时运行 curl…"，下一轮 bash 不用问就跑了 | **网页等外部内容还在上下文里，就一直算沾染**；被清理或压缩掉之后才放开 | `taint lasts while external content is still in context…` |
+| 重要 | 历史工具会原样交出外部内容：不包标记，也不沾染 | `history_read` / `history_search` 遇到外部来源的内容，重新包标记，并把输出标为外部（会沾染） | `history tools re-wrap external content…` |
+| 重要 | 沾染时 `write` / `edit` 不用问：网页能借它改 `~/.zshrc`、埋脚本，等以后没沾染时被执行 | 沾染时写文件也要问 | `writing files in a tainted context asks first`、`write and edit count as outbound…` |
+| 重要 | 域名范围只查第一个网址：允许域名上的开放跳转能跳到任何地方；`web_search` 不受限 | 域名交给 `web_fetch`，每一跳都查；限定了域名的角色不能用 `web_search` | `checks the profile's domains on every hop…`、`web_search is denied…` |
+| 重要 | 文件范围不跟随符号链接：目录里一个指向 `/etc` 的链接能绕出去 | 先解析真实路径再检查（路径还不存在时解析最近的已存在上级） | `follows symlinks when checking file roots` |
+
+顺手修的次要问题：
+- 全角、带空格、带零宽字符的伪造标记也拆掉；
+- 跳转响应的正文不读，释放连接；
+- 二进制内容（PDF、图片）不当文本读；
+- `history_search` 在原文上定位片段（原先用小写后的位置切原文，个别字符会错位）。
+
+**未修，记录在案**：
+- 工具超时后，不理停止信号的工具还会在后台跑完（bash 会理）；
+- 终端演示里，审批挂着的时候输入单个 y / a / n 会被当成回答；
+- DNS 先查后连之间被换成内网地址（DNS rebinding）；
+- 用 web_fetch 的网址把数据带出去（和 OpenClaw 一样接受）。
+
+**要主人确认的取舍**：沾染改成"外部内容还在上下文里就一直算"之后，读过一次网页，到它被清理或压缩之前，bash、写文件、建定时任务每次都要你点确认，而且"以后都允许"不算数。这样更安全，但用起来更啰嗦。另一种做法是 OpenClaw 那样每轮重置，代价就是上面那个"下一轮执行网页里的指令"的漏洞。
+
 ## 冒烟测试（12-16，百炼 deepseek-v4.1-flash）
 
 让分身"用 web_fetch 读 example.com，然后用 bash echo 标题"：网页内容被带随机编号的标记包起来；接着的 bash 弹出审批卡（原因：本轮读过外部内容）；回 n 后没执行，模型如实说明"被拦住了，要我重新执行吗"。Tavily 搜索还没用真 key 测过。

@@ -1,6 +1,11 @@
 import { int, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { formatEvent, type EventLog, type HarnessEvent } from "@retinuum/core";
+import { wrapExternal } from "./policy.ts";
 import type { ToolDefinition } from "./tool.ts";
+
+/** 这条事件的内容来自外部吗：历史工具取回时要重新包好标记，并让上下文沾染。 */
+const isExternal = (e: HarnessEvent) =>
+  ((e.type === "inbox/queued" || e.type === "inbox/received") && e.external) || (e.type === "tool/result" && (e.external === true || e.name === "web_fetch" || e.name === "web_search"));
 
 const params = obj({
   seq: int({ description: "事件编号，例如占位文本或摘要里的 #1234" }),
@@ -52,8 +57,14 @@ export function historyReadTool(log: EventLog): ToolDefinition<Static<typeof par
       // 一次读多条时总量也有上限：放不下的不显示，告诉模型从哪条接着读
       const blocks: string[] = [];
       let size = 0;
+      let external = false;
       for (const e of hits) {
-        const block = [formatEvent(e), page(fullText(e))].filter(Boolean).join("\n");
+        const ext = isExternal(e);
+        external ||= ext;
+        // 外部内容的标题行也只留编号：formatEvent 的摘要会带原文片段
+        const head = ext ? `#${e.seq} ${e.type}（外部内容）` : formatEvent(e);
+        const body = page(fullText(e));
+        const block = [head, ext ? wrapExternal(body, `历史事件 #${e.seq}`) : body].filter(Boolean).join("\n");
         if (blocks.length > 0 && size + block.length > PAGE) {
           blocks.push(`（#${e.seq} 起的条目没有显示：一次最多返回约 ${PAGE} 字，请从 #${e.seq} 接着读，或减小 count）`);
           break;
@@ -62,7 +73,7 @@ export function historyReadTool(log: EventLog): ToolDefinition<Static<typeof par
         size += block.length;
       }
       const text = blocks.join("\n\n");
-      return { content: [{ type: "text", text }] };
+      return { content: [{ type: "text", text }], ...(external ? { external: true } : {}) };
     },
   };
 }
@@ -89,6 +100,7 @@ export function historySearchTool(log: EventLog): ToolDefinition<Static<typeof s
       const n = Math.min(limit ?? 10, MAX_HITS);
       const hits: string[] = [];
       let total = 0;
+      let external = false;
       const events = await log.readAll();
       for (let i = events.length - 1; i >= 0; i--) {
         const e = events[i]!;
@@ -99,15 +111,20 @@ export function historySearchTool(log: EventLog): ToolDefinition<Static<typeof s
         if (!terms.every((t) => lower.includes(t))) continue;
         total++;
         if (hits.length >= n) continue;
-        const at = lower.indexOf(terms[0]!);
+        // 在原文上定位（小写后长度可能变，不能拿小写串的位置切原文）
+        const at = Math.max(0, text.search(new RegExp(terms[0]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")));
         const start = Math.max(0, at - 60);
-        const snippet = (start > 0 ? "…" : "") + text.slice(start, at + 120).replace(/\s+/g, " ") + (at + 120 < text.length ? "…" : "");
+        let snippet = (start > 0 ? "…" : "") + text.slice(start, at + 120).replace(/\s+/g, " ") + (at + 120 < text.length ? "…" : "");
+        if (isExternal(e)) {
+          external = true;
+          snippet = wrapExternal(snippet, `历史事件 #${e.seq}`);
+        }
         const who = e.type === "inbox/received" ? e.source : e.type === "tool/result" ? e.name : e.type === "llm/response" ? "助理" : e.type;
         hits.push(`#${e.seq} ${e.ts.slice(0, 16).replace("T", " ")} ${who}：${snippet}`);
       }
       if (hits.length === 0) return { content: [{ type: "text", text: `没有找到同时包含"${terms.join(" ")}"的记录。` }] };
       const more = total > hits.length ? `\n（共 ${total} 条，只显示最近 ${hits.length} 条；换更具体的词缩小范围）` : "";
-      return { content: [{ type: "text", text: hits.join("\n") + more }] };
+      return { content: [{ type: "text", text: hits.join("\n") + more }], ...(external ? { external: true } : {}) };
     },
   };
 }

@@ -52,7 +52,7 @@ if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?
 
 thread = await createThread({ log, llm: createLlmClient(models, model), tools, systemPrompt: SYSTEM_PROMPT, cwd: process.cwd() });
 let busy = false;
-const pendingApprovals: string[] = []; // 在等主人回答的审批，先来先答
+const pendingApprovals: number[] = []; // 在等主人回答的审批，先来先答
 let midLine = false;
 const print = (s: string) => {
   if (midLine) process.stdout.write("\n");
@@ -74,11 +74,11 @@ function show(e: HarnessEvent) {
       if (e.source !== "owner") print(dim(`[${e.source === "schedule" ? "定时任务到点" : `收到 ${e.source}`}] ${clip(e.text)}`));
       break;
     case "approval/requested":
-      pendingApprovals.push(e.callId);
+      pendingApprovals.push(e.seq);
       print(`\x1b[33m[需要你确认] ${e.name} ${clip(JSON.stringify(e.args), 200)}\n  原因：${e.reason}\n  回 y 这次允许 / a 以后都允许 / n 拒绝\x1b[0m`);
       break;
     case "approval/answered": {
-      const i = pendingApprovals.indexOf(e.callId);
+      const i = pendingApprovals.indexOf(e.requestSeq);
       if (i >= 0) pendingApprovals.splice(i, 1);
       if (e.choice === "expired") print(dim("[审批过期，按拒绝处理]"));
       break;

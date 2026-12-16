@@ -19,22 +19,59 @@ const TIMEOUT_MS = 30_000;
 const ok = (text: string): ToolOutput => ({ content: [{ type: "text", text }] });
 const fail = (text: string): ToolOutput => ({ content: [{ type: "text", text }], isError: true });
 
-/** 内网、本机、链路本地、云元数据等地址：网页抓取不许碰（防 SSRF）。 */
-export function isPrivateAddress(addr: string): boolean {
-  const a = addr.toLowerCase().replace(/^\[|\]$/g, "");
-  const v4 = a.startsWith("::ffff:") ? a.slice(7) : a;
-  if (isIP(v4) === 4) {
-    const [p, q] = v4.split(".").map(Number) as [number, number];
-    return p === 0 || p === 10 || p === 127 || (p === 169 && q === 254) || (p === 172 && q >= 16 && q <= 31) || (p === 192 && q === 168) || (p === 100 && q >= 64 && q <= 127) || p >= 224;
+function v4Private(a: number, b: number): boolean {
+  return (
+    a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 169 && b === 254) || // 链路本地、云元数据
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) || // 运营商级 NAT
+    (a === 198 && (b === 18 || b === 19)) // 基准测试网段
+  );
+}
+
+/** IPv6 文本 → 8 个 16 位段；不合法返回 undefined。 */
+function v6Groups(addr: string): number[] | undefined {
+  let s = addr;
+  const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(s);
+  if (dotted) {
+    const [a, b, c, d] = dotted[1]!.split(".").map(Number) as [number, number, number, number];
+    s = s.slice(0, -dotted[1]!.length) + `${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
   }
-  if (isIP(a) === 6) return a === "::" || a === "::1" || /^f[cd]/.test(a) || /^fe[89ab]/.test(a);
-  return false;
+  const [head, tail] = s.split("::") as [string, string | undefined];
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const fill = s.includes("::") ? 8 - h.length - t.length : 0;
+  const groups = [...h, ...Array(fill).fill("0"), ...t].map((g) => parseInt(g, 16));
+  return groups.length === 8 && groups.every((g) => g >= 0 && g <= 0xffff) ? groups : undefined;
+}
+
+/** 内网、本机、链路本地、云元数据等地址：网页抓取不许碰（防 SSRF）。IPv6 里嵌着的 IPv4 也解出来查。 */
+export function isPrivateAddress(addr: string): boolean {
+  const a = addr.toLowerCase().replace(/^\[|\]$/g, "").replace(/%.*$/, ""); // 去掉 IPv6 的接口后缀 %en0
+  if (isIP(a) === 4) {
+    const [p, q] = a.split(".").map(Number) as [number, number];
+    return v4Private(p, q);
+  }
+  if (isIP(a) !== 6) return false;
+  const g = v6Groups(a);
+  if (!g) return true; // 解析不了的按内网处理
+  const zero = (n: number) => g.slice(0, n).every((x) => x === 0);
+  // 嵌 IPv4 的几种写法：::ffff:a.b.c.d、::a.b.c.d、::ffff:0:a.b.c.d、64:ff9b::a.b.c.d
+  const embedded = (zero(5) && (g[5] === 0xffff || g[5] === 0)) || (zero(4) && g[4] === 0xffff && g[5] === 0) || (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0));
+  if (embedded) {
+    if (zero(7) && g[7]! <= 1) return true; // :: 和 ::1
+    return v4Private(g[6]! >> 8, g[6]! & 0xff);
+  }
+  const first = g[0]!;
+  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xffc0) === 0xfec0 || (first & 0xff00) === 0xff00;
 }
 
 /** 检查一个地址能不能抓：协议、主机名解析出来的每个 IP。返回拒绝理由或 undefined。 */
-async function checkUrl(url: URL, allowHosts: Set<string>): Promise<string | undefined> {
+async function checkUrl(url: URL, allowHosts: Set<string>, domains?: string[]): Promise<string | undefined> {
   if (url.protocol !== "http:" && url.protocol !== "https:") return `只支持 http/https：${url.href}`;
   const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (domains && !domains.some((d) => host === d || host.endsWith(`.${d}`))) return `${host} 不在允许的域名里`;
   if (allowHosts.has(host)) return undefined;
   if (host === "localhost" || host.endsWith(".localhost")) return `不能访问本机或内网地址：${host}`;
   let addrs: string[];
@@ -100,17 +137,22 @@ export function webFetchTool(opts: WebFetchOptions = {}): ToolDefinition<Static<
       try {
         // 自己处理跳转：每一跳都要过内网检查
         for (let hop = 0; ; hop++) {
-          const bad = await checkUrl(current, allowHosts);
+          const bad = await checkUrl(current, allowHosts, ctx.domains);
           if (bad) return fail(bad);
           const res = await fetch(current, { redirect: "manual", signal, headers: { "user-agent": "Mozilla/5.0 (Retinuum web_fetch)", accept: "text/html,text/plain,application/json;q=0.9,*/*;q=0.5" } });
           const location = res.headers.get("location");
           if (res.status >= 300 && res.status < 400 && location) {
+            await res.body?.cancel(); // 跳转响应的正文不读，释放连接
             if (hop >= MAX_REDIRECTS) return fail(`跳转太多次（超过 ${MAX_REDIRECTS} 次）`);
             current = new URL(location, current);
             continue;
           }
           if (!res.ok) return fail(`HTTP ${res.status}：${current.href}`);
           const type = res.headers.get("content-type") ?? "";
+          if (type && !/^text\/|html|json|xml|javascript/i.test(type)) {
+            await res.body?.cancel();
+            return fail(`不是文本内容（${type}），没有读取：${current.href}`);
+          }
           const raw = await readCapped(res);
           const text = /html/i.test(type) ? htmlToMarkdown(raw, current.href) : raw;
           if (offset === 0 && text.length <= PAGE) return ok(text);

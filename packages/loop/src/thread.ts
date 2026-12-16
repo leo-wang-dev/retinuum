@@ -70,7 +70,7 @@ export interface ThreadRunner {
   /** 只停当前这一轮：掐断模型流、杀掉运行中的工具；排队的消息留到下次 send 再处理。 */
   abort(): void;
   /** 回答一个审批请求（callId 来自 approval/requested）；没有在等的请求返回 false。 */
-  answer(callId: string, choice: "once" | "always" | "deny"): boolean;
+  answer(requestSeq: number, choice: "once" | "always" | "deny"): boolean;
   /** 等到循环停下；返回最近一轮的停止原因。 */
   whenIdle(): Promise<StopReason | undefined>;
 }
@@ -102,7 +102,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   let firstPendingAt = 0; // 合并窗口：这批第一件和最近一件到达的时间
   let lastPendingAt = 0;
   let wakeSettle: (() => void) | undefined; // 叫停时提前结束合并窗口
-  const waiters = new Map<string, (c: ApprovalChoice) => void>(); // 正在等主人回答的审批
+  const waiters = new Map<number, (c: ApprovalChoice) => void>(); // 正在等主人回答的审批，按请求事件编号
   let ac: AbortController | undefined; // 当前这一轮的中断开关
   let running: Promise<void> | undefined;
   let lastStop: StopReason | undefined;
@@ -182,6 +182,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
             cwd: cfg.cwd,
             signal: AbortSignal.any([ac!.signal, timeout.signal]),
             key: log.key,
+            ...(cfg.profile?.domains ? { domains: cfg.profile.domains } : {}),
             onProcess: async (p) => void (await append({ type: "tool/process", callId: call.id, ...p }, at)),
           }),
           new Promise<ToolOutput>((_, reject) => {
@@ -196,11 +197,11 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       } finally {
         clearTimeout(timer);
       }
-      // 外部内容（网页、搜索结果）包起来；读过它，本轮就"沾了外部内容"
+      // 外部内容（网页、搜索结果）包起来；它留在上下文里期间，对外动作要先问主人
       if (def!.external && !out.isError)
-        out = { ...out, content: out.content.map((c) => (c.type === "text" ? { ...c, text: wrapExternal(c.text, call.name) } : c)) };
+        out = { ...out, external: true, content: out.content.map((c) => (c.type === "text" ? { ...c, text: wrapExternal(c.text, call.name) } : c)) };
     }
-    await append({ type: "tool/result", callId: call.id, name: call.name, content: out.content, isError: out.isError ?? false }, at);
+    await append({ type: "tool/result", callId: call.id, name: call.name, content: out.content, isError: out.isError ?? false, ...(out.external ? { external: true } : {}) }, at);
   }
 
   /**
@@ -209,54 +210,71 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
    */
   async function permit(call: ToolCall, def: ToolDefinition, args: unknown, at: At): Promise<"ok" | "aborted" | string> {
     const events = await log.readAll();
-    const prior = events.findLast((e) => e.type === "approval/answered" && e.callId === call.id);
-    if (prior?.type === "approval/answered" && (prior.choice === "once" || prior.choice === "always")) return "ok";
-    const inTurn = events.filter((e) => e.turn === turn);
-    const tainted = inTurn.some(
-      (e) => (e.type === "inbox/received" && e.external) || (e.type === "tool/result" && !e.isError && toolMap.get(e.name)?.external === true),
-    );
     const key = approvalKey(call.name, args);
-    const keyOf = new Map<string, string>();
+    // 审批按请求事件的编号配对：模型给的调用编号会重复（call_0），不能用来认
+    const keyOfRequest = new Map<number, string>();
     const always = new Set<string>();
     for (const e of events) {
-      if (e.type === "approval/requested") keyOf.set(e.callId, approvalKey(e.name, e.args));
-      if (e.type === "approval/answered" && e.choice === "always") always.add(keyOf.get(e.callId) ?? "");
+      if (e.type === "approval/requested") keyOfRequest.set(e.seq, approvalKey(e.name, e.args));
+      if (e.type === "approval/answered" && e.choice === "always") always.add(keyOfRequest.get(e.requestSeq) ?? "");
     }
     const d = decide(cfg.profile ?? { tools: ["*"] }, cfg.guards ?? [], {
       name: call.name,
       args,
       def,
-      tainted,
+      tainted: contextTainted(events),
       alwaysAllowed: always.has(key),
       cwd: cfg.cwd,
     });
     if (d.kind === "allow") return "ok";
     if (d.kind === "deny") return `没有执行：${d.reason}`;
 
-    const ownerHere = inTurn.some((e) => e.type === "inbox/received" && e.source === "owner");
+    // 续跑：同一轮同一步里，这个调用（编号和参数都相同）已经批准、还没开始执行，就用那次的回答
+    const prior = events.findLast((e) => e.type === "approval/answered" && e.turn === turn && e.step === at.step && e.callId === call.id);
+    if (prior?.type === "approval/answered" && (prior.choice === "once" || prior.choice === "always") && keyOfRequest.get(prior.requestSeq) === key) return "ok";
+
+    const ownerHere = events.some((e) => e.turn === turn && e.type === "inbox/received" && e.source === "owner");
     const ms = ownerHere ? (cfg.approval?.ownerTimeoutMs ?? 5 * 60_000) : (cfg.approval?.backgroundTimeoutMs ?? 30 * 60_000);
     const signal = ac!.signal;
+    // 先落盘拿到请求编号、挂好等待，再通知订阅者：订阅者看到请求立刻回答也接得住
+    const req = await log.append({ type: "approval/requested", callId: call.id, name: call.name, args, reason: d.reason, expiresAt: new Date(Date.now() + ms).toISOString() }, at);
     const answer = new Promise<ApprovalChoice>((resolve) => {
       const timer = setTimeout(() => done("expired"), ms);
       const onAbort = () => done("aborted");
       function done(c: ApprovalChoice) {
         clearTimeout(timer);
         signal.removeEventListener("abort", onAbort);
-        waiters.delete(call.id);
+        waiters.delete(req.seq);
         resolve(c);
       }
       if (signal.aborted) return done("aborted");
       signal.addEventListener("abort", onAbort);
-      waiters.set(call.id, done);
+      waiters.set(req.seq, done);
     });
-    // 先挂好等待，再写请求：订阅者看到请求立刻回答也接得住
-    await append({ type: "approval/requested", callId: call.id, name: call.name, args, reason: d.reason, expiresAt: new Date(Date.now() + ms).toISOString() }, at);
+    emit({ type: "logged", event: req });
     const choice = await answer;
-    await append({ type: "approval/answered", callId: call.id, choice }, at);
+    await append({ type: "approval/answered", callId: call.id, requestSeq: req.seq, choice }, at);
     if (choice === "once" || choice === "always") return "ok";
     if (choice === "aborted") return "aborted";
     if (choice === "expired") return `没有执行：等了 ${Math.round(ms / 60_000)} 分钟没人回应，按拒绝处理（${d.reason}）`;
     return `主人拒绝了，没有执行（${d.reason}）`;
+  }
+
+  /**
+   * 上下文里还有外部内容吗（网页、陌生来信，或历史工具取回的这类内容）？
+   * 只看还在上下文里的：被清理或被压缩掉的不算（摘要是模型写的转述，风险接受）。
+   */
+  function contextTainted(events: HarnessEvent[]): boolean {
+    const comp = events.findLast((e) => e.type === "context/compacted");
+    const from = comp?.type === "context/compacted" ? comp.firstKeptSeq : 0;
+    const cleared = new Set<number>();
+    for (const e of events) if (e.type === "context/cleared") e.seqs.forEach((s) => cleared.add(s));
+    return events.some(
+      (e) =>
+        e.seq >= from &&
+        !cleared.has(e.seq) &&
+        ((e.type === "inbox/received" && e.external) || (e.type === "tool/result" && !e.isError && (e.external || toolMap.get(e.name)?.external === true))),
+    );
   }
 
   /** 跑完一条回复里的工具调用；返回本轮该停的原因（没有则继续下一步）。resume：续跑时已有结果的跳过、中断的补结果。 */
@@ -567,8 +585,8 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       running ??= drain();
       return true;
     },
-    answer(callId, choice) {
-      const w = waiters.get(callId);
+    answer(requestSeq, choice) {
+      const w = waiters.get(requestSeq);
       if (!w) return false;
       w(choice);
       return true;

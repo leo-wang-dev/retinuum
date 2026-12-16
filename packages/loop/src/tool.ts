@@ -7,9 +7,12 @@ export interface ToolContext {
   key: ThreadKey;
   /** 工具起了独立进程组时调用（先于命令结束），记进日志；进程被杀后续跑时据此清理残留。 */
   onProcess?: (p: ProcessInfo) => Promise<void>;
+  /** 权限档案限定的域名（不填不限）：联网工具每一跳都要检查。 */
+  domains?: string[];
 }
 
-export type ToolOutput = { content: (TextContent | ImageContent)[]; isError?: boolean };
+/** external：这次的输出含外部内容（工具已自行包好标记），会让上下文沾染。 */
+export type ToolOutput = { content: (TextContent | ImageContent)[]; isError?: boolean; external?: boolean };
 
 export interface ToolDefinition<A = any> {
   /** 给模型看的：name、description、parameters（JSON Schema）。 */

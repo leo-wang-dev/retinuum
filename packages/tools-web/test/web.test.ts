@@ -25,6 +25,9 @@ beforeAll(async () => {
     } else if (req.url === "/json") {
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ ok: true }));
+    } else if (req.url === "/pdf") {
+      res.setHeader("content-type", "application/pdf");
+      res.end("%PDF-1.4 binary");
     } else if (req.url === "/redirect") {
       res.statusCode = 302;
       res.setHeader("location", "http://169.254.169.254/latest/meta-data/");
@@ -83,7 +86,7 @@ describe("web_fetch", () => {
   });
 
   it("recognizes private addresses", () => {
-    for (const a of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "0.0.0.0", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "100.64.0.1"])
+    for (const a of ["::ffff:7f00:1", "::ffff:a9fe:a9fe", "::7f00:1", "64:ff9b::7f00:1", "fec0::1", "198.18.0.1", "fe80::1%en0", "::ffff:0:7f00:1", "127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "0.0.0.0", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "100.64.0.1"])
       expect(isPrivateAddress(a), a).toBe(true);
     for (const a of ["8.8.8.8", "172.32.0.1", "1.1.1.1", "2606:4700::1111"]) expect(isPrivateAddress(a), a).toBe(false);
   });
@@ -116,5 +119,15 @@ describe("web_search", () => {
     const r = await webSearchTool({ apiKey: "k", fetch: failing }).execute({ query: "x" }, ctx);
     expect(r.isError).toBe(true);
     expect(text(r)).toContain("401");
+  });
+
+  it("checks the profile's domains on every hop and refuses binary content", async () => {
+    const strict = { ...ctx, domains: ["example.com"] };
+    const r = await webFetchTool({ allowHosts: ["127.0.0.1"] }).execute({ url: `${base}/article` }, strict);
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("不在允许的域名");
+    const bin = await webFetchTool({ allowHosts: ["127.0.0.1"] }).execute({ url: `${base}/pdf` }, ctx);
+    expect(bin.isError).toBe(true);
+    expect(text(bin)).toContain("application/pdf");
   });
 });
