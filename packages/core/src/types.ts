@@ -1,4 +1,5 @@
 import type { AssistantMessage, ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { ProcessInfo } from "./process.ts";
 
 /** 信任域：内核据此过滤记忆、历史、工具和凭证。 */
 export type TrustDomain = { kind: "owner" | "group" | "visitor" | "persona"; id: string };
@@ -21,6 +22,8 @@ export type EventBody =
   /** args：模型给的原文；parsedArgs：校验并转换后实际用于执行的参数（未执行的调用没有）。 */
   | { type: "tool/call"; callId: string; name: string; args: unknown; parsedArgs?: unknown }
   | { type: "tool/started"; callId: string }
+  /** 工具起了一个独立进程组（bash）：续跑时据此清理残留。 */
+  | ({ type: "tool/process"; callId: string } & ProcessInfo)
   | { type: "tool/result"; callId: string; name: string; content: (TextContent | ImageContent)[]; isError: boolean }
   | { type: "budget/charged"; usd: number; inputTokens: number; outputTokens: number; model: string }
   /** 系统注入给模型的话，例如打转提示。 */

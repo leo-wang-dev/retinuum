@@ -1,9 +1,10 @@
+import { spawn } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { obj, str } from "@earendil-works/pi-schema";
-import type { HarnessEvent } from "@retinuum/core";
+import { groupAlive, type HarnessEvent } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
-import { INTERRUPTED_TEXT, createThread, planResume, type ToolDefinition } from "../src/index.ts";
+import { INTERRUPTED_TEXT, KILLED_NOTE, createThread, planResume, type ToolDefinition } from "../src/index.ts";
 import { harness, tempLogPath } from "./helpers.ts";
 
 /** 计数工具：记录真正执行了几次。 */
@@ -92,7 +93,7 @@ describe("crash resume", () => {
     expect(r.runs()).toBe(0);
     const [res] = results(r.events, "c1");
     expect(res).toMatchObject({ isError: true, content: [{ type: "text", text: INTERRUPTED_TEXT }] });
-    expect(INTERRUPTED_TEXT).toBe("执行被中断，结果未知，请自行确认后再决定是否重试。");
+    expect(INTERRUPTED_TEXT).toBe("助理进程重启，这个调用被中断，结果未知：命令可能执行了一部分，原输出已丢失。请自行确认后再决定是否重试。");
     expect(r.events.at(-1)).toMatchObject({ type: "turn/end", stop: "done" });
   });
 
@@ -131,6 +132,43 @@ describe("crash resume", () => {
     expect(await t.whenIdle()).toBe("done");
     const ends = (await log.readAll()).filter((e) => e.type === "turn/end");
     expect(ends.map((e) => e.turn)).toEqual([1, 2]);
+  });
+});
+
+describe("orphaned processes", () => {
+  it("a still-running process group of an interrupted call is killed on resume", async () => {
+    // 工具起了一个独立进程组并上报，然后"进程被杀"：日志停在 tool/process 之后，那个进程组还活着
+    let pgid = 0;
+    const spawner: ToolDefinition<{ text: string }> = {
+      tool: { name: "run", description: "run", parameters: obj({ text: str() }) },
+      idempotent: false,
+      async execute(_a, ctx) {
+        const startedAt = Date.now();
+        const child = spawn("bash", ["-lc", "sleep 30"], { detached: true, stdio: "ignore" });
+        child.unref();
+        pgid = child.pid!;
+        await ctx.onProcess?.({ pgid, command: "bash -lc sleep 30", startedAt });
+        return { content: [{ type: "text", text: "started" }] };
+      },
+    };
+    const path = await tempLogPath();
+    const first = await harness([spawner], path);
+    first.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("run", { text: "x" }, { id: "c1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("done"),
+    ]);
+    const t = await createThread(first.cfg);
+    await t.send("go");
+    await t.whenIdle();
+    await cutAfter(path, (e) => e.type === "tool/process");
+    expect(groupAlive(pgid)).toBe(true);
+
+    const r = await restart(path, "run", false, ["done"]);
+    await new Promise((res) => setTimeout(res, 300));
+    expect(groupAlive(pgid)).toBe(false);
+    const [res] = results(r.events, "c1");
+    expect(res).toMatchObject({ isError: true, content: [{ type: "text", text: INTERRUPTED_TEXT + KILLED_NOTE(pgid) }] });
+    expect(KILLED_NOTE(pgid)).toContain(String(pgid));
   });
 });
 

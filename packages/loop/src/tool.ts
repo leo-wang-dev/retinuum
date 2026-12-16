@@ -1,10 +1,12 @@
 import type { ImageContent, TextContent, Tool } from "@earendil-works/pi-ai";
-import type { ThreadKey } from "@retinuum/core";
+import type { ProcessInfo, ThreadKey } from "@retinuum/core";
 
 export interface ToolContext {
   cwd: string;
   signal: AbortSignal;
   key: ThreadKey;
+  /** 工具起了独立进程组时调用（先于命令结束），记进日志；进程被杀后续跑时据此清理残留。 */
+  onProcess?: (p: ProcessInfo) => Promise<void>;
 }
 
 export type ToolOutput = { content: (TextContent | ImageContent)[]; isError?: boolean };

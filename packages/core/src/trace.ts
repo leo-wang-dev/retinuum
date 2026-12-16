@@ -35,6 +35,8 @@ function summary(e: HarnessEvent): string {
       return `${e.name} ${clip(JSON.stringify(e.args))}`;
     case "tool/started":
       return e.callId;
+    case "tool/process":
+      return `pgid=${e.pgid} ${clip(e.command)}`;
     case "tool/result": {
       const text = e.content.flatMap((c) => (c.type === "text" ? [c.text] : ["[image]"])).join(" ");
       return `${e.name}${e.isError ? " ERROR" : ""} ${clip(text)}`;

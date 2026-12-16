@@ -29,4 +29,9 @@ describe("trace", () => {
     const argPart = line.slice(line.indexOf("write ") + 6);
     expect(argPart.length).toBeLessThanOrEqual(80);
   });
+
+  it("shows process group of a tool", () => {
+    const e = { seq: 9, ts: "2026-12-16T05:51:30.000Z", type: "tool/process", callId: "c", pgid: 65799, command: "bash -lc sleep 30", startedAt: 0, turn: 1, step: 1 } as unknown as HarnessEvent;
+    expect(formatEvent(e)).toMatch(/tool\/process pgid=65799 bash -lc sleep 30$/);
+  });
 });

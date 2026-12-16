@@ -1,5 +1,5 @@
 import { isContextOverflow, validateToolArguments, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
-import type { EventBody, EventLog, HarnessEvent, InboxSource, LlmClient, LlmDelta, StopReason } from "@retinuum/core";
+import { reapOrphan, type EventBody, type EventLog, type HarnessEvent, type InboxSource, type LlmClient, type LlmDelta, type StopReason } from "@retinuum/core";
 import {
   assistantText,
   checkSummary,
@@ -16,7 +16,7 @@ import { historyReadTool } from "./history.ts";
 import { contextTokens } from "./tokens.ts";
 import { defaultLimits, repeatCount, spentToday, type BudgetSource, type Limits } from "./gates.ts";
 import { projectContext } from "./project.ts";
-import { INTERRUPTED_TEXT, planResume, type ResumePlan } from "./resume.ts";
+import { INTERRUPTED_TEXT, KILLED_NOTE, planResume, type ResumePlan } from "./resume.ts";
 import type { ToolDefinition, ToolOutput } from "./tool.ts";
 
 export interface ThreadConfig {
@@ -128,7 +128,12 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     } else {
       await append({ type: "tool/started", callId: call.id }, at);
       try {
-        out = await def!.execute(parsedArgs, { cwd: cfg.cwd, signal: ac!.signal, key: log.key });
+        out = await def!.execute(parsedArgs, {
+          cwd: cfg.cwd,
+          signal: ac!.signal,
+          key: log.key,
+          onProcess: async (p) => void (await append({ type: "tool/process", callId: call.id, ...p }, at)),
+        });
       } catch (err) {
         out = fail(errText(err));
       }
@@ -147,7 +152,11 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     for (const call of calls) {
       if (resume?.done.has(call.id)) continue;
       if (resume?.interrupted.has(call.id)) {
-        await append({ type: "tool/result", callId: call.id, name: call.name, content: fail(INTERRUPTED_TEXT).content, isError: true }, at);
+        // 上次进程被杀时这个调用起的进程组可能还在跑，输出已无人接收：直接杀掉，让状态确定下来
+        let text = INTERRUPTED_TEXT;
+        for (const e of await log.readAll())
+          if (e.type === "tool/process" && e.callId === call.id && reapOrphan(e) === "killed") text += KILLED_NOTE(e.pgid);
+        await append({ type: "tool/result", callId: call.id, name: call.name, content: fail(text).content, isError: true }, at);
         continue;
       }
       await runCall(call, at, message.stopReason === "length", batch, resume?.logged.has(call.id) ?? false);

@@ -77,6 +77,27 @@ describe("basic tools", () => {
     expect(text(r)).toContain("3");
   });
 
+  it("bash reports its process group before the command finishes", async () => {
+    const seen: { pgid: number; command: string; alive: boolean }[] = [];
+    const out = await bash.execute(
+      { command: "echo hi" },
+      {
+        ...ctx,
+        onProcess: async (p) => {
+          let alive = true;
+          try {
+            process.kill(-p.pgid, 0);
+          } catch {
+            alive = false;
+          }
+          seen.push({ pgid: p.pgid, command: p.command, alive });
+        },
+      },
+    );
+    expect(out.isError).toBeFalsy();
+    expect(seen).toEqual([{ pgid: expect.any(Number), command: "bash -lc echo hi", alive: true }]);
+  });
+
   it("bash timeout is an error and kills the whole process group", async () => {
     const r = await bash.execute({ command: "sleep 30 & echo $! > child.pid; wait", timeout_ms: 300 }, ctx);
     expect(r.isError).toBe(true);

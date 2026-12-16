@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { int, obj, opt, str, type Static } from "@earendil-works/pi-schema";
-import type { ToolDefinition } from "@retinuum/loop";
+import type { ToolDefinition, ToolOutput } from "@retinuum/loop";
 import { clipMiddle, fail, ok } from "./util.ts";
 
 const params = obj({
@@ -11,10 +11,11 @@ const params = obj({
 export const bash: ToolDefinition<Static<typeof params>> = {
   tool: { name: "bash", description: "执行 shell 命令，返回合并后的 stdout/stderr。", parameters: params },
   idempotent: false,
-  execute({ command, timeout_ms = 120_000 }, ctx) {
-    return new Promise((done) => {
-      // detached 让子进程自成一个进程组，超时/中断时能连它派生的孙进程一起杀掉
-      const child = spawn("bash", ["-lc", command], { cwd: ctx.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  async execute({ command, timeout_ms = 120_000 }, ctx) {
+    // detached 让子进程自成一个进程组，超时/中断时能连它派生的孙进程一起杀掉
+    const startedAt = Date.now();
+    const child = spawn("bash", ["-lc", command], { cwd: ctx.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const result = new Promise<ToolOutput>((done) => {
       let out = "";
       let killedFor: string | undefined;
       child.stdout.on("data", (d) => (out += d));
@@ -47,5 +48,8 @@ export const bash: ToolDefinition<Static<typeof params>> = {
         done(fail(err.message));
       });
     });
+    // 监听都挂好之后再上报进程组，命令结束的事件不会丢
+    if (child.pid) await ctx.onProcess?.({ pgid: child.pid, command: `bash -lc ${command}`, startedAt });
+    return result;
   },
 };
