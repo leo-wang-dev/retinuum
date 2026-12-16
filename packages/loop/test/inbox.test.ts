@@ -93,7 +93,11 @@ describe("inbox", () => {
     await thread.whenIdle();
     const events = await log.readAll();
     expect(received(events, 1).map((e) => e.text)).toEqual(["开始"]);
-    expect(received(events, 2).map((e) => e.text)).toEqual(["还有这个", "邮件到了", "到点：写日报"]);
+    const second = received(events, 2).map((e) => e.text);
+    expect(second).toHaveLength(3);
+    expect(second[0]).toBe("还有这个");
+    expect(second[1]).toContain("邮件到了"); // 外部来的件被包起来了
+    expect(second[2]).toBe("到点：写日报");
   });
 
   it("a schedule item sent with mode steer still does not steer a running turn", async () => {

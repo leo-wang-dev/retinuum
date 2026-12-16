@@ -16,5 +16,13 @@ export interface ToolDefinition<A = any> {
   tool: Tool;
   /** 能否安全重跑：续跑时遇到"开始了但没结果"的调用，幂等的重跑，不幂等的判为中断。 */
   idempotent: boolean;
+  /** 对外动作或会留下后续指令（发消息、联网执行命令、建定时任务）：本轮沾了外部内容后一律先问主人。 */
+  outbound?: boolean;
+  /** 不可逆（付款、删除）：默认每次都问，主人选"以后都允许"后不再问。 */
+  irreversible?: boolean;
+  /** 结果是外部内容（网页、搜索结果）：用标记包起来，并让本轮"沾了外部内容"。 */
+  external?: boolean;
+  /** 执行超时，缺省 10 分钟。 */
+  timeoutMs?: number;
   execute(args: A, ctx: ToolContext): Promise<ToolOutput>;
 }
