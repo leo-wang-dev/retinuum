@@ -32,6 +32,7 @@ export function routineTool(scheduler: Scheduler): ToolDefinition<Static<typeof 
       parameters: params,
     },
     idempotent: false,
+    outbound: true, // 会留下以后执行的指令：网页里的话不能借它埋定时任务
     async execute(a, ctx) {
       try {
         if (a.action === "list") {

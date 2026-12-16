@@ -11,6 +11,7 @@ const params = obj({
 export const bash: ToolDefinition<Static<typeof params>> = {
   tool: { name: "bash", description: "执行 shell 命令，返回合并后的 stdout/stderr。", parameters: params },
   idempotent: false,
+  outbound: true, // 命令能联网、能改系统：本轮读过外部内容后要先问主人
   async execute({ command, timeout_ms = 120_000 }, ctx) {
     // detached 让子进程自成一个进程组，超时/中断时能连它派生的孙进程一起杀掉
     const startedAt = Date.now();

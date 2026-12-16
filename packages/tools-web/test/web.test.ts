@@ -1,0 +1,120 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { ThreadKey } from "@retinuum/core";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { isPrivateAddress, webFetchTool, webSearchTool } from "../src/index.ts";
+
+const key: ThreadKey = { persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "leo" } };
+const ctx = { cwd: "/", signal: new AbortController().signal, key };
+const text = (o: { content: { type: string; text?: string }[] }) => o.content.map((c) => c.text ?? "").join("");
+
+let server: Server;
+let base = "";
+beforeAll(async () => {
+  server = createServer((req, res) => {
+    if (req.url === "/article") {
+      res.setHeader("content-type", "text/html; charset=utf-8");
+      res.end(`<html><head><title>测试文章</title><script>var secret = 1;</script></head><body>
+        <nav>导航 菜单 登录</nav>
+        <article><h1>测试文章</h1><p>第一段正文，讲的是<b>收件箱</b>的设计。</p><p>第二段正文，<a href="/x">链接</a>。</p>
+        <p>${"填充内容让 Readability 认为这是正文。".repeat(20)}</p></article>
+        <footer>版权所有</footer></body></html>`);
+    } else if (req.url === "/long") {
+      res.setHeader("content-type", "text/plain");
+      res.end("长".repeat(50_000));
+    } else if (req.url === "/json") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ ok: true }));
+    } else if (req.url === "/redirect") {
+      res.statusCode = 302;
+      res.setHeader("location", "http://169.254.169.254/latest/meta-data/");
+      res.end();
+    } else {
+      res.statusCode = 404;
+      res.end("not found");
+    }
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterAll(() => server.close());
+
+describe("web_fetch", () => {
+  const open = webFetchTool({ allowHosts: ["127.0.0.1"] });
+
+  it("is marked external and idempotent", () => {
+    expect(open.external).toBe(true);
+    expect(open.idempotent).toBe(true);
+  });
+
+  it("turns an article into markdown without scripts or chrome", async () => {
+    const t = text(await open.execute({ url: `${base}/article` }, ctx));
+    expect(t).toContain("测试文章");
+    expect(t).toContain("**收件箱**");
+    expect(t).toContain("[链接]");
+    expect(t).not.toContain("secret");
+  });
+
+  it("caps long pages and tells how to read on", async () => {
+    const t = text(await open.execute({ url: `${base}/long` }, ctx));
+    expect(t.length).toBeLessThan(21_000);
+    expect(t).toContain("offset=20000");
+    const rest = text(await open.execute({ url: `${base}/long`, offset: 40_000 }, ctx));
+    expect(rest).toContain("长".repeat(100));
+    expect(rest).not.toContain("offset=");
+  });
+
+  it("returns non-html text as is and reports http errors", async () => {
+    expect(text(await open.execute({ url: `${base}/json` }, ctx))).toContain('"ok":true');
+    const r = await open.execute({ url: `${base}/missing` }, ctx);
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("404");
+  });
+
+  it("blocks private and local addresses by default, including via redirects", async () => {
+    const strict = webFetchTool();
+    const local = await strict.execute({ url: `${base}/article` }, ctx);
+    expect(local.isError).toBe(true);
+    expect(text(local)).toContain("内网");
+    const hop = await open.execute({ url: `${base}/redirect` }, ctx);
+    expect(hop.isError).toBe(true); // 跳到云元数据地址：放行本地测试服务器，但跳转目标照样检查
+    expect(text(hop)).toContain("169.254.169.254");
+    expect((await strict.execute({ url: "file:///etc/passwd" }, ctx)).isError).toBe(true);
+  });
+
+  it("recognizes private addresses", () => {
+    for (const a of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "0.0.0.0", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "100.64.0.1"])
+      expect(isPrivateAddress(a), a).toBe(true);
+    for (const a of ["8.8.8.8", "172.32.0.1", "1.1.1.1", "2606:4700::1111"]) expect(isPrivateAddress(a), a).toBe(false);
+  });
+});
+
+describe("web_search", () => {
+  it("calls Tavily and formats results", async () => {
+    let sent: { url: string; init: RequestInit } | undefined;
+    const fakeFetch = (async (url: string, init: RequestInit) => {
+      sent = { url, init };
+      return new Response(
+        JSON.stringify({ answer: "简短答案", results: [{ title: "标题一", url: "https://a.example/1", content: "摘要一" }, { title: "标题二", url: "https://b.example/2", content: "摘要二" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+    const tool = webSearchTool({ apiKey: "tvly-test", fetch: fakeFetch });
+    expect(tool.external).toBe(true);
+    const t = text(await tool.execute({ query: "收件箱 设计", maxResults: 2 }, ctx));
+    expect(sent!.url).toBe("https://api.tavily.com/search");
+    expect((sent!.init.headers as Record<string, string>).Authorization).toBe("Bearer tvly-test");
+    expect(JSON.parse(String(sent!.init.body))).toMatchObject({ query: "收件箱 设计", max_results: 2 });
+    expect(t).toContain("1. 标题一");
+    expect(t).toContain("https://b.example/2");
+    expect(t).toContain("摘要二");
+  });
+
+  it("explains a missing key or an API error", async () => {
+    expect(text(await webSearchTool({ apiKey: "" }).execute({ query: "x" }, ctx))).toContain("TAVILY_API_KEY");
+    const failing = (async () => new Response("bad key", { status: 401 })) as unknown as typeof fetch;
+    const r = await webSearchTool({ apiKey: "k", fetch: failing }).execute({ query: "x" }, ctx);
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("401");
+  });
+});

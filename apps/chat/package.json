@@ -7,6 +7,7 @@
     "@retinuum/core": "workspace:*",
     "@retinuum/loop": "workspace:*",
     "@retinuum/schedule": "workspace:*",
-    "@retinuum/tools-basic": "workspace:*"
+    "@retinuum/tools-basic": "workspace:*",
+    "@retinuum/tools-web": "workspace:*"
   }
 }
