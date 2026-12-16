@@ -29,7 +29,21 @@ export interface ThreadConfig {
   budget?: BudgetSource;
   /** 写摘要前，把即将被摘要的那一段交给记忆模块（如 claude-mem）。超时或出错只记日志，不阻塞压缩。 */
   beforeCompact?: (span: { fromSeq: number; toSeq: number }) => Promise<void>;
+  inbox?: Partial<InboxLimits>;
 }
+
+export interface InboxLimits {
+  /** 空闲时来了一件，等这么久没有新的再开一轮（每来一件重新计时）。 */
+  debounceMs: number;
+  /** 合并窗口最多等这么久。 */
+  maxWaitMs: number;
+  /** 一轮最多取这么多件，剩下的下一轮。 */
+  maxPerTurn: number;
+}
+export const defaultInbox: InboxLimits = { debounceMs: 500, maxWaitMs: 2_000, maxPerTurn: 20 };
+
+/** 优先级：数字小的先处理。 */
+const PRIORITY: Record<InboxSource, number> = { owner: 0, approval: 1, delegate: 2, persona: 2, event: 3, schedule: 4 };
 
 const HOOK_TIMEOUT_MS = 10_000;
 
@@ -38,10 +52,12 @@ export type ThreadEvent =
   | { type: "logged"; event: HarnessEvent } // 每条事件落盘之后推送
   | { type: "idle" };
 
-export type SendOptions = { source?: InboxSource; mode?: "steer" | "followUp"; external?: boolean };
+/** msgId：渠道的消息编号，同一编号只处理一次（重复投递时丢掉）。 */
+export type SendOptions = { source?: InboxSource; mode?: "steer" | "followUp"; external?: boolean; msgId?: string };
 
 export interface ThreadRunner {
-  send(text: string, opts?: SendOptions): Promise<void>;
+  /** 投一件进收件箱：落盘后返回。重复投递（msgId 见过）返回 false。 */
+  send(text: string, opts?: SendOptions): Promise<boolean>;
   subscribe(fn: (e: ThreadEvent) => void): () => void;
   /** 只停当前这一轮：掐断模型流、杀掉运行中的工具；排队的消息留到下次 send 再处理。 */
   abort(): void;
@@ -49,7 +65,8 @@ export interface ThreadRunner {
   whenIdle(): Promise<StopReason | undefined>;
 }
 
-type Pending = { text: string; source: InboxSource; mode: "steer" | "followUp"; external: boolean };
+/** 排队中的件；queuedSeq 是它的 inbox/queued 事件。 */
+type Pending = { text: string; source: InboxSource; mode: "steer" | "followUp"; external: boolean; queuedSeq: number };
 type At = { turn: number; step?: number };
 /** 一批工具调用的共享状态：叫停后剩下的调用不再执行；提醒等整批结果写完再发。 */
 type Batch = { halt?: StopReason; notices: string[] };
@@ -68,8 +85,12 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   const toolMap = new Map(tools.map((t) => [t.tool.name, t]));
   const toolSpecs = tools.map((t) => t.tool);
   const listeners = new Set<(e: ThreadEvent) => void>();
-  const steerQ: Pending[] = []; // 插话：下次调模型前进上下文
-  const followQ: Pending[] = []; // 排队：本轮结束后开新一轮
+  const inboxLimits: InboxLimits = { ...defaultInbox, ...cfg.inbox };
+  // 排队中的件。主人的插话在下次调模型前进上下文；其余的等下一轮
+  const pending: Pending[] = [];
+  let firstPendingAt = 0; // 合并窗口：这批第一件和最近一件到达的时间
+  let lastPendingAt = 0;
+  let wakeSettle: (() => void) | undefined; // 叫停时提前结束合并窗口
   let ac: AbortController | undefined; // 当前这一轮的中断开关
   let running: Promise<void> | undefined;
   let lastStop: StopReason | undefined;
@@ -183,11 +204,40 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
    */
   async function appendInbox(m: Pending, at: At) {
     const max = limits.compaction.maxMessageChars;
-    if (m.text.length <= max) return append({ type: "inbox/received", ...m }, at);
-    const seq = log.lastSeq() + 1; // append 是串行的，这就是这条消息的编号
+    const { text, source, mode, external, queuedSeq } = m;
+    if (text.length <= max) return append({ type: "inbox/received", source, text, external, mode, queuedSeq }, at);
+    // 原文已经在它的 inbox/queued 里，不再存一份
     const half = Math.floor(max / 2);
-    const note = `\n\n…（这条消息原文共 ${m.text.length} 字，太长，中间省略了 ${m.text.length - 2 * half} 字；全文用 history_read 读事件 #${seq}，可用 offset 分段）…\n\n`;
-    return append({ type: "inbox/received", ...m, text: m.text.slice(0, half) + note + m.text.slice(-half), fullText: m.text }, at);
+    const note = `\n\n…（这条消息原文共 ${text.length} 字，太长，中间省略了 ${text.length - 2 * half} 字；全文用 history_read 读事件 #${queuedSeq}，可用 offset 分段）…\n\n`;
+    return append({ type: "inbox/received", source, text: text.slice(0, half) + note + text.slice(-half), external, mode, queuedSeq }, at);
+  }
+
+  /** 本步要插进上下文的：主人的插话。 */
+  const takeSteer = () => take((m) => m.source === "owner" && m.mode === "steer");
+  /** 新一轮要处理的：按优先级（同级按到达顺序），最多 maxPerTurn 件。 */
+  function takeBatch(allow: (m: Pending) => boolean = () => true): Pending[] {
+    const order = pending.filter(allow).sort((a, b) => PRIORITY[a.source] - PRIORITY[b.source] || a.queuedSeq - b.queuedSeq);
+    const chosen = new Set(order.slice(0, inboxLimits.maxPerTurn));
+    return take((m) => chosen.has(m)).sort((a, b) => PRIORITY[a.source] - PRIORITY[b.source] || a.queuedSeq - b.queuedSeq);
+  }
+  function take(pick: (m: Pending) => boolean): Pending[] {
+    const out = pending.filter(pick);
+    for (const m of out) pending.splice(pending.indexOf(m), 1);
+    return out;
+  }
+
+  /** 合并窗口：等到 debounceMs 内没有新件，或从第一件起已等满 maxWaitMs；主人叫停就不等了。 */
+  async function settle() {
+    const { debounceMs, maxWaitMs } = inboxLimits;
+    while (!abortRequested) {
+      const wait = Math.min(lastPendingAt + debounceMs, firstPendingAt + maxWaitMs) - Date.now();
+      if (wait <= 0) return;
+      await new Promise<void>((r) => {
+        wakeSettle = r;
+        setTimeout(r, wait);
+      });
+      wakeSettle = undefined;
+    }
   }
 
   const tokensNow = async () => contextTokens(await log.readAll(), log.lastSeq(), toolSpecs);
@@ -277,7 +327,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     for (let step = from; ; step++) {
       const at = { turn, step };
       if (ac!.signal.aborted) return end("aborted");
-      for (const m of steerQ.splice(0)) await appendInbox(m, at);
+      for (const m of takeSteer()) await appendInbox(m, at);
       if (await overBudget()) return end("budget");
       const fit = await maybeCompact(at);
       if (fit === "aborted" || ac!.signal.aborted) return end("aborted");
@@ -310,9 +360,16 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     }
   }
 
-  async function runTurn(first: Pending): Promise<StopReason> {
+  async function runTurn(batch: Pending[]): Promise<StopReason> {
     turn++;
-    await appendInbox(first, { turn });
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        await appendInbox(batch[i]!, { turn });
+      } catch (err) {
+        pending.unshift(...batch.slice(i)); // 没写进去的放回队列，下次再处理
+        throw err;
+      }
+    }
     await append({ type: "turn/start" }, { turn });
     return steps(1, await snapshotSeq({ turn }));
   }
@@ -353,16 +410,17 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   }
 
   async function drain(resume?: Exclude<ResumePlan, { kind: "clean" }>) {
-    let stop = resume ? await guarded(() => resumeTurn(resume)) : undefined;
-    while (stop !== "aborted") {
-      // 主人叫停：排队的留着，等下一次 send
-      const next = steerQ.shift() ?? followQ.shift();
-      if (!next) break;
-      stop = await guarded(() => runTurn(next));
+    let stop = resume ? await guarded(() => resumeTurn(resume)) : await settle().then(() => undefined);
+    for (;;) {
+      // 主人叫停（在一轮里、两轮之间或合并窗口里）：主人的件留着等下一次 send；定时、事件等照常处理
+      const halted = stop === "aborted" || abortRequested;
+      const batch = takeBatch(halted ? (m) => m.source !== "owner" : undefined);
+      if (batch.length === 0) break;
+      stop = await guarded(() => runTurn(batch));
     }
     ac = undefined;
     // 叫停之后才发来的消息，本身就是"下一次 send"：接着处理，不让它干等到再来一条
-    const again = sentAfterAbort && steerQ.length + followQ.length > 0;
+    const again = sentAfterAbort && pending.length > 0;
     abortRequested = sentAfterAbort = false;
     if (again) {
       running = drain();
@@ -372,15 +430,48 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     emit({ type: "idle" });
   }
 
-  const plan = planResume(await log.readAll(), (name) => toolMap.get(name)?.idempotent ?? false);
+  // 收件箱的状态从日志里恢复：见过的消息编号；到了但没处理的件放回队列
+  const startEvents = await log.readAll();
+  const seenMsgIds = new Set<string>();
+  const handled = new Set<number>();
+  for (const e of startEvents) {
+    if (e.type === "inbox/queued" && e.msgId !== undefined) seenMsgIds.add(e.msgId);
+    if (e.type === "inbox/received" && e.queuedSeq !== undefined) handled.add(e.queuedSeq);
+  }
+  for (const e of startEvents)
+    if (e.type === "inbox/queued" && !handled.has(e.seq))
+      pending.push({ text: e.text, source: e.source, mode: e.mode, external: e.external, queuedSeq: e.seq });
+
+  const plan = planResume(startEvents, (name) => toolMap.get(name)?.idempotent ?? false);
   if (plan.kind !== "clean") running = drain(plan);
+  else if (pending.length > 0) running = drain();
 
   return {
     async send(text, opts = {}) {
-      const m: Pending = { text, source: opts.source ?? "owner", mode: opts.mode ?? "steer", external: opts.external ?? false };
-      (m.mode === "steer" ? steerQ : followQ).push(m);
+      const { msgId } = opts;
+      if (msgId !== undefined) {
+        if (seenMsgIds.has(msgId)) return false;
+        seenMsgIds.add(msgId); // 落盘前就记上：同一编号并发投两次也只收一次
+      }
+      const source = opts.source ?? "owner";
+      const mode = opts.mode ?? "steer";
+      const external = opts.external ?? false;
+      let q: HarnessEvent;
+      try {
+        // 不属于任何一轮：不带 turn
+        q = await log.append({ type: "inbox/queued", source, text, external, mode, ...(msgId === undefined ? {} : { msgId }) });
+      } catch (err) {
+        if (msgId !== undefined) seenMsgIds.delete(msgId); // 没落盘就不算收到过，重投时要能进来
+        throw err;
+      }
+      emit({ type: "logged", event: q });
+      const now = Date.now();
+      if (!running) firstPendingAt = now; // 合并窗口从空闲时来的第一件起算
+      lastPendingAt = now;
+      pending.push({ text, source, mode, external, queuedSeq: q.seq });
       if (running && abortRequested) sentAfterAbort = true;
       running ??= drain();
+      return true;
     },
     subscribe(fn) {
       listeners.add(fn);
@@ -389,6 +480,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     abort() {
       if (running) abortRequested = true;
       ac?.abort();
+      wakeSettle?.();
     },
     async whenIdle() {
       while (running) await running;

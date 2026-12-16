@@ -19,6 +19,7 @@ describe("thread loop", () => {
     await thread.send("say hi");
     expect(await thread.whenIdle()).toBe("done");
     expect(await types(log)).toEqual([
+      "inbox/queued",
       "inbox/received",
       "turn/start",
       "context/snapshot",

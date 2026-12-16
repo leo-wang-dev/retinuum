@@ -270,8 +270,8 @@ describe("summary checkpoint", () => {
     expect(user).toContain("开头");
     expect(user).toContain("结尾");
     expect(user).toMatch(/history_read/);
-    const inbox = (await log.readAll()).find((e) => e.type === "inbox/received")!;
-    const out = await historyReadTool(log).execute({ seq: inbox.seq }, { cwd: "/", signal: new AbortController().signal, key: log.key });
+    const seq = Number(/history_read 读事件 #(\d+)/.exec(user)![1]); // 照着提示里给的编号去读
+    const out = await historyReadTool(log).execute({ seq }, { cwd: "/", signal: new AbortController().signal, key: log.key });
     const text = out.content.map((c) => (c.type === "text" ? c.text : "")).join("");
     expect(text).toContain("日志行\n".repeat(100));
   });
