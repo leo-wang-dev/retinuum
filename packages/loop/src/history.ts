@@ -1,4 +1,4 @@
-import { int, obj, opt, type Static } from "@earendil-works/pi-schema";
+import { int, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { formatEvent, type EventLog, type HarnessEvent } from "@retinuum/core";
 import type { ToolDefinition } from "./tool.ts";
 
@@ -63,6 +63,51 @@ export function historyReadTool(log: EventLog): ToolDefinition<Static<typeof par
       }
       const text = blocks.join("\n\n");
       return { content: [{ type: "text", text }] };
+    },
+  };
+}
+
+const searchParams = obj({
+  query: str({ description: "要找的词，空格分开的多个词都要出现（不分大小写）" }),
+  limit: opt(int({ description: "最多返回几条，默认 10，最多 20", minimum: 1 })),
+});
+const SEARCHABLE = new Set(["inbox/received", "llm/response", "tool/result", "notice", "context/compacted"]);
+const MAX_HITS = 20;
+
+/** 在本条对话线的日志里全文搜，最新的在前；返回编号和片段，细节再用 history_read 取。 */
+export function historySearchTool(log: EventLog): ToolDefinition<Static<typeof searchParams>> {
+  return {
+    tool: {
+      name: "history_search",
+      description: "在本对话的全部历史里按关键词搜（包括已被压缩掉的部分）。返回事件编号和片段；要看全文用 history_read。",
+      parameters: searchParams,
+    },
+    idempotent: true,
+    async execute({ query, limit }) {
+      const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+      if (terms.length === 0) return { content: [{ type: "text", text: "query 不能为空。" }], isError: true };
+      const n = Math.min(limit ?? 10, MAX_HITS);
+      const hits: string[] = [];
+      let total = 0;
+      const events = await log.readAll();
+      for (let i = events.length - 1; i >= 0; i--) {
+        const e = events[i]!;
+        // 历史工具自己的输出是旧内容的复印件，不再搜，免得一条事实被搜出好几遍
+        if (!SEARCHABLE.has(e.type) || (e.type === "tool/result" && e.name.startsWith("history_"))) continue;
+        const text = fullText(e);
+        const lower = text.toLowerCase();
+        if (!terms.every((t) => lower.includes(t))) continue;
+        total++;
+        if (hits.length >= n) continue;
+        const at = lower.indexOf(terms[0]!);
+        const start = Math.max(0, at - 60);
+        const snippet = (start > 0 ? "…" : "") + text.slice(start, at + 120).replace(/\s+/g, " ") + (at + 120 < text.length ? "…" : "");
+        const who = e.type === "inbox/received" ? e.source : e.type === "tool/result" ? e.name : e.type === "llm/response" ? "助理" : e.type;
+        hits.push(`#${e.seq} ${e.ts.slice(0, 16).replace("T", " ")} ${who}：${snippet}`);
+      }
+      if (hits.length === 0) return { content: [{ type: "text", text: `没有找到同时包含"${terms.join(" ")}"的记录。` }] };
+      const more = total > hits.length ? `\n（共 ${total} 条，只显示最近 ${hits.length} 条；换更具体的词缩小范围）` : "";
+      return { content: [{ type: "text", text: hits.join("\n") + more }] };
     },
   };
 }

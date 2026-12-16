@@ -12,7 +12,7 @@ import {
   threshold,
   type CompactionLimits,
 } from "./compact.ts";
-import { historyReadTool } from "./history.ts";
+import { historyReadTool, historySearchTool } from "./history.ts";
 import { contextTokens } from "./tokens.ts";
 import { defaultLimits, repeatCount, spentToday, type BudgetSource, type Limits } from "./gates.ts";
 import { projectContext } from "./project.ts";
@@ -90,8 +90,9 @@ const errText = (err: unknown) => (err instanceof Error ? err.message : String(e
 export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   const { log, llm } = cfg;
   const limits: Limits = { ...defaultLimits, ...cfg.limits, compaction: { ...defaultLimits.compaction, ...cfg.limits?.compaction } };
-  // history_read 总是在：清理和摘要的占位文本都指望它取回原文
-  const tools = cfg.tools.some((t) => t.tool.name === "history_read") ? cfg.tools : [...cfg.tools, historyReadTool(log) as ToolDefinition];
+  // history_read / history_search 总是在：清理和摘要的占位文本都指望它们取回原文
+  const builtins = [historyReadTool(log), historySearchTool(log)] as ToolDefinition[];
+  const tools = [...cfg.tools, ...builtins.filter((b) => !cfg.tools.some((t) => t.tool.name === b.tool.name))];
   const toolMap = new Map(tools.map((t) => [t.tool.name, t]));
   const toolSpecs = tools.map((t) => t.tool);
   const listeners = new Set<(e: ThreadEvent) => void>();
