@@ -1,7 +1,14 @@
-# 第 5 块：分身 —— 方案草稿（12-17，待主人定）
+# 第 5 块：分身 —— 决定和理由（12-17）
 
 依据：设计文档 5.10、DISCUSSION.md 12-03/12-04 的分身决定、第 4 块第 9 节（别的分身在群里的事主分身看不到）。
-参考：OpenClaw（多 agent 同进程 + sessions_spawn/sessions_send）、Hermes（每 agent 一个 profile + delegate_task 子 agent）。Grok Bot 的做法等主人转问。
+参考：OpenClaw（多 agent 同进程 + sessions_spawn/sessions_send）、Hermes（每 agent 一个 profile + delegate_task 子 agent）。Grok Bot 的做法：主人 12-17 按自己的理解答了，不再转问（见下）。
+
+## 主人 12-17 的三个回答
+
+1. 分身之间派活传什么？——**交接说明**（不带对话记录）。
+2. 结果回到主体后，哪些转告主人？——**主体自己决定**。
+3. 怎么防互相踢皮球？——主体是和主人对话的那个人，**单向通信**：派出去、拿回结果，不来回。
+4. 我补充的一处：设计文档 12-03"分身也可以直接找主人"只留给急事（report 标急），平常都经主体转达。
 
 ## 参考实现里值得照搬的（调研结论）
 
