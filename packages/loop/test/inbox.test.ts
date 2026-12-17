@@ -78,7 +78,7 @@ describe("inbox", () => {
     expect(received(events, 1).map((e) => e.text)).toEqual(["第一句", "第二句", "第三句"]);
   });
 
-  it("non-owner items wait for the next turn; the next turn takes them by priority", async () => {
+  it("non-owner items wait for the next turn; the next turn takes them in arrival order (no priorities: the model sorts them out)", async () => {
     let thread!: ThreadRunner;
     const { faux, log, cfg } = await harness([
       hookTool(async () => {
@@ -95,9 +95,9 @@ describe("inbox", () => {
     expect(received(events, 1).map((e) => e.text)).toEqual(["开始"]);
     const second = received(events, 2).map((e) => e.text);
     expect(second).toHaveLength(3);
-    expect(second[0]).toBe("还有这个");
+    expect(second[0]).toBe("到点：写日报");
     expect(second[1]).toContain("邮件到了"); // 外部来的件被包起来了
-    expect(second[2]).toBe("到点：写日报");
+    expect(second[2]).toBe("还有这个");
   });
 
   it("a schedule item sent with mode steer still does not steer a running turn", async () => {

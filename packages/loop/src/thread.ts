@@ -12,13 +12,13 @@ import {
   threshold,
   type CompactionLimits,
 } from "./compact.ts";
-import { historyReadTool, historySearchTool } from "./history.ts";
+import { historyReadTool } from "./history.ts";
 import { contextTokens } from "./tokens.ts";
 import { defaultLimits, repeatCount, spentToday, type BudgetSource, type Limits } from "./gates.ts";
 import { projectContext } from "./project.ts";
 import { INTERRUPTED_TEXT, KILLED_NOTE, lastTurn, planResume, type ResumePlan } from "./resume.ts";
 import type { ToolDefinition, ToolOutput } from "./tool.ts";
-import { approvalKey, decide, wrapExternal, type Guard, type Profile } from "./policy.ts";
+import { approvalKey, decide, wrapExternal, type Profile } from "./policy.ts";
 
 export interface ThreadConfig {
   log: EventLog;
@@ -29,12 +29,9 @@ export interface ThreadConfig {
   cwd: string;
   limits?: Partial<Omit<Limits, "compaction">> & { compaction?: Partial<CompactionLimits> };
   budget?: BudgetSource;
-  /** 写摘要前，把即将被摘要的那一段交给记忆模块（如 claude-mem）。超时或出错只记日志，不阻塞压缩。 */
-  beforeCompact?: (span: { fromSeq: number; toSeq: number }) => Promise<void>;
   inbox?: Partial<InboxLimits>;
   /** 权限档案；不填 = 所有工具、不额外问（内核硬规则照样生效）。 */
   profile?: Profile;
-  guards?: Guard[];
   /** 审批等多久：主人在场的一轮（有主人的消息）5 分钟，后台 30 分钟。 */
   approval?: { ownerTimeoutMs?: number; backgroundTimeoutMs?: number };
 }
@@ -51,10 +48,6 @@ export interface InboxLimits {
 }
 export const defaultInbox: InboxLimits = { debounceMs: 500, maxWaitMs: 2_000, maxPerTurn: 20 };
 
-/** 优先级：数字小的先处理。 */
-const PRIORITY: Record<InboxSource, number> = { owner: 0, approval: 1, delegate: 2, persona: 2, event: 3, schedule: 4 };
-
-const HOOK_TIMEOUT_MS = 10_000;
 
 export type ThreadEvent =
   | { type: "delta"; delta: LlmDelta } // 只推送，不落盘
@@ -80,7 +73,7 @@ export interface ThreadRunner {
 type Pending = { text: string; source: InboxSource; mode: "steer" | "followUp"; external: boolean; queuedSeq: number };
 type At = { turn: number; step?: number };
 /** 一批工具调用的共享状态：叫停后剩下的调用不再执行；提醒等整批结果写完再发。 */
-type Batch = { halt?: StopReason; notices: string[] };
+type Batch = { halt?: StopReason };
 
 const fail = (text: string): ToolOutput => ({ content: [{ type: "text", text }], isError: true });
 const ABORTED_TEXT = "已中断，未执行。";
@@ -91,8 +84,8 @@ const errText = (err: unknown) => (err instanceof Error ? err.message : String(e
 export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   const { log, llm } = cfg;
   const limits: Limits = { ...defaultLimits, ...cfg.limits, compaction: { ...defaultLimits.compaction, ...cfg.limits?.compaction } };
-  // history_read / history_search 总是在：清理和摘要的占位文本都指望它们取回原文
-  const builtins = [historyReadTool(log), historySearchTool(log)] as ToolDefinition[];
+  // history_read 总是在：清理和摘要的占位文本都指望它取回原文
+  const builtins = [historyReadTool(log)] as ToolDefinition[];
   const tools = [...cfg.tools, ...builtins.filter((b) => !cfg.tools.some((t) => t.tool.name === b.tool.name))];
   const toolMap = new Map(tools.map((t) => [t.tool.name, t]));
   const toolSpecs = tools.map((t) => t.tool);
@@ -155,7 +148,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       batch.halt = "loop_detected";
       rejected = fail(`已连续 ${repeats} 次用相同参数调用 ${call.name}，${LOOP_MARK}，本轮停止。`);
     } else if (truncated) {
-      rejected = fail("回复因长度上限被截断，这个工具调用的参数可能不完整，未执行。请缩短内容后重试。");
+      rejected = fail("回复因长度上限被截断，这个工具调用的参数可能不完整，没有执行。");
     } else if (!def) {
       rejected = fail(`未知工具 ${call.name}。可用工具：${[...toolMap.keys()].join(", ")}`);
     } else {
@@ -174,8 +167,6 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       } else if (verdict !== "ok") rejected = fail(verdict);
     }
 
-    if (repeats === limits.repeatWarn)
-      batch.notices.push(`你已连续 ${repeats} 次用相同参数调用 ${call.name}，重复调用不会得到不同结果。换个思路，或停下来说明卡在哪里。`);
     let out: ToolOutput;
     if (rejected) {
       out = rejected;
@@ -228,7 +219,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       if (e.type === "approval/requested") keyOfRequest.set(e.seq, approvalKey(e.name, e.args));
       if (e.type === "approval/answered" && e.choice === "always") always.add(keyOfRequest.get(e.requestSeq) ?? "");
     }
-    const d = decide(cfg.profile ?? { tools: ["*"] }, cfg.guards ?? [], {
+    const d = decide(cfg.profile ?? { tools: ["*"] }, {
       name: call.name,
       args,
       def,
@@ -290,7 +281,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     resume?: { done: Set<string>; interrupted: Set<string>; logged: Set<string>; halt?: StopReason },
   ): Promise<StopReason | undefined> {
     const calls = message.content.filter((c): c is ToolCall => c.type === "toolCall");
-    const batch: Batch = resume?.halt ? { notices: [], halt: resume.halt } : { notices: [] };
+    const batch: Batch = resume?.halt ? { halt: resume.halt } : {};
     for (const call of calls) {
       if (resume?.done.has(call.id)) continue;
       if (resume?.interrupted.has(call.id)) {
@@ -303,7 +294,6 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
       }
       await runCall(call, at, message.stopReason === "length", batch, resume?.logged.has(call.id) ?? false);
     }
-    for (const text of batch.notices) await append({ type: "notice", text }, at);
     return batch.halt ?? (at.step >= limits.maxSteps ? "max_steps" : undefined);
   }
 
@@ -337,11 +327,10 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
 
   /** 本步要插进上下文的：主人的插话。 */
   const takeSteer = () => take((m) => m.source === "owner" && m.mode === "steer");
-  /** 新一轮要处理的：按优先级（同级按到达顺序），最多 maxPerTurn 件。 */
+  /** 新一轮要处理的：按到达顺序，最多 maxPerTurn 件（谁先谁后由模型看着办）。 */
   function takeBatch(allow: (m: Pending) => boolean = () => true): Pending[] {
-    const order = pending.filter(allow).sort((a, b) => PRIORITY[a.source] - PRIORITY[b.source] || a.queuedSeq - b.queuedSeq);
-    const chosen = new Set(order.slice(0, inboxLimits.maxPerTurn));
-    return take((m) => chosen.has(m)).sort((a, b) => PRIORITY[a.source] - PRIORITY[b.source] || a.queuedSeq - b.queuedSeq);
+    const chosen = new Set(pending.filter(allow).slice(0, inboxLimits.maxPerTurn));
+    return take((m) => chosen.has(m));
   }
   function take(pick: (m: Pending) => boolean): Pending[] {
     const out = pending.filter(pick);
@@ -404,20 +393,6 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     const firstKeptSeq = pickCut(all, limits.compaction.keepTailTokens);
     if (firstKeptSeq <= fromSeq) return "nothing";
     const span = { fromSeq, toSeq: firstKeptSeq - 1 };
-
-    if (cfg.beforeCompact) {
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        await Promise.race([
-          cfg.beforeCompact(span),
-          new Promise((_, reject) => (timer = setTimeout(() => reject(new Error("记忆钩子超时")), HOOK_TIMEOUT_MS))),
-        ]);
-      } catch (err) {
-        await append({ type: "memory/write", ok: false, ...span, error: errText(err) }, at);
-      } finally {
-        clearTimeout(timer);
-      }
-    }
 
     const tokensBefore = await tokensNow();
     let summary: string | undefined;

@@ -86,11 +86,13 @@ describe("send", () => {
     const all = [...(await f.received("main")), ...(await f.received("travel"))].filter((e) => e.source === "persona");
     expect(all).toHaveLength(20);
     expect(f.limits).toHaveLength(1);
+    const me = f.home.ownerDm("main");
+    await expect(f.home.send(me, "travel", "再一条", false)).rejects.toThrow(/20 条/);
+    expect(f.limits).toHaveLength(1); // 到上限只告诉主人一次
     await f.owner("main", "再聊");
     await f.home.settled();
-    const again = [...(await f.received("main")), ...(await f.received("travel"))].filter((e) => e.source === "persona");
-    expect(again).toHaveLength(40);
-  });
+    await expect(f.home.send(me, "travel", "主人说话后又能发了", false)).resolves.toBeUndefined();
+  }, 30_000); // 来回几十轮，全量并发跑时会超过默认 5 秒
 
   it("writing personas/<id>/AGENT.md is all it takes to create one; unknown and self are refused", async () => {
     const f = await family(() => "好", []);

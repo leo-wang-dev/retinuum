@@ -85,33 +85,12 @@ describe("gates", () => {
     expect(await thread.whenIdle()).toBe("loop_detected");
 
     const events = await log.readAll();
-    const notices = events.filter((e) => e.type === "notice");
-    expect(notices).toHaveLength(1);
-    expect(notices[0]!.type === "notice" && notices[0]!.text).toContain("重复");
-    const third = events.findIndex((e) => e.type === "tool/result" && e.callId === "c3");
-    expect(events[third + 1]!.type).toBe("notice");
+    expect(events.some((e) => e.type === "notice")).toBe(false); // 不注入"换个思路"之类的提醒，只在上限处停
 
     expect(executed).toBe(19);
     const last = events.filter((e) => e.type === "tool/result").at(-1)!;
     expect(last).toMatchObject({ callId: "c20", isError: true });
     expect(events.some((e) => e.type === "tool/started" && e.callId === "c20")).toBe(false);
     expect(events.at(-1)).toMatchObject({ type: "turn/end", stop: "loop_detected" });
-  });
-
-  it("notice waits until the whole batch has results", async () => {
-    const { faux, log, cfg } = await harness();
-    cfg.limits = { repeatWarn: 2 };
-    faux.setResponses([
-      fauxAssistantMessage(
-        [fauxToolCall("echo", { text: "x" }, { id: "a" }), fauxToolCall("echo", { text: "x" }, { id: "b" }), fauxToolCall("echo", { text: "y" }, { id: "c" })],
-        { stopReason: "toolUse" },
-      ),
-      fauxAssistantMessage("ok"),
-    ]);
-    const thread = await createThread(cfg);
-    await thread.send("go");
-    await thread.whenIdle();
-    const t = (await log.readAll()).map((e) => (e.type === "tool/result" ? `result:${e.callId}` : e.type));
-    expect(t.indexOf("notice")).toBeGreaterThan(t.indexOf("result:c"));
   });
 });

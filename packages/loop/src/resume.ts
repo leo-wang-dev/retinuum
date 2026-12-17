@@ -1,7 +1,7 @@
 import type { ToolCall } from "@earendil-works/pi-ai";
 import type { HarnessEvent, StopReason } from "@retinuum/core";
 
-export const INTERRUPTED_TEXT = "助理进程重启，这个调用被中断，结果未知：命令可能执行了一部分，原输出已丢失。请自行确认后再决定是否重试。";
+export const INTERRUPTED_TEXT = "助理进程重启，这个调用被中断，结果未知：命令可能执行了一部分，原输出已丢失。";
 /** 续跑时杀掉了残留的进程组，追加在中断提示后面。 */
 export const KILLED_NOTE = (pgid: number) => `（它当时还在运行的进程组 ${pgid} 已被终止。）`;
 

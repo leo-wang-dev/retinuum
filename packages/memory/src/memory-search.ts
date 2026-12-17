@@ -16,7 +16,7 @@ export function memorySearchTool(opts: { mem: ClaudeMem; index: MemoryIndex }): 
   return {
     tool: {
       name: "memory_search",
-      description: "查长期记忆：从过去所有对话里提炼出的主人偏好、人物、计划、承诺、决定。想不起主人说过什么、某人是谁时先查这里；要原话再用 history_search。",
+      description: "查长期记忆：从过去所有对话里提炼出的主人偏好、人物、计划、承诺、决定（原话用 history_search 搜）。",
       parameters: params,
     },
     idempotent: true,

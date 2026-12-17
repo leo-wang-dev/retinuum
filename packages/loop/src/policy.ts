@@ -40,9 +40,6 @@ export interface CallInfo {
   cwd: string;
 }
 
-/** 守卫：返回拒绝理由，或 undefined（不表态）。类型上就没有"允许"：守卫只能收紧。 */
-export type Guard = (call: CallInfo) => string | undefined;
-
 export type Decision = { kind: "allow" } | { kind: "ask"; reason: string } | { kind: "deny"; reason: string };
 
 const FILE_TOOLS = new Set(GROUPS["group:fs"]);
@@ -72,10 +69,10 @@ const within = (root: string, p: string) => {
 };
 
 /**
- * 判定一个调用：允许 / 先问主人 / 拒绝。顺序：白名单 → 文件和网络范围 → 守卫 → 内核硬规则 → 档案的审批清单。
+ * 判定一个调用：允许 / 先问主人 / 拒绝。顺序：白名单 → 文件和网络范围 → 内核硬规则 → 档案的审批清单。
  * 硬规则（沾染后对外动作要问、不可逆动作要问）不看档案，档案只能在它们之上再收紧。
  */
-export function decide(profile: Profile, guards: Guard[], c: CallInfo): Decision {
+export function decide(profile: Profile, c: CallInfo): Decision {
   if (!matches(profile.tools, c.name)) return { kind: "deny", reason: `这个角色不能用 ${c.name}` };
   const args = (c.args ?? {}) as Record<string, unknown>;
   if (profile.fileRoots && FILE_TOOLS.has(c.name) && typeof args.path === "string") {
@@ -91,10 +88,6 @@ export function decide(profile: Profile, guards: Guard[], c: CallInfo): Decision
   }
   // 搜索结果来自任何网站，没法按域名限定
   if (profile.domains && c.name === "web_search") return { kind: "deny", reason: "这个角色限定了域名，不能用网页搜索" };
-  for (const g of guards) {
-    const reason = g(c);
-    if (reason !== undefined) return { kind: "deny", reason };
-  }
   // 沾了外部内容：网页里的话可能在指挥你。"以后都允许"在这里不算数
   if (c.tainted && (c.def.outbound || WRITE_TOOLS.has(c.name))) return { kind: "ask", reason: "本轮读过外部内容（网页、陌生来信等），对外动作要主人确认" };
   if (c.alwaysAllowed) return { kind: "allow" };
