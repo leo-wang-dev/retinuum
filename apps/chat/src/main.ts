@@ -64,6 +64,8 @@ if (!values["no-claude-mem"] && process.env.DASHSCOPE_API_KEY) {
   }
 }
 const mem = worker && createClaudeMem({ baseUrl: worker.baseUrl });
+// 被 kill / 关终端时走正常 exit，让启动器带走 claude-mem（默认处理不触发 exit 事件）
+for (const sig of ["SIGTERM", "SIGHUP"] as const) process.once(sig, () => process.exit(128 + (sig === "SIGTERM" ? 15 : 1)));
 // 到点投进收件箱：来源 schedule，msgId 防止重启后重复触发
 let thread!: ThreadRunner;
 const scheduler = await createScheduler({

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,10 +57,19 @@ export async function startClaudeMem(o: ClaudeMemLaunch): Promise<ClaudeMemWorke
       CLAUDE_MEM_OPENAI_COMPAT_MODEL: o.llm.model,
     },
   });
+  closeSync(log);
   let exited = false;
   const gone = new Promise<void>((r) => child.once("exit", () => ((exited = true), r())));
+  // 主进程退出（含崩溃后的 exit、被 SIGTERM/SIGHUP 时由调用方 exit）时带走 worker：detached 的进程组不会自己跟着死
+  const killOnExit = () => {
+    try {
+      process.kill(-child.pid!, "SIGKILL");
+    } catch {}
+  };
+  process.once("exit", killOnExit);
   const baseUrl = `http://127.0.0.1:${o.port}`;
   const stop = async () => {
+    process.off("exit", killOnExit);
     if (exited) return;
     try {
       process.kill(-child.pid!, "SIGTERM");
@@ -75,11 +84,21 @@ export async function startClaudeMem(o: ClaudeMemLaunch): Promise<ClaudeMemWorke
   };
   const deadline = Date.now() + (o.readyTimeoutMs ?? 30_000);
   while (Date.now() < deadline) {
-    if (exited) throw new Error(`claude-mem 启动失败，看 ${join(o.dataDir, "worker.log")}`);
+    if (exited) {
+      process.off("exit", killOnExit);
+      throw new Error(`claude-mem 启动失败（端口 ${o.port} 可能被别的 worker 占着），看 ${join(o.dataDir, "worker.log")}`);
+    }
     try {
-      const h = (await (await fetch(`${baseUrl}/api/health`)).json()) as { status?: string; initialized?: boolean };
+      const h = (await (await fetch(`${baseUrl}/api/health`)).json()) as { status?: string; initialized?: boolean; pid?: number };
+      // 端口上可能是别人的 worker（另一个 Retinuum、上次留下的）：只认自己起的这个进程
+      if (h.status === "ok" && h.pid !== child.pid) {
+        await stop();
+        throw new Error(`端口 ${o.port} 上已经有别的 claude-mem（pid ${h.pid}），不连它`);
+      }
       if (h.status === "ok" && h.initialized) return { baseUrl, stop };
-    } catch {}
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("端口")) throw err;
+    }
     await new Promise((r) => setTimeout(r, 300));
   }
   await stop();
