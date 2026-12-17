@@ -21,7 +21,7 @@ import { parseArgs } from "node:util";
 import { createLlmClient, loadModels, openJsonlEventLog, resolveModel, type HarnessEvent, type ThreadKey } from "@retinuum/core";
 import { createThread, planResume, type ThreadRunner } from "@retinuum/loop";
 import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
-import { createHousehold, createPersona, householdFacts, MAIN, sendTool } from "@retinuum/persona";
+import { createHousehold, createPersona, householdFacts, MAIN, sendTool, skillsDirectory } from "@retinuum/persona";
 import { createScheduler, routineTool } from "@retinuum/schedule";
 import { createSandbox, parseVault } from "@retinuum/sandbox";
 import { basicTools } from "@retinuum/tools-basic";
@@ -56,6 +56,7 @@ await mkdir(data, { recursive: true });
 const index = openMemoryIndex(join(data, "index.db"));
 const memRoot = join(data, "memory");
 const directory = memoryDirectory({ root: memRoot });
+const skills = skillsDirectory({ root: personasRoot });
 let worker: ClaudeMemWorker | undefined;
 if (!values["no-claude-mem"] && process.env.DASHSCOPE_API_KEY) {
   try {
@@ -178,7 +179,7 @@ const home = createHousehold({
       log,
       llm,
       tools,
-      systemPrompt: () => [BASE_PROMPT, SANDBOX_FACTS, householdFacts(home, personasRoot, persona.id), directory(key)].filter(Boolean).join("\n\n"),
+      systemPrompt: () => [BASE_PROMPT, SANDBOX_FACTS, householdFacts(home, personasRoot, persona.id), skills(key), directory(key)].filter(Boolean).join("\n\n"),
       cwd: process.cwd(),
       timezone: tz,
       // 预算按整个一家子算：分身是模型随时能建的，按分身给额度等于没有上限
