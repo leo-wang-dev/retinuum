@@ -23,11 +23,13 @@ export function attachMemory(
     } catch (err) {
       report(err);
     }
-    if (e.type === "turn/start") turn = [];
+    // 一轮 = 上一个 turn/end 之后的所有事件：主人的消息（inbox/received）落盘在 turn/start 之前
     turn.push(e);
-    if (e.type !== "turn/end" || !opts.mem || !projectFor(key)) return;
-    const { prompt, text } = transcriptOf(turn);
+    if (e.type !== "turn/end") return;
+    const events = turn;
     turn = [];
+    if (!opts.mem || !projectFor(key)) return;
+    const { prompt, text } = transcriptOf(events);
     if (!text) return;
     const mem = opts.mem;
     chain = chain.then(() => mem.ingest(key, prompt, text)).catch(report); // 按顺序送，前一轮失败不挡后一轮
