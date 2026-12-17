@@ -217,6 +217,10 @@ export async function createHousehold(o: HouseholdOptions): Promise<Household> {
       if (!target) throw new Error(`没有分身 ${to}。现有：${loadPersonas(o.root).map((p) => p.id).join(", ")}`);
       if (to === from.persona) throw new Error("不能派活给自己；要后台做用 spawn。");
       const parent = jobOf(from);
+      // 不许派回链条上游：结果本来就会自动交回去（实测 hotel 用 delegate 把结果"派回"给 travel，白绕一手）
+      const upstream: string[] = [];
+      for (let j = parent; j; j = jobOf(j.from)) upstream.push(j.from.persona);
+      if (upstream.includes(to)) throw new Error(`不用派给 ${to}：这件活就是它那边来的，你直接回复结果，会自动交回去。`);
       const hops = (parent?.hops ?? 0) + 1;
       if (hops > maxHops) {
         const msg = `分身 ${from.persona} 想把活再派给 ${to}，但这件活已经转了 ${maxHops} 手，停下了。任务：${task}`;

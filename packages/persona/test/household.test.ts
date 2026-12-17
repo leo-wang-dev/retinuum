@@ -182,7 +182,8 @@ describe("delegate", () => {
     await f.home.settled();
     expect(f.opened.find((o) => o.key.thread === `delegate~${b}`)!.info.allowDelegate).toBe(false);
     const fromB = { persona: "hotel", thread: `delegate~${b}`, trust: { kind: "owner", id: "leo" } } as const;
-    await expect(f.home.delegate(fromB, { to: "travel", task: "三", tainted: false })).rejects.toThrow(/转了 2 手/);
+    createPersona(join(f.root, "personas"), { id: "car", name: "用车助理", instructions: "订车" }); // 第三手派给不在链上的分身，测的是转手上限
+    await expect(f.home.delegate(fromB, { to: "car", task: "三", tainted: false })).rejects.toThrow(/转了 2 手/);
     expect(f.urgent.join()).toMatch(/hotel.*转了 2 手/);
   });
 
@@ -195,6 +196,16 @@ describe("delegate", () => {
     const g = await family(() => "好", {}, f.root);
     for (let i = 0; i < 100 && g.opened.length === 0; i++) await new Promise((r) => setTimeout(r, 10)); // 只写了记录没写任务，这件活不会结束，不能等 settled
     expect(g.opened.map((o) => o.key)).toContainEqual({ persona: "travel", thread: "delegate~abc", trust: { kind: "owner", id: "leo" } });
+  });
+
+  it("delegating back up the chain is refused with a hint (the result goes back by itself)", async () => {
+    const f = await family(() => "好");
+    const a = await f.home.delegate(ownerDm("main"), { to: "travel", task: "一", tainted: false });
+    const b = await f.home.delegate({ persona: "travel", thread: `delegate~${a}`, trust: { kind: "owner", id: "leo" } }, { to: "hotel", task: "二", tainted: false });
+    const fromHotel = { persona: "hotel", thread: `delegate~${b}`, trust: { kind: "owner", id: "leo" } } as const;
+    await expect(f.home.delegate(fromHotel, { to: "travel", task: "交回结果", tainted: false })).rejects.toThrow(/直接回复/);
+    await expect(f.home.delegate(fromHotel, { to: "main", task: "交回结果", tainted: false })).rejects.toThrow(/直接回复/);
+    await f.home.settled();
   });
 
   it("unknown target or delegating to yourself is refused", async () => {
