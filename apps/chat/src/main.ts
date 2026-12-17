@@ -5,6 +5,8 @@
  * 进程被杀后用同一个 --log 重启，会先把上次没跑完的一轮跑完。
  * 网页搜索要环境变量 TAVILY_API_KEY。要主人确认的工具调用会显示审批卡，回 y（这次允许）/ a（以后都允许）/ n（拒绝）。
  * 定时任务存在日志旁边的 jobs.json；分身用 routine 工具自己建，到点投进这条对话线（停机错过的补一次）。
+ * 记忆都在日志旁边：index.db（原始消息全文检索）、memory/（remember 写的事实，可手改）、claude-mem/（长期记忆）。
+ * claude-mem 要装 bun（或用 RETINUUM_BUN 指定）和 DASHSCOPE_API_KEY；起不来就不带 memory_search 继续。--no-claude-mem 关掉。
  */
 import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -12,6 +14,7 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { createLlmClient, loadModels, openJsonlEventLog, resolveModel, type HarnessEvent } from "@retinuum/core";
 import { createThread, planResume, type ThreadRunner } from "@retinuum/loop";
+import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, rememberTool, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
 import { createScheduler, routineTool } from "@retinuum/schedule";
 import { basicTools } from "@retinuum/tools-basic";
 import { webTools } from "@retinuum/tools-web";
@@ -20,6 +23,7 @@ const { values } = parseArgs({
   options: {
     log: { type: "string", default: "./data/owner.jsonl" },
     model: { type: "string", default: process.env.RETINUUM_MODEL ?? "bailian/deepseek-v4.1-flash" },
+    "no-claude-mem": { type: "boolean", default: false },
   },
 });
 
@@ -27,7 +31,8 @@ const SYSTEM_PROMPT = `你是主人的私人助理，运行在 Retinuum 上。
 - 用中文回答，先结论后细节，简洁。
 - 你可以用 read、write、edit、bash 操作这台机器，用 web_search、web_fetch 查网页；工作目录是 ${process.cwd()}。
 - 主人要你定时或到点做事，用 routine 建定时任务；时间带时区（主人在 ${Intl.DateTimeFormat().resolvedOptions().timeZone}）；"N 分钟后"用 inMinutes，不用自己算时刻。
-- 需要更早的对话细节时，用 history_read 按编号取原文。`;
+- 需要更早的对话细节时，用 history_read 按编号取原文。
+- 主人说"记住……"时用 remember。`;
 
 const clip = (s: string, n = 160) => {
   const flat = s.replace(/\s+/g, " ");
@@ -39,18 +44,56 @@ const models = loadModels();
 const model = resolveModel(models, values.model);
 const path = resolve(values.log);
 await mkdir(dirname(path), { recursive: true });
-const log = await openJsonlEventLog(path, { persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "owner" } });
+const key = { persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "owner" } } as const;
+const log = await openJsonlEventLog(path, key);
+const index = openMemoryIndex(resolve(dirname(path), "index.db"));
+index.sync(await log.readAll()); // 补上索引里还没有的（插入已有的会跳过）
+const memRoot = resolve(dirname(path), "memory");
+const directory = memoryDirectory({ root: memRoot });
+let worker: ClaudeMemWorker | undefined;
+if (!values["no-claude-mem"] && process.env.DASHSCOPE_API_KEY) {
+  try {
+    worker = await startClaudeMem({
+      dataDir: resolve(dirname(path), "claude-mem"),
+      port: Number(process.env.RETINUUM_CLAUDE_MEM_PORT ?? 37811),
+      bun: process.env.RETINUUM_BUN,
+      llm: { baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", apiKey: process.env.DASHSCOPE_API_KEY, model: process.env.RETINUUM_MEMORY_MODEL ?? "deepseek-v4.1-flash" },
+    });
+  } catch (err) {
+    console.log(`\x1b[2m[claude-mem 没起来，先不带长期记忆：${err instanceof Error ? err.message : err}]\x1b[0m`);
+  }
+}
+const mem = worker && createClaudeMem({ baseUrl: worker.baseUrl });
 // 到点投进收件箱：来源 schedule，msgId 防止重启后重复触发
 let thread!: ThreadRunner;
 const scheduler = await createScheduler({
   path: resolve(dirname(path), "jobs.json"),
   deliver: (d) => thread.send(d.text, { source: "schedule", msgId: d.msgId }),
 });
-const tools = [...basicTools(), ...webTools(), routineTool(scheduler)];
+const tools = [
+  ...basicTools(),
+  ...webTools(),
+  routineTool(scheduler),
+  historySearchTool(index),
+  rememberTool({ root: memRoot }),
+  ...(mem ? [memorySearchTool({ mem, index })] : []),
+];
 if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? false).kind !== "clean")
   console.log(dim("[上次有一轮没跑完，先接着跑完]"));
 
-thread = await createThread({ log, llm: createLlmClient(models, model), tools, systemPrompt: SYSTEM_PROMPT, cwd: process.cwd() });
+thread = await createThread({
+  log,
+  llm: createLlmClient(models, model),
+  tools,
+  systemPrompt: () => [SYSTEM_PROMPT, directory(key)].filter(Boolean).join("\n\n"),
+  cwd: process.cwd(),
+});
+const memory = attachMemory(thread, key, { index, mem, onError: (err) => print(dim(`[记忆出错：${clip(String(err))}]`)) });
+const quit = async () => {
+  await memory.flush();
+  await worker?.stop();
+  process.exit(0);
+};
 let busy = false;
 const pendingApprovals: number[] = []; // 在等主人回答的审批，先来先答
 let midLine = false;
@@ -104,11 +147,11 @@ thread.subscribe((e) => {
 });
 
 scheduler.start();
-console.log(dim(`Retinuum · ${values.model} · 日志 ${path}\n普通一行=插话，">>"开头=排队，Ctrl+C 中断，连按两次退出。`));
+console.log(dim(`Retinuum · ${values.model} · 日志 ${path} · 长期记忆 ${worker ? "开" : "关"}\n普通一行=插话，">>"开头=排队，Ctrl+C 中断，连按两次退出。`));
 const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY });
 let lastInt = 0;
 rl.on("SIGINT", () => {
-  if (Date.now() - lastInt < 2000) process.exit(0);
+  if (Date.now() - lastInt < 2000) void quit();
   lastInt = Date.now();
   if (busy) thread.abort();
   print(dim(busy ? "[已中断本轮；再按一次 Ctrl+C 退出]" : "[再按一次 Ctrl+C 退出]"));
@@ -128,6 +171,6 @@ rl.on("line", (line) => {
 rl.on("close", async () => {
   // 输入结束（比如用管道喂进来）：等这一轮跑完再退出
   await thread.whenIdle();
-  process.exit(0);
+  await quit();
 });
 await thread.whenIdle();
