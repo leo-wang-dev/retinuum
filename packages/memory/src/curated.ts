@@ -69,16 +69,17 @@ const lines = (text: string, now: Date) =>
     });
 
 /**
- * 常驻的记忆目录（每轮开始取一次，放进系统提示词）：主人私聊看共享层和本分身的事实；群只看共享层；其他看不到。
+ * 常驻的记忆目录（每轮开始取一次，放进系统提示词）：主人的线看共享层和本分身的事实；群、访客等看不到。
  * 太长时保留最新的 maxLines 条（设计文档 5.9：常驻目录最多 200 行）。
  */
 export function memoryDirectory(opts: { root: string; now?: () => Date; maxLines?: number }): (key: ThreadKey) => string {
   const max = opts.maxLines ?? 200;
   return (key) => {
-    if (key.trust.kind !== "owner" && key.trust.kind !== "group") return "";
+    // 只给主人的线：一条算不算"共享"是模型判断的（实测把"老婆对花生过敏"写进了共享层），放进群里不安全
+    if (key.trust.kind !== "owner") return "";
     const now = (opts.now ?? (() => new Date()))();
     const shared = lines(read(sharedPath(opts.root)), now);
-    let facts = key.trust.kind === "owner" ? lines(read(factsPath(opts.root, key.persona)), now) : [];
+    let facts = lines(read(factsPath(opts.root, key.persona)), now);
     const room = Math.max(0, max - shared.length);
     const dropped = Math.max(0, facts.length - room);
     facts = facts.slice(dropped);

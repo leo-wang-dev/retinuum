@@ -53,11 +53,9 @@ describe("memoryDirectory", () => {
     expect(d).toContain("memory_search");
   });
 
-  it("groups see only the shared layer; visitors see nothing; empty root gives empty string", async () => {
+  it("groups and visitors see nothing (whether a fact is shared is the model's call, so not safe for groups); empty root gives empty string", async () => {
     const root = await seeded();
-    const g = memoryDirectory({ root, now })(group);
-    expect(g).toContain("主人叫王旭");
-    expect(g).not.toContain("红眼");
+    expect(memoryDirectory({ root, now })(group)).toBe("");
     expect(memoryDirectory({ root, now })(visitor)).toBe("");
     expect(memoryDirectory({ root: await mkdtemp(join(tmpdir(), "rt-cur-")), now })(dm)).toBe("");
   });

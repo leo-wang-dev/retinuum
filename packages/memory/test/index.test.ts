@@ -76,7 +76,10 @@ describe("memory index", () => {
     expect(text).toMatch(/<<<EXTERNAL_CONTENT id=/);
     expect(out.external).toBe(true);
     const fam = await tool.execute({ query: "周岚" }, ctx);
-    expect(fam.content.map((c) => (c.type === "text" ? c.text : "")).join("")).toContain("[family-group]");
+    const famText = fam.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+    expect(famText).toContain("[family-group]");
+    expect(famText).toMatch(/<<<EXTERNAL_CONTENT id=/); // 群里的内容进主人私聊一律按外部内容（群成员可能借助理的嘴说话）
+    expect(fam.external).toBe(true);
     // 群里调用：看不到主人私聊
     const fromGroup = await tool.execute({ query: "护照" }, { ...ctx, key: group });
     expect(fromGroup.content.map((c) => (c.type === "text" ? c.text : "")).join("")).toContain("没有找到");

@@ -27,7 +27,8 @@ export function historySearchTool(index: MemoryIndex): ToolDefinition<Static<typ
         const at = Math.max(0, h.text.search(new RegExp(terms[0]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")));
         const start = Math.max(0, at - 60);
         let snippet = (start > 0 ? "…" : "") + h.text.slice(start, at + 120).replace(/\s+/g, " ") + (at + 120 < h.text.length ? "…" : "");
-        if (h.external) {
+        // 主人线以外（群）的内容一律按外部：群成员可能借助理的嘴说话，助理在群里的回复也不可信
+        if (h.external || h.trustKind !== "owner") {
           external = true;
           snippet = wrapExternal(snippet, `历史 ${h.thread} #${h.seq}`);
         }

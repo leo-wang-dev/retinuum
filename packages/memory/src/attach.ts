@@ -29,10 +29,10 @@ export function attachMemory(
     const events = turn;
     turn = [];
     if (!opts.mem || !projectFor(key)) return;
-    const { prompt, text } = transcriptOf(events);
+    const { prompt, text, tainted } = transcriptOf(events, { keepExternalMessages: key.trust.kind === "group" });
     if (!text) return;
     const mem = opts.mem;
-    chain = chain.then(() => mem.ingest(key, prompt, text)).catch(report); // 按顺序送，前一轮失败不挡后一轮
+    chain = chain.then(() => mem.ingest(key, prompt, text, tainted)).catch(report); // 按顺序送，前一轮失败不挡后一轮
   });
   return { flush: () => chain, detach };
 }

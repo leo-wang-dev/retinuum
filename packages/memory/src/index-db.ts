@@ -12,6 +12,8 @@ export interface Hit {
   who: string;
   text: string;
   external: boolean;
+  /** 这条所在对话线的信任域。 */
+  trustKind: string;
 }
 
 export interface MemoryIndex {
@@ -98,6 +100,7 @@ export function openMemoryIndex(path: string): MemoryIndex {
         who: String(r.who),
         text: String(r.text),
         external: r.external === 1,
+        trustKind: String(r.trust_kind),
       }));
     },
     groups: (persona) =>
