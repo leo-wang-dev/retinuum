@@ -7,7 +7,7 @@
  *   分身之间用 send 发消息；别的分身发来的消息进它和你的私聊，它的回复你都看得到。
  * 进程被杀后用同一个 --data 重启，会先把没跑完的一轮跑完。
  * 网页搜索要环境变量 TAVILY_API_KEY。要主人确认的工具调用会显示审批卡，回 y（这次允许）/ a（以后都允许）/ n（拒绝）。
- * 记忆：data/index.db（原始消息全文检索）、data/memory/（remember 写的事实，可手改）、data/claude-mem/（长期记忆）。
+ * 记忆：data/index.db（原始消息全文检索）、data/memory/（记忆文件，分身自己改，也可手改）、data/claude-mem/（长期记忆）。
  * claude-mem 要装 bun（或用 RETINUUM_BUN 指定）和 DASHSCOPE_API_KEY；起不来就不带 memory_search 继续。--no-claude-mem 关掉。
  */
 import { mkdir } from "node:fs/promises";
@@ -16,7 +16,7 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { createLlmClient, loadModels, openJsonlEventLog, resolveModel, type HarnessEvent, type ThreadKey } from "@retinuum/core";
 import { createThread, planResume, type ThreadRunner } from "@retinuum/loop";
-import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, rememberTool, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
+import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
 import { createHousehold, createPersona, householdFacts, MAIN, sendTool } from "@retinuum/persona";
 import { createScheduler, routineTool } from "@retinuum/schedule";
 import { basicTools } from "@retinuum/tools-basic";
@@ -146,7 +146,7 @@ const home = createHousehold({
       deliver: async (d) => (await home.thread(key)).send(d.text, { source: "schedule", msgId: d.msgId }),
     });
     scheduler.start();
-    const tools = [...basicTools(), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), rememberTool({ root: memRoot }), sendTool(home)];
+    const tools = [...basicTools(), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home)];
     if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? false).kind !== "clean")
       print(dim(`${tag(key)}[上次有一轮没跑完，先接着跑完]`));
     const t = await createThread({
