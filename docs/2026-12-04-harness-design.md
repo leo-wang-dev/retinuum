@@ -1,5 +1,7 @@
 # Retinuum：私人助理 Harness 设计文档
 
+> **12-17 更新**：分身协作已按"框架极薄"重写——没有 delegate / report / persona 提议 / spawn，分身之间只有 send，一个分身就是一份 AGENT.md；remember 工具和 beforeCompact 钩子已删，记忆是分身自己用文件工具改的两份 markdown。以 docs/block5-decisions.md 文末《重写：改薄》和 docs/thin-audit-blocks1-4.md 为准，本文相关段落是旧设计。
+
 2026-12-04 · 依据 2026-12-03～04 讨论（决定记录见 ../DISCUSSION.md，证据见 ../refs/ 与 insights.md）
 
 ## 1. 为什么做

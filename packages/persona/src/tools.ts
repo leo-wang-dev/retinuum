@@ -12,10 +12,12 @@ const params = obj({
 export function sendTool(home: Household): ToolDefinition<Static<typeof params>> {
   return {
     tool: { name: "send", description: "给另一个分身发消息，不等回复；对方回你时会作为新消息来。", parameters: params },
-    idempotent: false,
+    // 带工具调用编号投递，对方收件箱按编号去重：续跑重做也只投一次
+    idempotent: true,
     async execute({ to, text }, ctx) {
       try {
-        await home.send(ctx.key, to, text, ctx.tainted ?? false);
+        // 宿主没告诉沾没沾染：按沾染算（宁可多标外部）
+        await home.send(ctx.key, to, text, ctx.tainted ?? true, ctx.callId && `send:${ctx.key.persona}/${ctx.key.thread}/${ctx.callId}`);
         return { content: [{ type: "text", text: `已发给 ${to}。` }] };
       } catch (err) {
         return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };

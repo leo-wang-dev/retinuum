@@ -30,6 +30,8 @@ export interface ThreadConfig {
   limits?: Partial<Omit<Limits, "compaction">> & { compaction?: Partial<CompactionLimits> };
   budget?: BudgetSource;
   inbox?: Partial<InboxLimits>;
+  /** 主人的时区：收到的消息按它标时间。不填用本机时区。 */
+  timezone?: string;
   /** 权限档案；不填 = 所有工具、不额外问（内核硬规则照样生效）。 */
   profile?: Profile;
   /** 审批等多久：主人在场的一轮（有主人的消息）5 分钟，后台 30 分钟。 */
@@ -122,14 +124,16 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   async function snapshotSeq(at: At): Promise<number> {
     const toolNames = toolSpecs.map((t) => t.name);
     const systemPrompt = typeof cfg.systemPrompt === "function" ? cfg.systemPrompt() : cfg.systemPrompt;
+    const timezone = cfg.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
     const last = (await log.readAll()).findLast((e) => e.type === "context/snapshot");
     if (
       last?.type === "context/snapshot" &&
       last.systemPrompt === systemPrompt &&
+      last.timezone === timezone &&
       JSON.stringify(last.toolNames) === JSON.stringify(toolNames)
     )
       return last.seq;
-    return (await append({ type: "context/snapshot", systemPrompt, toolNames }, at)).seq;
+    return (await append({ type: "context/snapshot", systemPrompt, toolNames, timezone }, at)).seq;
   }
 
   /**
@@ -182,6 +186,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
             cwd: cfg.cwd,
             signal: AbortSignal.any([ac!.signal, timeout.signal]),
             key: log.key,
+            callId: call.id,
             ...(cfg.profile?.domains ? { domains: cfg.profile.domains } : {}),
             tainted: contextTainted(await log.readAll()),
             onProcess: async (p) => void (await append({ type: "tool/process", callId: call.id, ...p }, at)),
@@ -300,7 +305,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   const overBudget = async () => {
     const b = cfg.budget;
     if (!b) return false;
-    const spent = spentToday(await log.readAll(), b.timezone, new Date());
+    const spent = b.spentToday ? await b.spentToday() : spentToday(await log.readAll(), b.timezone, new Date());
     return spent >= b.dailyUsd;
   };
 

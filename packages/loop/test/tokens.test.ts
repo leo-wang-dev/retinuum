@@ -27,7 +27,7 @@ describe("token estimate", () => {
     await log.append({ type: "context/snapshot", systemPrompt: "", toolNames: [] });
     await log.append({ type: "inbox/received", source: "owner", text: "你好世界", external: false, mode: "steer" });
     const events = await log.readAll();
-    expect(contextTokens(events, log.lastSeq(), [])).toBe(estimateTokens(`${stamp(events[1]!.ts)} 你好世界`)); // 投影里带收到的时间
+    expect(contextTokens(events, log.lastSeq(), [])).toBe(estimateTokens(`${stamp(events[1]!.ts, "UTC")} 你好世界`)); // 投影里带收到的时间
   });
 
   it("uses last usage plus estimate of newer events", async () => {

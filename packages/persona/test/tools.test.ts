@@ -13,7 +13,7 @@ describe("send tool", () => {
     const calls: unknown[][] = [];
     const ok = { async send(...a: unknown[]) { calls.push(a); } } as unknown as Household;
     await sendTool(ok).execute({ to: "travel", text: "查机票" }, { cwd: "/", signal: new AbortController().signal, key, tainted: true });
-    expect(calls).toEqual([[key, "travel", "查机票", true]]);
+    expect(calls).toEqual([[key, "travel", "查机票", true, undefined]]);
     const bad = { async send() { throw new Error("没有分身 x"); } } as unknown as Household;
     const out = await sendTool(bad).execute({ to: "x", text: "y" }, { cwd: "/", signal: new AbortController().signal, key });
     expect(out.isError).toBe(true);

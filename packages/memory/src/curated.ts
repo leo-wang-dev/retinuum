@@ -25,11 +25,15 @@ export function memoryDirectory(opts: { root: string; maxLines?: number }): (key
     if (key.trust.kind !== "owner") return "";
     const shared = join(opts.root, "shared.md");
     const own = join(opts.root, key.persona, "facts.md");
-    const all = [...read(shared).split("\n"), ...read(own).split("\n")].filter((l) => l.trim());
-    const dropped = Math.max(0, all.length - max);
+    const lines = (p: string) => read(p).split("\n").filter((l) => l.trim());
+    // 太长时先保住共享层（主人的姓名、时区这类），截自己那份里较早的
+    const sharedLines = lines(shared);
+    const ownLines = lines(own);
+    const dropped = Math.max(0, ownLines.length - Math.max(0, max - sharedLines.length));
     return [
       `## 记忆\n记忆文件：${shared}（所有分身共享）、${own}（你自己的）。每轮开头读进来，你可以改。`,
-      ...all.slice(dropped),
+      ...sharedLines,
+      ...ownLines.slice(dropped),
       ...(dropped > 0 ? [`（还有 ${dropped} 行没列出，在上面两个文件里）`] : []),
     ].join("\n");
   };

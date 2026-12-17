@@ -38,11 +38,12 @@ describe("memoryDirectory", () => {
     expect(memoryDirectory({ root })(visitor)).toBe("");
   });
 
-  it("keeps the newest lines when too long, and says where the rest is", async () => {
+  it("when too long, keeps the shared file and the newest of the persona's own lines, and says where the rest is", async () => {
     const root = await seeded();
-    const d = memoryDirectory({ root, maxLines: 1 })(dm);
+    const d = memoryDirectory({ root, maxLines: 2 })(dm);
+    expect(d).toContain("主人叫 Leo，在上海"); // 共享层（姓名、时区）不先被挤掉
     expect(d).toContain("2026-12-01 起不喝咖啡");
     expect(d).not.toContain("老婆对花生过敏");
-    expect(d).toMatch(/还有 2 行没列出/);
+    expect(d).toMatch(/还有 1 行没列出/);
   });
 });

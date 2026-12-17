@@ -3,7 +3,8 @@
  * 模型也可用环境变量 RETINUUM_MODEL 指定；API key 从环境变量读（百炼用 DASHSCOPE_API_KEY）。
  * 普通一行 = 插话（steer）；">>" 开头 = 排队（followUp）；Ctrl+C 一次中断本轮，两秒内连按两次退出。
  * 分身：默认和 main 说话；/to <id> 切过去单聊，/new <id> <做法> 开一个，/list 看有哪些。
- *   一个分身就是 data/personas/<id>/AGENT.md（它的做法，可手改；分身自己写出这个文件也就建了一个）；日志、定时任务在 data/<id>/。
+ *   一个分身就是 data/personas/<id>/AGENT.md（它的做法，可手改；分身自己写出这个文件也就建了一个）；日志、定时任务在 data/threads/<id>/。
+ *   预算每天 $5，整个一家子合起来算。
  *   分身之间用 send 发消息；别的分身发来的消息进它和你的私聊，它的回复你都看得到。
  * 进程被杀后用同一个 --data 重启，会先把没跑完的一轮跑完。
  * 网页搜索要环境变量 TAVILY_API_KEY。要主人确认的工具调用会显示审批卡，回 y（这次允许）/ a（以后都允许）/ n（拒绝）。
@@ -135,13 +136,16 @@ function show(k: ThreadKey, t: ThreadRunner, e: HarnessEvent) {
 // ---------- 一家子 ----------
 const home = createHousehold({
   root: personasRoot,
+  timezone: tz,
   onLimit: (text) => print(yellow(`[提醒] ${text}`)),
   async open(key, persona) {
-    await mkdir(join(data, key.persona), { recursive: true });
-    const log = await openJsonlEventLog(join(data, key.persona, `${key.thread}.jsonl`), key);
+    // 每个分身的日志、定时任务放 data/threads/<id>/：分身 id 是模型起的，不能撞上 data 下面别的目录
+    const dir = join(data, "threads", key.persona);
+    await mkdir(dir, { recursive: true });
+    const log = await openJsonlEventLog(join(dir, `${key.thread}.jsonl`), key);
     index.sync(await log.readAll()); // 补上索引里还没有的（插入已有的会跳过）
     const scheduler = await createScheduler({
-      path: join(data, key.persona, "jobs.json"),
+      path: join(dir, "jobs.json"),
       // 到点投进这个分身和主人的私聊：来源 schedule，msgId 防止重启后重复触发
       deliver: async (d) => (await home.thread(key)).send(d.text, { source: "schedule", msgId: d.msgId }),
     });
@@ -155,7 +159,9 @@ const home = createHousehold({
       tools,
       systemPrompt: () => [BASE_PROMPT, householdFacts(home, personasRoot, persona.id), directory(key)].filter(Boolean).join("\n\n"),
       cwd: process.cwd(),
-      budget: { dailyUsd: 5, timezone: tz },
+      timezone: tz,
+      // 预算按整个一家子算：分身是模型随时能建的，按分身给额度等于没有上限
+      budget: { dailyUsd: 5, timezone: tz, spentToday: () => home.spentToday() },
     });
     memories.push(attachMemory(t, key, { index, mem, onError: (err) => print(dim(`[记忆出错：${clip(String(err))}]`)) }));
     t.subscribe((e) => {
@@ -164,7 +170,7 @@ const home = createHousehold({
         midLine = !e.delta.delta.endsWith("\n");
       } else if (e.type === "logged") show(key, t, e.event);
     });
-    return t;
+    return { runner: t, readAll: () => log.readAll() };
   },
 });
 // 每个分身和主人的私聊都开起来：定时任务才会到点触发，上次没跑完的也会接着跑

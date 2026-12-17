@@ -25,9 +25,9 @@ const last = (ctx: Context) => JSON.stringify(ctx.messages.at(-1)?.content ?? ""
 const afterTool = (ctx: Context) => ctx.messages.at(-1)?.role === "toolResult";
 
 /** 一家子：每个分身一个假模型（按分身 id 决定怎么回）。 */
-async function family(brain: Brain, ids = ["travel"]) {
-  const root = await mkdtemp(join(tmpdir(), "rt-home-"));
-  for (const id of ids) createPersona(join(root, "personas"), id, `${id} 的做法`);
+async function family(brain: Brain, ids = ["travel"], again?: string) {
+  const root = again ?? (await mkdtemp(join(tmpdir(), "rt-home-")));
+  if (!again) for (const id of ids) createPersona(join(root, "personas"), id, `${id} 的做法`);
   const logs = new Map<string, () => Promise<HarnessEvent[]>>();
   const limits: string[] = [];
   const home = createHousehold({
@@ -38,14 +38,15 @@ async function family(brain: Brain, ids = ["travel"]) {
       await mkdir(join(root, "data", key.persona), { recursive: true });
       const log = await openJsonlEventLog(join(root, "data", key.persona, `${key.thread}.jsonl`), key);
       logs.set(key.persona, () => log.readAll());
-      const llm: LlmClient = { modelId: "fake", contextWindow: 100_000, maxOutput: 1000, async call(ctx) { const r = brain(persona.id, ctx); return typeof r === "string" ? say(r) : r; } };
-      return createThread({ log, llm, tools: [fetchTool, sendTool(home)], systemPrompt: "", cwd: tmpdir(), inbox: { debounceMs: 0 } });
+      const llm: LlmClient = { modelId: "fake", contextWindow: 100_000, maxOutput: 1000, async call(ctx) { const r = brain(persona.id, ctx); const m = typeof r === "string" ? say(r) : r; return { ...m, usage: { ...m.usage, cost: { ...m.usage.cost, total: 0.1 } } }; } };
+      return { runner: await createThread({ log, llm, tools: [fetchTool, sendTool(home)], systemPrompt: "", cwd: tmpdir(), inbox: { debounceMs: 0 } }), readAll: () => log.readAll() };
     },
   });
   const received = async (p: string) =>
     ((await logs.get(p)?.()) ?? []).filter((e): e is Extract<HarnessEvent, { type: "inbox/received" }> => e.type === "inbox/received");
   const owner = async (p: string, text: string) => (await home.thread(home.ownerDm(p))).send(text);
-  return { home, root, limits, received, owner };
+  const events = async (p: string) => (await logs.get(p)?.()) ?? [];
+  return { home, root, limits, received, owner, events };
 }
 
 describe("send", () => {
@@ -106,4 +107,37 @@ describe("send", () => {
     await f.home.settled();
     expect((await f.received("news")).map((e) => e.source)).toEqual(["persona"]);
   });
+
+describe("durable from the logs", () => {
+  it("the 20-message brake survives a restart; a resend with the same id is delivered once", async () => {
+    const f = await family((p, ctx) => {
+      if (afterTool(ctx)) return "等它回";
+      if (last(ctx).includes("发来")) return call("send", { to: p === "main" ? "travel" : "main", text: "谢谢" });
+      return call("send", { to: "travel", text: "开始" });
+    });
+    await f.owner("main", "和 travel 聊聊");
+    await f.home.settled();
+    const g = await family(() => "好", [], f.root); // 重启：内存里什么都没有，日志还在
+    for (const id of ["main", "travel"]) await g.home.thread(g.home.ownerDm(id));
+    await expect(g.home.send(g.home.ownerDm("main"), "travel", "重启后再发", false)).rejects.toThrow(/20 条/);
+    await g.owner("main", "再聊");
+    await g.home.settled();
+    const me = g.home.ownerDm("main");
+    await g.home.send(me, "travel", "只该投一次", false, "send:main/owner-dm/c1");
+    await g.home.send(me, "travel", "只该投一次", false, "send:main/owner-dm/c1");
+    await g.home.settled();
+    expect((await g.received("travel")).filter((e) => e.text.includes("只该投一次"))).toHaveLength(1);
+  }, 30_000);
+
+  it("spending is counted for the whole household, from the logs", async () => {
+    const f = await family((p) => (p === "main" ? call("send", { to: "travel", text: "x" }) : "好"));
+    await f.owner("main", "开始");
+    await f.home.settled();
+    const all = [...(await f.events("main")), ...(await f.events("travel"))];
+    const usd = all.reduce((s, e) => s + (e.type === "budget/charged" ? e.usd : 0), 0);
+    expect(usd).toBeGreaterThan(0.3);
+    expect(await f.home.spentToday()).toBeCloseTo(usd, 10);
+    expect(all.filter((e) => e.type === "budget/charged").map((e) => e.persona)).toEqual(expect.arrayContaining(["main", "travel"]));
+  });
+});
 });

@@ -89,7 +89,8 @@ export async function startClaudeMem(o: ClaudeMemLaunch): Promise<ClaudeMemWorke
       throw new Error(`claude-mem 启动失败（端口 ${o.port} 可能被别的 worker 占着），看 ${join(o.dataDir, "worker.log")}`);
     }
     try {
-      const h = (await (await fetch(`${baseUrl}/api/health`)).json()) as { status?: string; initialized?: boolean; pid?: number };
+      // 每次探测都限时：worker 卡在启动时会接了连接不回，不限时就永远等下去，过了期限也收不掉它
+      const h = (await (await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) })).json()) as { status?: string; initialized?: boolean; pid?: number };
       // 端口上可能是别人的 worker（另一个 Retinuum、上次留下的）：只认自己起的这个进程
       if (h.status === "ok" && h.pid !== child.pid) {
         await stop();
