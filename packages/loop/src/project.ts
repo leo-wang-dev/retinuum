@@ -5,6 +5,16 @@ import { estimateTokens } from "./estimate.ts";
 /** 被清理的旧工具输出在上下文里的样子；原文仍在日志里。 */
 export const clearedPlaceholder = (seq: number) => `[旧工具输出已清除，原文见事件 #${seq}，需要时用 history_read 取回]`;
 
+/**
+ * 收到的消息前面标上收到的时间（参照 OpenClaw 的消息信封）：模型据此知道"现在"和"隔了多久"。
+ * 用日志里的时间按本机时区格式化：每次投影逐字一致，不进系统提示词，过零点也不破坏缓存。
+ */
+const stampFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "shortOffset" });
+export function stamp(ts: string): string {
+  const p = Object.fromEntries(stampFormat.formatToParts(new Date(ts)).map((x) => [x.type, x.value]));
+  return `[${p.year}-${p.month}-${p.day} ${p.weekday} ${p.hour}:${p.minute} ${p.timeZoneName}]`;
+}
+
 export const SUMMARY_PREFIX = "以下是之前对话的摘要，仅作参考，只回应最新的消息。需要细节用 history_read 按编号取原文。";
 const OWNER_QUOTE_TOKENS = 20_000;
 
@@ -43,7 +53,7 @@ export function projectContext(events: HarnessEvent[], upToSeq: number, tools: T
     const timestamp = Date.parse(e.ts);
     switch (e.type) {
       case "inbox/received":
-        messages.push({ role: "user", content: e.text, timestamp });
+        messages.push({ role: "user", content: `${stamp(e.ts)} ${e.text}`, timestamp });
         break;
       case "notice":
         messages.push({ role: "user", content: `[系统提示] ${e.text}`, timestamp });

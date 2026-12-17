@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { createLlmClient, openJsonlEventLog, type ThreadKey } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
-import { projectContext, rebuildRequest } from "../src/index.ts";
+import { projectContext, rebuildRequest, stamp } from "../src/index.ts";
 
 const key: ThreadKey = { persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "leo" } };
 const tools: Tool[] = [{ name: "read", description: "read a file", parameters: { type: "object", properties: {} } }];
@@ -135,5 +135,16 @@ describe("rebuildRequest", () => {
     await log.append({ type: "llm/response", message: fauxAssistantMessage([], { stopReason: "length" }) });
     const ctx = projectContext(await log.readAll(), log.lastSeq(), []);
     expect(ctx.messages.map((m) => m.role)).toEqual(["user"]);
+  });
+
+  it("received messages carry the time they arrived (local zone, weekday), identical on every projection", async () => {
+    const log = await openJsonlEventLog(join(await mkdtemp(join(tmpdir(), "rt-stamp-")), "t.jsonl"), { persona: "main", thread: "t", trust: { kind: "owner", id: "o" } });
+    await log.append({ type: "context/snapshot", systemPrompt: "", toolNames: [] });
+    await log.append({ type: "inbox/received", source: "owner", text: "三天后提醒我", external: false, mode: "steer" });
+    const events = await log.readAll();
+    const first = projectContext(events, log.lastSeq(), []).messages[0]!;
+    expect(first.content).toMatch(/^\[\d{4}-\d{2}-\d{2} 周[一二三四五六日] \d{2}:\d{2} GMT[+-]?\d*\] 三天后提醒我$/);
+    expect(projectContext(events, log.lastSeq(), []).messages[0]!.content).toBe(first.content);
+    expect(stamp("2026-12-23T01:05:00Z")).toMatch(/2026-12-2[23] 周[二三]/);
   });
 });
