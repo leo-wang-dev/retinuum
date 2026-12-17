@@ -171,7 +171,7 @@ const home = createHousehold({
       deliver: async (d) => (await home.thread(key)).send(d.text, { source: "schedule", msgId: d.msgId }),
     });
     scheduler.start();
-    const tools = [...basicTools({ wrap: box?.wrap }), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home)];
+    const tools = [...basicTools({ wrap: box?.wrap, confine: box?.confine }), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home)];
     if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? false).kind !== "clean")
       print(dim(`${tag(key)}[上次有一轮没跑完，先接着跑完]`));
     const t = await createThread({

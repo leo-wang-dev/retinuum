@@ -1,8 +1,8 @@
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadKey } from "@retinuum/core";
-import { bashTool } from "@retinuum/tools-basic";
+import { bashTool, basicTools } from "@retinuum/tools-basic";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createSandbox, parseVault } from "../src/index.ts";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
@@ -70,6 +70,55 @@ describe.skipIf(!SandboxManager.isSupportedPlatform())("sandbox (real)", () => {
     expect(mine).toContain("real-secret-123");
     const other = text(await run('curl -s -m 15 https://httpbin.org/headers -H "X-T: $RT_TEST_ECHO_TOKEN"', owner));
     expect(other).not.toContain("real-secret-123");
+  });
+
+  it.skipIf(!online)("a process a group command leaves behind can't get online, even while an owner command runs", async () => {
+    const dir = join(root, "work", "main", "family");
+    // 群的命令马上返回，后台留一个 2 秒后去联网的进程；主人这时正好在跑一条命令
+    await run("(sleep 2; curl -s -m 5 -o /dev/null -w '%{http_code}' https://example.com > leak.txt) > /dev/null 2>&1 &", group);
+    const mine = await run("sleep 5", owner);
+    await new Promise((r) => setTimeout(r, 2500));
+    expect(await readFile(join(dir, "leak.txt"), "utf8").catch(() => "")).not.toContain("200");
+    expect(mine.external).toBeUndefined(); // 主人那条没联网，不该被标外部
+  }, 20_000);
+
+  it("an owner command can't write the harness data (logs, memory, personas)", async () => {
+    const out = await run(`echo 伪造 >> ${join(root, "data", "owner-dm.jsonl")}`, owner);
+    expect(out.isError).toBe(true);
+    expect(await readFile(join(root, "data", "owner-dm.jsonl"), "utf8")).toBe("主人的日志\n");
+  });
+
+  it("a key-like env var set after the sandbox started is withheld too", async () => {
+    process.env.RT_TEST_LATE_TOKEN = "late-secret";
+    expect(text(await run('echo "[$RT_TEST_LATE_TOKEN]"', owner))).toContain("[]");
+  });
+
+  it("a group thread can't read or write the shared temp dir", async () => {
+    const f = join(tmpdir(), `rt-owner-${process.pid}.txt`);
+    await writeFile(f, "主人的临时文件");
+    expect((await run(`cat ${f}`, group)).isError).toBe(true);
+    expect((await run(`echo x > ${join(tmpdir(), `rt-group-${process.pid}.txt`)}`, group)).isError).toBe(true);
+  });
+
+  it("a thread id with .. stays inside the work dir", async () => {
+    const sneaky: ThreadKey = { persona: "main", thread: "../../data", trust: { kind: "group", id: "x" } };
+    expect(text(await run("pwd", sneaky))).toContain(join(root, "work", "main"));
+    expect((await run(`cat ${join(root, "data", "owner-dm.jsonl")}`, sneaky)).isError).toBe(true);
+  });
+
+  it("the file tools of a group thread only reach its own directory, symlinks included", async () => {
+    const tools = Object.fromEntries(basicTools({ wrap: box.wrap, confine: box.confine }).map((t) => [t.tool.name, t]));
+    const ctx = { cwd: root, signal: new AbortController().signal, key: group };
+    const dir = join(root, "work", "main", "family");
+    expect((await tools.read!.execute({ path: join(root, "data", "owner-dm.jsonl") }, ctx)).isError).toBe(true);
+    await symlink(join(root, "data"), join(dir, "peek")).catch(() => {});
+    expect((await tools.read!.execute({ path: "peek/owner-dm.jsonl" }, ctx)).isError).toBe(true);
+    expect((await tools.write!.execute({ path: join(root, "data", "x.md"), content: "x" }, ctx)).isError).toBe(true);
+    // 相对路径落在自己的目录里
+    expect((await tools.write!.execute({ path: "a.txt", content: "群里的" }, ctx)).isError).toBeFalsy();
+    expect(await readFile(join(dir, "a.txt"), "utf8")).toBe("群里的");
+    // 主人不受限
+    expect(text(await tools.read!.execute({ path: join(root, "data", "owner-dm.jsonl") }, { ...ctx, key: owner }))).toContain("主人的日志");
   });
 
   it("the owner can still read its own data", async () => {
