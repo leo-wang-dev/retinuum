@@ -310,7 +310,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   const overBudget = async () => {
     const b = cfg.budget;
     if (!b) return false;
-    const spent = b.spentToday ? await b.spentToday() : spentToday(await log.readAll(), b.timezone, new Date());
+    const spent = spentToday(await log.readAll(), b.timezone, new Date());
     return spent >= b.dailyUsd;
   };
 

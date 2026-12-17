@@ -29,13 +29,4 @@ describe("hooks the persona layer needs", () => {
     await thread.whenIdle();
     expect(seen).toEqual([false, true]);
   });
-
-  it("budget can be judged by an outside ledger (e.g. the whole persona, delegated work included)", async () => {
-    const { faux, log, cfg } = await harness();
-    faux.setResponses([fauxAssistantMessage("不该跑到这里")]);
-    const thread = await createThread({ ...cfg, budget: { dailyUsd: 1, timezone: "Asia/Shanghai", spentToday: () => 5 } });
-    await thread.send("hi");
-    expect(await thread.whenIdle()).toBe("budget");
-    expect(await types(log)).not.toContain("llm/request");
-  });
 });

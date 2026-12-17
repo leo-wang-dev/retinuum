@@ -18,8 +18,6 @@ export interface BudgetSource {
   dailyUsd: number;
   /** 主人时区，按它的零点重置。 */
   timezone: string;
-  /** 外部账本算好的今日已花（例如整个分身，含它派出去的活）；不填就按这条线自己的日志算。 */
-  spentToday?: () => number | Promise<number>;
 }
 
 const localDate = (d: Date, tz: string) => new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(d);
