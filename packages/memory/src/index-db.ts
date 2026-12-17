@@ -19,6 +19,8 @@ export interface MemoryIndex {
   sync(events: HarnessEvent[]): void;
   /** 全文检索：空格分开的词都要出现，最新的在前。viewer 决定能看到哪些对话线。 */
   search(q: { query: string; viewer: ThreadKey; limit?: number }): Hit[];
+  /** 某个分身下出现过的群对话线。 */
+  groups(persona: string): string[];
   close(): void;
 }
 
@@ -97,6 +99,8 @@ export function openMemoryIndex(path: string): MemoryIndex {
         external: r.external === 1,
       }));
     },
+    groups: (persona) =>
+      (db.prepare("select distinct thread from docs where persona = ? and trust_kind = 'group' order by thread").all(persona) as { thread: string }[]).map((r) => r.thread),
     close: () => db.close(),
   };
 }

@@ -1,0 +1,110 @@
+import type { HarnessEvent, ThreadKey } from "@retinuum/core";
+
+/** claude-mem 的一条观察（format=json 返回的行，只取用得到的字段）。 */
+export interface Observation {
+  id: number;
+  project: string;
+  type: string;
+  title: string;
+  facts: string[];
+  narrative: string;
+  createdAt: string;
+}
+
+export interface ClaudeMem {
+  /** 送进一轮对话：init（这一轮的主人原话）+ 一个装着对话记录的工具事件。 */
+  ingest(key: ThreadKey, prompt: string, transcript: string): Promise<void>;
+  /** 只查一个 project；返回结果里不属于这个 project 的行一律丢掉（它自己不强制过滤）。 */
+  search(project: string, query: string, limit: number): Promise<Observation[]>;
+}
+
+const PLATFORM = "retinuum";
+export const TOOL_NAME = "PersonalAssistantChat";
+
+/**
+ * 每条对话线写进哪个 claude-mem project：主人的线共用分身名，群各自一个，访客和分身间对话不进长期记忆。
+ * 读的范围见 readableProjects。
+ */
+export function projectFor(key: ThreadKey): string | undefined {
+  if (key.trust.kind === "owner") return key.persona;
+  if (key.trust.kind === "group") return `${key.persona}~${key.thread}`;
+  return undefined;
+}
+
+/** 某条线能读哪些 project：主人私聊读自己和这个分身下的所有群；群只读自己；其他没有。 */
+export function readableProjects(viewer: ThreadKey, groups: string[]): string[] {
+  if (viewer.trust.kind === "owner") return [viewer.persona, ...groups.map((g) => `${viewer.persona}~${g}`)];
+  const own = projectFor(viewer);
+  return own ? [own] : [];
+}
+
+export function createClaudeMem(opts: { baseUrl: string; token?: string; fetch?: typeof fetch }): ClaudeMem {
+  const f = opts.fetch ?? fetch;
+  const headers = { "content-type": "application/json", ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}) };
+  const call = async (path: string, body?: unknown) => {
+    const res = await f(opts.baseUrl + path, body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error(`claude-mem ${path} → ${res.status} ${(await res.text()).slice(0, 200)}`);
+    return res.json() as Promise<any>;
+  };
+  return {
+    async ingest(key, prompt, transcript) {
+      const project = projectFor(key);
+      if (!project) return;
+      const session = { contentSessionId: `${key.persona}/${key.thread}`, platformSource: PLATFORM, project };
+      await call("/api/sessions/init", { ...session, prompt });
+      await call("/api/sessions/observations", { ...session, tool_name: TOOL_NAME, tool_input: { thread: key.thread }, tool_response: transcript });
+    },
+    async search(project, query, limit) {
+      const q = new URLSearchParams({ query, project, platformSource: PLATFORM, format: "json", type: "observations", limit: String(limit) });
+      const data = await call(`/api/search?${q}`);
+      return ((data.observations ?? []) as any[])
+        .filter((r) => r.project === project)
+        .map((r) => ({
+          id: Number(r.id),
+          project: String(r.project),
+          type: String(r.type ?? ""),
+          title: String(r.title ?? ""),
+          facts: parseList(r.facts),
+          narrative: String(r.narrative ?? ""),
+          createdAt: String(r.created_at ?? ""),
+        }));
+    },
+  };
+}
+
+function parseList(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map(String);
+  try {
+    const p = JSON.parse(String(v ?? "[]"));
+    return Array.isArray(p) ? p.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…（略）` : s);
+const textOf = (content: { type: string; text?: string }[]) => content.map((c) => (c.type === "text" ? c.text : "[图片]")).join("\n");
+
+/**
+ * 把一轮的事件写成给记忆观察者看的对话记录。
+ * 外部工具结果（网页、搜索）只写工具名不写正文：观察者是另一个模型，网页里的注入会被它写成"主人的记忆"。
+ * 结论会出现在助理的回复里，所以不丢有用的信息。
+ */
+export function transcriptOf(events: HarnessEvent[]): { prompt: string; text: string } {
+  const lines: string[] = [];
+  const owner: string[] = [];
+  for (const e of events) {
+    if (e.type === "inbox/received") {
+      const who = e.source === "owner" ? (e.external ? "群成员" : "主人") : e.source === "schedule" ? "定时任务" : e.source;
+      const t = e.fullText ?? e.text;
+      if (who === "主人") owner.push(t);
+      lines.push(`${who}：${clip(t, 4000)}`);
+    } else if (e.type === "tool/result" && !e.name.startsWith("history_") && !e.name.startsWith("memory_")) {
+      lines.push(e.external ? `助理调用 ${e.name} → （外部内容，未收录）` : `助理调用 ${e.name} → ${clip(textOf(e.content), 2000)}`);
+    } else if (e.type === "llm/response") {
+      const t = textOf(e.message.content.filter((c) => c.type === "text"));
+      if (t.trim()) lines.push(`助理：${clip(t, 4000)}`);
+    }
+  }
+  return { prompt: owner.join("\n") || lines[0] || "", text: lines.join("\n") };
+}
