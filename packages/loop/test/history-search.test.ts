@@ -1,4 +1,4 @@
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { openJsonlEventLog } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
 import { historySearchTool } from "../src/index.ts";
@@ -30,6 +30,14 @@ describe("history_search", () => {
     await log.append({ type: "tool/result", callId: "a", name: "history_search", content: [{ type: "text", text: "#1 密码提示是蓝鲸" }], isError: false }, { turn: 2 });
     const out = await run(historySearchTool(log), { query: "蓝鲸" });
     expect(out.match(/蓝鲸/g)).toHaveLength(1);
+  });
+
+  it("does not match its own earlier queries (history tool calls in replies are skipped; other calls stay searchable)", async () => {
+    const log = await openJsonlEventLog(await tempLogPath(), key);
+    await log.append({ type: "llm/response", message: fauxAssistantMessage([fauxToolCall("history_search", { query: "蓝鲸" }, { id: "a" })], { stopReason: "toolUse" }) }, { turn: 1 });
+    await log.append({ type: "llm/response", message: fauxAssistantMessage([fauxToolCall("bash", { command: "ping 蓝鲸.local" }, { id: "b" })], { stopReason: "toolUse" }) }, { turn: 1 });
+    const out = await run(historySearchTool(log), { query: "蓝鲸" });
+    expect(out.match(/^#\d+/gm)).toEqual(["#2"]);
   });
 
   it("caps the number of results", async () => {

@@ -24,7 +24,8 @@ export interface ThreadConfig {
   log: EventLog;
   llm: LlmClient;
   tools: ToolDefinition[];
-  systemPrompt: string;
+  /** 函数形式每轮开始时取一次（例如常驻的记忆目录）；文字没变就复用原快照，不破坏提示词缓存。 */
+  systemPrompt: string | (() => string);
   cwd: string;
   limits?: Partial<Omit<Limits, "compaction">> & { compaction?: Partial<CompactionLimits> };
   budget?: BudgetSource;
@@ -117,17 +118,25 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     return event;
   };
 
+  /** 当前生效的系统提示词：日志里最近一条快照的（摘要请求用它，和正在用的前缀一致）。 */
+  function activePrompt(all: HarnessEvent[]): string {
+    const snap = all.findLast((e) => e.type === "context/snapshot");
+    if (snap?.type === "context/snapshot") return snap.systemPrompt;
+    return typeof cfg.systemPrompt === "function" ? cfg.systemPrompt() : cfg.systemPrompt;
+  }
+
   /** 冻结的前缀：和日志里最近一条 snapshot 相同就复用，变了才写新的。 */
   async function snapshotSeq(at: At): Promise<number> {
     const toolNames = toolSpecs.map((t) => t.name);
+    const systemPrompt = typeof cfg.systemPrompt === "function" ? cfg.systemPrompt() : cfg.systemPrompt;
     const last = (await log.readAll()).findLast((e) => e.type === "context/snapshot");
     if (
       last?.type === "context/snapshot" &&
-      last.systemPrompt === cfg.systemPrompt &&
+      last.systemPrompt === systemPrompt &&
       JSON.stringify(last.toolNames) === JSON.stringify(toolNames)
     )
       return last.seq;
-    return (await append({ type: "context/snapshot", systemPrompt: cfg.systemPrompt, toolNames }, at)).seq;
+    return (await append({ type: "context/snapshot", systemPrompt, toolNames }, at)).seq;
   }
 
   /**
@@ -407,7 +416,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     const tokensBefore = await tokensNow();
     let summary: string | undefined;
     for (let attempt = 0; attempt < 2 && summary === undefined; attempt++) {
-      const m = await llm.call(summaryRequest(all, span, prevSummary, cfg.systemPrompt), { signal: ac!.signal });
+      const m = await llm.call(summaryRequest(all, span, prevSummary, activePrompt(all)), { signal: ac!.signal });
       await charge(m, at);
       // 叫停时不写兜底记录：兜底会永久顶替真正的摘要，下一次压缩还会在它基础上增量
       if (m.stopReason === "aborted" || ac!.signal.aborted) return "aborted";

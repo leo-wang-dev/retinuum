@@ -4,7 +4,7 @@ import { wrapExternal } from "./policy.ts";
 import type { ToolDefinition } from "./tool.ts";
 
 /** 这条事件的内容来自外部吗：历史工具取回时要重新包好标记，并让上下文沾染。 */
-const isExternal = (e: HarnessEvent) =>
+export const isExternal = (e: HarnessEvent) =>
   ((e.type === "inbox/queued" || e.type === "inbox/received") && e.external) || (e.type === "tool/result" && (e.external === true || e.name === "web_fetch" || e.name === "web_search"));
 
 const params = obj({
@@ -106,7 +106,11 @@ export function historySearchTool(log: EventLog): ToolDefinition<Static<typeof s
         const e = events[i]!;
         // 历史工具自己的输出是旧内容的复印件，不再搜，免得一条事实被搜出好几遍
         if (!SEARCHABLE.has(e.type) || (e.type === "tool/result" && e.name.startsWith("history_"))) continue;
-        const text = fullText(e);
+        // 回复里调用历史工具的那段是查询词本身，搜进来就会命中自己上次的查询
+        const text =
+          e.type === "llm/response"
+            ? fullText({ ...e, message: { ...e.message, content: e.message.content.filter((c) => !(c.type === "toolCall" && c.name.startsWith("history_"))) } })
+            : fullText(e);
         const lower = text.toLowerCase();
         if (!terms.every((t) => lower.includes(t))) continue;
         total++;

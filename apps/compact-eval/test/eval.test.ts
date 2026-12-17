@@ -86,5 +86,5 @@ describe("compact eval", () => {
       expect(r.verdicts.filter((v) => v.inTail).map((v) => v.id), f.name).toEqual([]);
       expect(r.compaction.tokensAfter).toBeLessThan(r.compaction.tokensBefore * 0.5);
     }
-  });
+  }, 30_000); // 单跑 1.4s；整套并行时（记忆包会起真的 claude-mem）会超过默认 5s
 });

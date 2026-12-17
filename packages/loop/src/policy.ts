@@ -24,6 +24,7 @@ export const GROUPS: Record<string, string[]> = {
   "group:web": ["web_search", "web_fetch"],
   "group:history": ["history_read", "history_search"],
   "group:schedule": ["routine"],
+  "group:memory": ["memory_search", "remember"],
 };
 
 /** 一个工具调用在判定时的样子。args 是校验后的参数。 */
