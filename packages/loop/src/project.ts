@@ -5,6 +5,24 @@ import { estimateTokens } from "./estimate.ts";
 /** 被清理的旧工具输出在上下文里的样子；原文仍在日志里。 */
 export const clearedPlaceholder = (seq: number) => `[旧工具输出已清除，原文见事件 #${seq}，需要时用 history_read 取回]`;
 
+/**
+ * 收到的消息前面标上收到的时间（参照 OpenClaw 的消息信封）：模型据此知道"现在"和"隔了多久"。
+ * 时区取日志里快照记的那个；格式自己拼（只取 Intl 的数字），不依赖本机时区和本地化文字，每次投影逐字一致。
+ */
+export function stamp(ts: string, timezone: string): string {
+  const d = new Date(ts);
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+      .formatToParts(d)
+      .map((x) => [x.type, x.value]),
+  );
+  const local = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute));
+  const off = Math.round((local - Math.floor(d.getTime() / 60_000) * 60_000) / 60_000);
+  const hm = (n: number) => `${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
+  const week = "日一二三四五六"[new Date(local).getUTCDay()];
+  return `[${p.year}-${p.month}-${p.day} 周${week} ${p.hour}:${p.minute} ${off < 0 ? "-" : "+"}${hm(Math.abs(off))}]`;
+}
+
 export const SUMMARY_PREFIX = "以下是之前对话的摘要，仅作参考，只回应最新的消息。需要细节用 history_read 按编号取原文。";
 const OWNER_QUOTE_TOKENS = 20_000;
 
@@ -34,6 +52,9 @@ export function projectContext(events: HarnessEvent[], upToSeq: number, tools: T
   // 最近一次摘要检查点：它之前的消息由摘要代替
   const comp = events.findLast((e) => e.seq <= upToSeq && e.type === "context/compacted");
   let systemPrompt: string | undefined;
+  // 整段投影用同一个时区：范围内最近一条快照记的（收到的消息先于本轮的快照落盘，所以不能边走边取）
+  const snap = events.findLast((e) => e.seq <= upToSeq && e.type === "context/snapshot");
+  const timezone = (snap?.type === "context/snapshot" && snap.timezone) || "UTC";
   const messages: Message[] = [];
   if (comp?.type === "context/compacted") messages.push({ role: "user", content: summaryMessage(comp, events), timestamp: Date.parse(comp.ts) });
   for (const e of events) {
@@ -43,7 +64,7 @@ export function projectContext(events: HarnessEvent[], upToSeq: number, tools: T
     const timestamp = Date.parse(e.ts);
     switch (e.type) {
       case "inbox/received":
-        messages.push({ role: "user", content: e.text, timestamp });
+        messages.push({ role: "user", content: `${stamp(e.ts, timezone)} ${e.text}`, timestamp });
         break;
       case "notice":
         messages.push({ role: "user", content: `[系统提示] ${e.text}`, timestamp });

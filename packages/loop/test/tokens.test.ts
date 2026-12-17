@@ -1,7 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { openJsonlEventLog } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
-import { contextTokens, estimateTokens } from "../src/index.ts";
+import { contextTokens, estimateTokens, stamp } from "../src/index.ts";
 import { key, tempLogPath } from "./helpers.ts";
 
 const reply = (usage: Partial<AssistantMessage["usage"]>): AssistantMessage => ({
@@ -26,7 +26,8 @@ describe("token estimate", () => {
     const log = await openJsonlEventLog(await tempLogPath(), key);
     await log.append({ type: "context/snapshot", systemPrompt: "", toolNames: [] });
     await log.append({ type: "inbox/received", source: "owner", text: "你好世界", external: false, mode: "steer" });
-    expect(contextTokens(await log.readAll(), log.lastSeq(), [])).toBe(4);
+    const events = await log.readAll();
+    expect(contextTokens(events, log.lastSeq(), [])).toBe(estimateTokens(`${stamp(events[1]!.ts, "UTC")} 你好世界`)); // 投影里带收到的时间
   });
 
   it("uses last usage plus estimate of newer events", async () => {

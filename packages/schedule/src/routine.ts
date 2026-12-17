@@ -6,7 +6,7 @@ const params = obj({
   action: oneOf(["add", "list", "remove"] as const, { description: "add 新建，list 列出，remove 删除" }),
   name: opt(str({ description: "add：任务名，简短" })),
   prompt: opt(str({ description: "add：到点时要你做的事，写清楚，到时候你只看得到这句话" })),
-  inMinutes: opt(int({ description: "add 一次性任务：多少分钟后触发（相对时间优先用这个，不用自己算时刻）", minimum: 1 })),
+  inMinutes: opt(int({ description: "add 一次性任务：多少分钟后触发", minimum: 1 })),
   at: opt(str({ description: "add 一次性任务：触发时刻，ISO 格式带时区，如 2026-12-16T15:00:00+08:00" })),
   everyMinutes: opt(int({ description: "add 周期任务：每隔多少分钟", minimum: 1 })),
   cron: opt(str({ description: "add 按日历的任务：cron 表达式，如 0 9 * * 1-5（工作日 9 点）" })),
@@ -28,7 +28,7 @@ export function routineTool(scheduler: Scheduler): ToolDefinition<Static<typeof 
   return {
     tool: {
       name: "routine",
-      description: "管理你自己的定时任务：到点时你会收到一条 [定时任务「名字」] 消息，按里面写的去做。时间用 inMinutes（N 分钟后）、at（某个时刻）、everyMinutes（周期）或 cron（日历）四选一。要按某个时刻建、又不确定现在几点，先 list，结果第一行是当前时间。",
+      description: "管理你自己的定时任务：到点时你会收到一条 [定时任务「名字」] 消息，按里面写的去做。时间用 inMinutes（N 分钟后）、at（某个时刻）、everyMinutes（周期）或 cron（日历）四选一。list 的第一行是当前时间。",
       parameters: params,
     },
     idempotent: false,

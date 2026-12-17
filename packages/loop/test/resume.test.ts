@@ -93,7 +93,7 @@ describe("crash resume", () => {
     expect(r.runs()).toBe(0);
     const [res] = results(r.events, "c1");
     expect(res).toMatchObject({ isError: true, content: [{ type: "text", text: INTERRUPTED_TEXT }] });
-    expect(INTERRUPTED_TEXT).toBe("助理进程重启，这个调用被中断，结果未知：命令可能执行了一部分，原输出已丢失。请自行确认后再决定是否重试。");
+    expect(INTERRUPTED_TEXT).toBe("助理进程重启，这个调用被中断，结果未知：命令可能执行了一部分，原输出已丢失。");
     expect(r.events.at(-1)).toMatchObject({ type: "turn/end", stop: "done" });
   });
 
@@ -194,13 +194,13 @@ describe("planResume", () => {
     const first = await harness([tool.def], path);
     const same = (id: string) => fauxToolCall("echo", { text: "x" }, { id });
     first.faux.setResponses([fauxAssistantMessage([same("a"), same("b"), same("c")], { stopReason: "toolUse" })]);
-    const t = await createThread({ ...first.cfg, limits: { repeatWarn: 99, repeatStop: 2 } });
+    const t = await createThread({ ...first.cfg, limits: { repeatStop: 2 } });
     await t.send("go");
     expect(await t.whenIdle()).toBe("loop_detected");
     // 被杀在第二个调用（触发打转）的结果写完之后、第三个调用记日志之前
     await cutAfter(path, (e) => e.type === "tool/result" && e.callId === "b");
     const again = await harness([counter("echo", true).def], path);
-    const t2 = await createThread({ ...again.cfg, limits: { repeatWarn: 99, repeatStop: 2 } });
+    const t2 = await createThread({ ...again.cfg, limits: { repeatStop: 2 } });
     expect(await t2.whenIdle()).toBe("loop_detected");
     const events = await again.log.readAll();
     expect(results(events, "c")[0]).toMatchObject({ isError: true, content: [{ type: "text", text: "本轮已停止，未执行。" }] });

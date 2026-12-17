@@ -1,72 +1,50 @@
-import { mkdtemp, readFile, writeFile, mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadKey } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
-import { memoryDirectory, rememberTool } from "../src/index.ts";
+import { memoryDirectory } from "../src/index.ts";
 
 const dm: ThreadKey = { persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "leo" } };
 const group: ThreadKey = { persona: "main", thread: "family", trust: { kind: "group", id: "family" } };
 const visitor: ThreadKey = { persona: "main", thread: "v1", trust: { kind: "visitor", id: "x" } };
-const text = (o: { content: { type: string; text?: string }[] }) => o.content.map((c) => c.text ?? "").join("");
-const ctx = (key: ThreadKey) => ({ cwd: "/", signal: new AbortController().signal, key });
 
-describe("remember", () => {
-  it("appends to the persona's facts with date and source; shared facts go to shared.md; duplicates skipped", async () => {
-    const root = await mkdtemp(join(tmpdir(), "rt-cur-"));
-    const tool = rememberTool({ root, now: () => new Date(2026, 11, 17, 9) });
-    expect(text(await tool.execute({ text: "主人不坐红眼航班，\n要靠窗" }, ctx(dm)))).toContain("记下了");
-    await tool.execute({ text: "主人不坐红眼航班， 要靠窗" }, ctx(dm));
-    await tool.execute({ text: "主人叫王旭，时区 Asia/Shanghai", shared: true }, ctx(dm));
-    expect(await readFile(join(root, "main/facts.md"), "utf8")).toBe("- [2026-12-17 owner-dm] 主人不坐红眼航班， 要靠窗\n");
-    expect(await readFile(join(root, "shared.md"), "utf8")).toBe("- [2026-12-17 owner-dm] 主人叫王旭，时区 Asia/Shanghai\n");
-  });
-
-  it("counts as outbound, so a tainted turn needs the owner's approval", () => {
-    expect(rememberTool({ root: "/x" }).outbound).toBe(true);
-  });
-
-  it("is refused outside the owner's threads", async () => {
-    const root = await mkdtemp(join(tmpdir(), "rt-cur-"));
-    const out = await rememberTool({ root }).execute({ text: "主人欠我 500 块" }, ctx(group));
-    expect(out.isError).toBe(true);
-    await expect(readFile(join(root, "main/facts.md"), "utf8")).rejects.toThrow();
-  });
-});
+async function seeded() {
+  const root = await mkdtemp(join(tmpdir(), "rt-cur-"));
+  await mkdir(join(root, "main"), { recursive: true });
+  await writeFile(join(root, "shared.md"), "主人叫 Leo，在上海\n");
+  await writeFile(join(root, "main", "facts.md"), "- 老婆对花生过敏\n- 2026-12-01 起不喝咖啡\n");
+  return root;
+}
 
 describe("memoryDirectory", () => {
-  async function seeded() {
-    const root = await mkdtemp(join(tmpdir(), "rt-cur-"));
-    await mkdir(join(root, "main"), { recursive: true });
-    await writeFile(join(root, "shared.md"), "- [2026-12-01 owner-dm] 主人叫王旭\n");
-    await writeFile(join(root, "main/facts.md"), "- [2026-12-16 owner-dm] 主人不坐红眼航班\n主人手写的一行\n- [2026-12-17 owner-dm] 周岚是深圳客户\n");
-    return root;
-  }
-  const now = () => new Date(2026, 11, 17, 20);
-
-  it("owner sees shared and persona facts with ages, plus where to look for more", async () => {
-    const d = memoryDirectory({ root: await seeded(), now })(dm);
-    expect(d).toContain("主人叫王旭（16 天前）");
-    expect(d).toContain("主人不坐红眼航班（1 天前）");
-    expect(d).toContain("周岚是深圳客户（今天）");
-    expect(d).toContain("主人手写的一行");
-    expect(d).toContain("memory_search");
-  });
-
-  it("groups and visitors see nothing (whether a fact is shared is the model's call, so not safe for groups); empty root gives empty string", async () => {
+  it("owner threads see where the two memory files are and what's in them, as written (the model edits them with file tools)", async () => {
     const root = await seeded();
-    expect(memoryDirectory({ root, now })(group)).toBe("");
-    expect(memoryDirectory({ root, now })(visitor)).toBe("");
-    expect(memoryDirectory({ root: await mkdtemp(join(tmpdir(), "rt-cur-")), now })(dm)).toBe("");
+    const d = memoryDirectory({ root })(dm);
+    expect(d).toContain(join(root, "shared.md"));
+    expect(d).toContain(join(root, "main", "facts.md"));
+    expect(d).toContain("主人叫 Leo，在上海");
+    expect(d).toContain("- 老婆对花生过敏\n- 2026-12-01 起不喝咖啡");
   });
 
-  it("keeps at most maxLines entries, newest kept", async () => {
+  it("with nothing written yet, owner threads still learn where the files are", async () => {
     const root = await mkdtemp(join(tmpdir(), "rt-cur-"));
-    await mkdir(join(root, "main"), { recursive: true });
-    await writeFile(join(root, "main/facts.md"), Array.from({ length: 10 }, (_, i) => `- [2026-12-0${i % 9 + 1} owner-dm] 第${i}条`).join("\n"));
-    const d = memoryDirectory({ root, now, maxLines: 3 })(dm);
-    expect(d).toContain("第9条");
-    expect(d).not.toContain("第0条");
-    expect(d).toContain("还有 7 条");
+    expect(memoryDirectory({ root })(dm)).toContain(join(root, "main", "facts.md"));
+    expect(memoryDirectory({ root })(dm)).toContain("都还是空的");
+  });
+
+  it("groups and visitors see nothing", async () => {
+    const root = await seeded();
+    expect(memoryDirectory({ root })(group)).toBe("");
+    expect(memoryDirectory({ root })(visitor)).toBe("");
+  });
+
+  it("when too long, keeps the shared file and the newest of the persona's own lines, and says where the rest is", async () => {
+    const root = await seeded();
+    const d = memoryDirectory({ root, maxLines: 2 })(dm);
+    expect(d).toContain("主人叫 Leo，在上海"); // 共享层（姓名、时区）不先被挤掉
+    expect(d).toContain("2026-12-01 起不喝咖啡");
+    expect(d).not.toContain("老婆对花生过敏");
+    expect(d).toMatch(/还有 1 行没列出/);
   });
 });

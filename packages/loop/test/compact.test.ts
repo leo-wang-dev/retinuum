@@ -8,7 +8,6 @@ import {
   checkSummary,
   createThread,
   historyReadTool,
-  historySearchTool,
   pickCut,
   rebuildRequest,
   redact,
@@ -40,7 +39,6 @@ type Opts = {
   summaries?: string[];
   overflowAt?: number;
   ownerText?: string;
-  beforeCompact?: ThreadConfig["beforeCompact"];
 };
 
 async function scenario(o: Opts) {
@@ -66,11 +64,11 @@ async function scenario(o: Opts) {
     return fauxAssistantMessage("done");
   };
   faux.setResponses(Array.from({ length: 200 }, () => responder));
-  const t = await createThread({ ...cfg, limits: { compaction }, beforeCompact: o.beforeCompact });
+  const t = await createThread({ ...cfg, limits: { compaction } });
   await t.send(o.ownerText ?? "开始干活");
   const stop = await t.whenIdle();
   const events = await log.readAll();
-  const specs = [...cfg.tools.map((x) => x.tool), historyReadTool(log).tool, historySearchTool(log).tool];
+  const specs = [...cfg.tools.map((x) => x.tool), historyReadTool(log).tool];
   return { stop, events, mainSent, sumSent, log, specs };
 }
 
@@ -167,20 +165,6 @@ describe("summary checkpoint", () => {
     const { stop, events } = await scenario({ steps: 3, chars: 12000 });
     expect(stop).toBe("context_full");
     expect(events.at(-1)).toMatchObject({ type: "turn/end", stop: "context_full" });
-  });
-
-  it("beforeCompact receives the span; a throwing hook does not block", async () => {
-    const spans: { fromSeq: number; toSeq: number }[] = [];
-    const { stop, events } = await scenario({
-      steps: 8,
-      beforeCompact: async (span) => {
-        spans.push(span);
-        throw new Error("memory down");
-      },
-    });
-    expect(stop).toBe("done");
-    const c = compactions(events)[0]!;
-    expect(spans[0]).toEqual({ fromSeq: 1, toSeq: c.firstKeptSeq - 1 });
   });
 
   it("secrets are redacted from summary", async () => {

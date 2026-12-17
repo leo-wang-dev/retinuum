@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { createLlmClient, openJsonlEventLog, type ThreadKey } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
-import { projectContext, rebuildRequest } from "../src/index.ts";
+import { projectContext, rebuildRequest, stamp } from "../src/index.ts";
 
 const key: ThreadKey = { persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "leo" } };
 const tools: Tool[] = [{ name: "read", description: "read a file", parameters: { type: "object", properties: {} } }];
@@ -135,5 +135,23 @@ describe("rebuildRequest", () => {
     await log.append({ type: "llm/response", message: fauxAssistantMessage([], { stopReason: "length" }) });
     const ctx = projectContext(await log.readAll(), log.lastSeq(), []);
     expect(ctx.messages.map((m) => m.role)).toEqual(["user"]);
+  });
+
+  it("received messages carry the time they arrived, in the timezone recorded in the snapshot, identical on every projection", async () => {
+    const log = await openJsonlEventLog(join(await mkdtemp(join(tmpdir(), "rt-stamp-")), "t.jsonl"), { persona: "main", thread: "t", trust: { kind: "owner", id: "o" } });
+    await log.append({ type: "inbox/received", source: "owner", text: "三天后提醒我", external: false, mode: "steer" }); // 先于本轮快照落盘
+    await log.append({ type: "context/snapshot", systemPrompt: "", toolNames: [], timezone: "Asia/Shanghai" });
+    const events = await log.readAll();
+    const first = projectContext(events, log.lastSeq(), []).messages[0]!;
+    expect(first.content).toBe(`${stamp(events[0]!.ts, "Asia/Shanghai")} 三天后提醒我`);
+    expect(projectContext(events, log.lastSeq(), []).messages[0]!.content).toBe(first.content);
+  });
+
+  it("stamp is a fixed format, not the host's locale or zone; offsets follow DST", () => {
+    expect(stamp("2026-12-23T01:05:00Z", "Asia/Shanghai")).toBe("[2026-12-23 周三 09:05 +08:00]");
+    expect(stamp("2026-12-23T01:05:00Z", "UTC")).toBe("[2026-12-23 周三 01:05 +00:00]");
+    expect(stamp("2026-12-23T01:05:00Z", "America/New_York")).toBe("[2026-12-22 周二 20:05 -05:00]");
+    expect(stamp("2026-07-01T01:05:00Z", "America/New_York")).toBe("[2026-06-30 周二 21:05 -04:00]");
+    expect(stamp("2026-12-23T01:05:00Z", "Asia/Kolkata")).toBe("[2026-12-23 周三 06:35 +05:30]");
   });
 });

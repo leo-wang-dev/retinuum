@@ -103,7 +103,7 @@ export async function createScheduler(opts: SchedulerOptions): Promise<Scheduler
   async function fire(job: Job, t: Date) {
     const due = new Date(job.nextRunAt);
     const late = t.getTime() - due.getTime();
-    const note = late > LATE_MS ? `\n（本应在 ${fmt(due)} 触发，助理当时没在运行，推迟了约 ${Math.round(late / 60_000)} 分钟。请判断现在还要不要做、怎么做。）` : "";
+    const note = late > LATE_MS ? `\n（本应在 ${fmt(due)} 触发，助理当时没在运行，推迟了约 ${Math.round(late / 60_000)} 分钟。）` : "";
     // 先投递再保存：投递落盘后进程被杀，重启会再投一次，同一个 msgId 被收件箱丢掉
     await opts.deliver({ thread: job.thread, text: `[定时任务「${job.name}」] ${job.prompt}${note}`, msgId: `job:${job.id}:${iso(due)}` });
     job.lastRunAt = iso(due);

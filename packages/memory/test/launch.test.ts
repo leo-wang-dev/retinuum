@@ -52,3 +52,18 @@ describe.skipIf(!existsSync(bun))("startClaudeMem (real worker)", () => {
     await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow();
   }, 90_000);
 });
+
+describe("startClaudeMem (stuck worker)", () => {
+  it("a worker that accepts connections but never answers is given up on at the deadline and killed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-cmw-"));
+    const port = 39000 + Math.floor(Math.random() * 1000);
+    // 冒充 bun：不管参数，在 worker 端口上接连接、永远不回
+    const fake = join(dir, "fake-bun");
+    await writeFile(fake, `#!/bin/sh\nexec node -e 'require("net").createServer(() => {}).listen(process.env.CLAUDE_MEM_WORKER_PORT, "127.0.0.1")'\n`, { mode: 0o755 });
+    const started = Date.now();
+    await expect(startClaudeMem({ dataDir: join(dir, "data"), port, bun: fake, llm: { baseUrl: "x", apiKey: "x", model: "x" }, readyTimeoutMs: 1500 })).rejects.toThrow(/没有就绪/);
+    expect(Date.now() - started).toBeLessThan(15_000);
+    await expect(fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1000) })).rejects.toThrow(); // 进程被收掉了，端口没人听
+  }, 30_000);
+});
+

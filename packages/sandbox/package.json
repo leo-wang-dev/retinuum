@@ -1,0 +1,17 @@
+{
+  "name": "@retinuum/sandbox",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83",
+    "@retinuum/core": "workspace:*",
+    "@retinuum/loop": "workspace:*"
+  },
+  "devDependencies": {
+    "@retinuum/tools-basic": "workspace:*"
+  }
+}

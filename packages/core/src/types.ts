@@ -11,7 +11,7 @@ export type StopReason = "done" | "budget" | "max_steps" | "loop_detected" | "er
 
 export type ApprovalChoice = "once" | "always" | "deny" | "expired" | "aborted";
 
-export type InboxSource = "owner" | "schedule" | "event" | "delegate" | "persona" | "approval";
+export type InboxSource = "owner" | "schedule" | "event" | "persona" | "approval";
 
 export type EventBody =
   /** 一件到达收件箱：先落盘再处理。不属于任何一轮，不进上下文；msgId 是渠道的消息编号，用来去重。 */
@@ -21,8 +21,8 @@ export type EventBody =
    * text 是进上下文的版本；消息太长时被截断，原文在 inbox/queued 里（早期日志放在 fullText），用 history_read 取回。
    */
   | { type: "inbox/received"; source: InboxSource; text: string; fullText?: string; external: boolean; mode: "steer" | "followUp"; queuedSeq?: number }
-  /** 冻结的提示前缀；只在变化时写一条。 */
-  | { type: "context/snapshot"; systemPrompt: string; toolNames: string[] }
+  /** 冻结的提示前缀；只在变化时写一条。timezone：投影时给收到的消息标时间用（记在日志里，换机器、换时区设置都能逐字还原）。 */
+  | { type: "context/snapshot"; systemPrompt: string; toolNames: string[]; timezone?: string }
   | { type: "turn/start" }
   | { type: "turn/end"; stop: StopReason; error?: string }
   | { type: "llm/request"; model: string; snapshotSeq: number; upToSeq: number }
@@ -49,8 +49,7 @@ export type EventBody =
   | {
       type:
         | "policy/decision"
-        | "memory/read"
-        | "memory/write";
+        | "memory/read";
       [k: string]: unknown;
     };
 
