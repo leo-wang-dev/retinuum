@@ -31,7 +31,8 @@ export function memoryDirectory(opts: { root: string; maxLines?: number }): (key
     const ownLines = lines(own);
     const dropped = Math.max(0, ownLines.length - Math.max(0, max - sharedLines.length));
     return [
-      `## 记忆\n记忆文件：${shared}（所有分身共享）、${own}（你自己的）。每轮开头读进来，你可以改。`,
+      `## 记忆\n记忆文件：${shared}（所有分身共享）、${own}（你自己的）。每轮开头读进来（内容就是下面这些），你可以改。`,
+      ...(sharedLines.length + ownLines.length === 0 ? ["（两个文件都还是空的）"] : []),
       ...sharedLines,
       ...ownLines.slice(dropped),
       ...(dropped > 0 ? [`（还有 ${dropped} 行没列出，在上面两个文件里）`] : []),

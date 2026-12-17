@@ -7,6 +7,7 @@
  *   预算每天 $5，整个一家子合起来算。
  *   分身之间用 send 发消息；别的分身发来的消息进它和你的私聊，它的回复你都看得到。
  * 进程被杀后用同一个 --data 重启，会先把没跑完的一轮跑完。
+ * --sandbox：bash 命令跑在系统沙箱里（默认不开）。联过网的命令输出按外部内容对待；非主人的线看不到主人的数据、不能联网。
  * 网页搜索要环境变量 TAVILY_API_KEY。要主人确认的工具调用会显示审批卡，回 y（这次允许）/ a（以后都允许）/ n（拒绝）。
  * 记忆：data/index.db（原始消息全文检索）、data/memory/（记忆文件，分身自己改，也可手改）、data/claude-mem/（长期记忆）。
  * claude-mem 要装 bun（或用 RETINUUM_BUN 指定）和 DASHSCOPE_API_KEY；起不来就不带 memory_search 继续。--no-claude-mem 关掉。
@@ -20,6 +21,7 @@ import { createThread, planResume, type ThreadRunner } from "@retinuum/loop";
 import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
 import { createHousehold, createPersona, householdFacts, MAIN, sendTool } from "@retinuum/persona";
 import { createScheduler, routineTool } from "@retinuum/schedule";
+import { createSandbox } from "@retinuum/sandbox";
 import { basicTools } from "@retinuum/tools-basic";
 import { webTools } from "@retinuum/tools-web";
 
@@ -28,6 +30,7 @@ const { values } = parseArgs({
     data: { type: "string", default: "./data" },
     model: { type: "string", default: process.env.RETINUUM_MODEL ?? "bailian/deepseek-v4.1-flash" },
     "no-claude-mem": { type: "boolean", default: false },
+    sandbox: { type: "boolean", default: false },
   },
 });
 
@@ -65,6 +68,13 @@ if (!values["no-claude-mem"] && process.env.DASHSCOPE_API_KEY) {
   }
 }
 const mem = worker && createClaudeMem({ baseUrl: worker.baseUrl });
+// 主人要了沙箱却起不来：不退回不隔离的跑法，直接退出
+const box = values.sandbox
+  ? await createSandbox({ dataDir: data, workRoot: join(data, "work") }).catch((err) => {
+      console.error(`沙箱起不来：${err instanceof Error ? err.message : err}`);
+      process.exit(1);
+    })
+  : undefined;
 // 被 kill / 关终端时走正常 exit，让启动器带走 claude-mem（默认处理不触发 exit 事件）
 for (const sig of ["SIGTERM", "SIGHUP"] as const) process.once(sig, () => process.exit(128 + (sig === "SIGTERM" ? 15 : 1)));
 
@@ -150,7 +160,7 @@ const home = createHousehold({
       deliver: async (d) => (await home.thread(key)).send(d.text, { source: "schedule", msgId: d.msgId }),
     });
     scheduler.start();
-    const tools = [...basicTools(), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home)];
+    const tools = [...basicTools({ wrap: box?.wrap }), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home)];
     if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? false).kind !== "clean")
       print(dim(`${tag(key)}[上次有一轮没跑完，先接着跑完]`));
     const t = await createThread({
@@ -186,11 +196,12 @@ const quit = async () => {
     if (!(await mem.waitDrained().catch(() => false))) print(dim("[长期记忆等了一分钟还没整理完就退出了，这一段可能没记进去]"));
   }
   await worker?.stop();
+  await box?.stop();
   process.exit(0);
 };
 
 const help = `普通一行=插话，">>"开头=排队，Ctrl+C 中断，连按两次退出。/to <分身> 切换，/new <id> <做法> 开分身，/list 看分身。`;
-console.log(dim(`Retinuum · ${values.model} · 数据 ${data} · 长期记忆 ${worker ? "开" : "关"}\n${help}`));
+console.log(dim(`Retinuum · ${values.model} · 数据 ${data} · 长期记忆 ${worker ? "开" : "关"} · 沙箱 ${box ? "开" : "关"}\n${help}`));
 const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY });
 let lastInt = 0;
 rl.on("SIGINT", async () => {

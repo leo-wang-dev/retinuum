@@ -32,7 +32,7 @@ export function householdFacts(home: Household, root: string, self: string): str
   const others = home.personas().filter((p) => p.id !== self);
   return [
     `## 你是谁\n你是分身 ${self}${self === MAIN ? "，主人日常和你说话" : ""}。你的做法写在 ${agentFile(root, self)}（每轮开头读进来，你可以改）。`,
-    me?.instructions ? `## 你的做法\n${me.instructions}` : "",
+    `## 你的做法\n${me?.instructions || "（还没写）"}`,
     `## 其他分身\n${others.length ? others.map((p) => `- ${p.id}${p.instructions ? `：${p.instructions.split("\n")[0]!.slice(0, 80)}` : ""}`).join("\n") : "（还没有）"}\n新建分身：写出 ${agentFile(root, "<id>")}（id 小写字母开头）。`,
   ]
     .filter(Boolean)

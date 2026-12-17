@@ -26,6 +26,7 @@ describe("householdFacts", () => {
     const root = await mkdtemp(join(tmpdir(), "rt-facts-"));
     const home = { personas: () => loadPersonas(root) } as unknown as Household;
     expect(householdFacts(home, root, "main")).toContain("（还没有）");
+    expect(householdFacts(home, root, "main")).toContain("## 你的做法\n（还没写）"); // 说清是空的，免得模型再去读一遍
     createPersona(root, "travel", "负责查航班\n第二行");
     const m = householdFacts(home, root, "main");
     expect(m).toContain("主人日常和你说话");

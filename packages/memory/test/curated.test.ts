@@ -30,6 +30,7 @@ describe("memoryDirectory", () => {
   it("with nothing written yet, owner threads still learn where the files are", async () => {
     const root = await mkdtemp(join(tmpdir(), "rt-cur-"));
     expect(memoryDirectory({ root })(dm)).toContain(join(root, "main", "facts.md"));
+    expect(memoryDirectory({ root })(dm)).toContain("都还是空的");
   });
 
   it("groups and visitors see nothing", async () => {

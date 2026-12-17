@@ -8,6 +8,7 @@
     "@retinuum/loop": "workspace:*",
     "@retinuum/memory": "workspace:*",
     "@retinuum/persona": "workspace:*",
+    "@retinuum/sandbox": "workspace:*",
     "@retinuum/schedule": "workspace:*",
     "@retinuum/tools-basic": "workspace:*",
     "@retinuum/tools-web": "workspace:*"
