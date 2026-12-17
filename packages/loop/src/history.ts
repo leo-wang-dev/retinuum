@@ -106,7 +106,11 @@ export function historySearchTool(log: EventLog): ToolDefinition<Static<typeof s
         const e = events[i]!;
         // 历史工具自己的输出是旧内容的复印件，不再搜，免得一条事实被搜出好几遍
         if (!SEARCHABLE.has(e.type) || (e.type === "tool/result" && e.name.startsWith("history_"))) continue;
-        const text = fullText(e);
+        // 回复里调用历史工具的那段是查询词本身，搜进来就会命中自己上次的查询
+        const text =
+          e.type === "llm/response"
+            ? fullText({ ...e, message: { ...e.message, content: e.message.content.filter((c) => !(c.type === "toolCall" && c.name.startsWith("history_"))) } })
+            : fullText(e);
         const lower = text.toLowerCase();
         if (!terms.every((t) => lower.includes(t))) continue;
         total++;

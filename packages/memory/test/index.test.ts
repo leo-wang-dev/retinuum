@@ -1,7 +1,7 @@
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { openJsonlEventLog, type ThreadKey } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
 import { historySearchTool, openMemoryIndex } from "../src/index.ts";
@@ -55,6 +55,16 @@ describe("memory index", () => {
     expect(hits).toHaveLength(3);
     expect(hits.map((h) => h.seq)).toEqual([...hits.map((h) => h.seq)].sort((a, b) => b - a));
     expect(hits.find((h) => h.who === "web_fetch")).toMatchObject({ external: true });
+  });
+
+  it("indexes only the text of assistant replies, not tool-call arguments (searching must not make its own query a hit)", async () => {
+    const d = await dir();
+    const log = await openJsonlEventLog(join(d, "t.jsonl"), dm);
+    await log.append({ type: "llm/response", message: fauxAssistantMessage([fauxText("我查一下"), fauxToolCall("history_search", { query: "周岚 吃饭" }, { id: "c" })], { stopReason: "toolUse" }) }, { turn: 1 });
+    const index = openMemoryIndex(join(d, "i.db"));
+    index.sync(await log.readAll());
+    expect(index.search({ query: "周岚", viewer: dm })).toEqual([]);
+    expect(index.search({ query: "我查一下", viewer: dm })).toHaveLength(1);
   });
 
   it("history_search over the index labels other threads and wraps external hits", async () => {

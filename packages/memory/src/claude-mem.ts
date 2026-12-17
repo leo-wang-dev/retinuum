@@ -16,6 +16,8 @@ export interface ClaudeMem {
   ingest(key: ThreadKey, prompt: string, transcript: string): Promise<void>;
   /** 只查一个 project；返回结果里不属于这个 project 的行一律丢掉（它自己不强制过滤）。 */
   search(project: string, query: string, limit: number): Promise<Observation[]>;
+  /** 等它把送进去的都处理完（停 worker 前用，否则正在总结的那轮会丢）。超时返回 false。 */
+  waitDrained(o?: { timeoutMs?: number; intervalMs?: number }): Promise<boolean>;
 }
 
 const PLATFORM = "retinuum";
@@ -53,6 +55,15 @@ export function createClaudeMem(opts: { baseUrl: string; token?: string; fetch?:
       const session = { contentSessionId: `${key.persona}/${key.thread}`, platformSource: PLATFORM, project };
       await call("/api/sessions/init", { ...session, prompt });
       await call("/api/sessions/observations", { ...session, tool_name: TOOL_NAME, tool_input: { thread: key.thread }, tool_response: transcript });
+    },
+    async waitDrained({ timeoutMs = 60_000, intervalMs = 500 } = {}) {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const s = await call("/api/processing-status");
+        if (!s.isProcessing && !s.queueDepth) return true;
+        if (Date.now() + intervalMs > deadline) return false;
+        await new Promise((r) => setTimeout(r, intervalMs));
+      }
     },
     async search(project, query, limit) {
       const q = new URLSearchParams({ query, project, platformSource: PLATFORM, format: "json", type: "observations", limit: String(limit) });

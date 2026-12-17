@@ -4,7 +4,7 @@ import { readableProjects, type ClaudeMem } from "./claude-mem.ts";
 import type { MemoryIndex } from "./index-db.ts";
 
 const params = obj({
-  query: str({ description: "要找什么：人名、事情、偏好、计划……" }),
+  query: str({ description: "一两个关键词：人名、事情、偏好（如\"周岚\"\"香菜\"）。词越少越容易命中" }),
   limit: opt(int({ description: "最多返回几条，默认 10，最多 20", minimum: 1 })),
 });
 
@@ -24,8 +24,21 @@ export function memorySearchTool(opts: { mem: ClaudeMem; index: MemoryIndex }): 
       const n = Math.min(limit ?? 10, 20);
       const projects = readableProjects(ctx.key, opts.index.groups(ctx.key.persona));
       if (projects.length === 0) return { content: [{ type: "text", text: "这段对话没有长期记忆可查。" }] };
-      const rows = (await Promise.all(projects.map((p) => opts.mem.search(p, query, n)))).flat();
+      const all = (q: string) => Promise.all(projects.map((p) => opts.mem.search(p, q, n))).then((r) => r.flat());
+      let rows = await all(query);
       rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const terms = [...new Set(query.split(/\s+/).filter(Boolean))];
+      if (rows.length === 0 && terms.length > 1) {
+        // 一条都没有同时含所有词（模型常一次塞好几个近义词）：每个词分别查，命中词多的在前，同样多的新的在前
+        const count = new Map<number, { row: (typeof rows)[number]; n: number }>();
+        for (const t of terms)
+          for (const r of await all(t)) {
+            const c = count.get(r.id) ?? { row: r, n: 0 };
+            c.n++;
+            count.set(r.id, c);
+          }
+        rows = [...count.values()].sort((a, b) => b.n - a.n || b.row.createdAt.localeCompare(a.row.createdAt)).map((c) => c.row);
+      }
       if (rows.length === 0) return { content: [{ type: "text", text: `长期记忆里没有找到"${query}"。` }] };
       let external = false;
       const lines = rows.slice(0, n).map((r) => {

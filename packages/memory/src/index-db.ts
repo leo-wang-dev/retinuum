@@ -28,7 +28,8 @@ export interface MemoryIndex {
 function doc(e: HarnessEvent): { who: string; text: string } | undefined {
   if (e.type === "inbox/received") return { who: e.source, text: fullText(e) };
   if (e.type === "llm/response") {
-    const text = fullText(e);
+    // 只收回复的文字：工具调用的参数（比如 history_search 的查询词）收进来，搜一次就成了下次的命中
+    const text = e.message.content.map((c) => (c.type === "text" ? c.text : "")).join("").trim();
     return text ? { who: "助理", text } : undefined;
   }
   if (e.type === "tool/result" && !e.name.startsWith("history_") && !e.name.startsWith("memory_")) return { who: e.name, text: fullText(e) };

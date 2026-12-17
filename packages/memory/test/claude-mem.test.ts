@@ -28,7 +28,9 @@ async function fakeWorker(rows: Record<string, unknown>[] = [], fail = false) {
     if (fail) return res.writeHead(500).end("boom");
     if (url.pathname === "/api/search") {
       const p = url.searchParams.get("project");
-      const observations = [...rows.filter((r) => r.project === p), { id: 99, project: "leak", title: "别的分身的", facts: "[]", narrative: "", created_at: "2026-12-01T00:00:00Z", type: "fact" }];
+      const terms = (url.searchParams.get("query") ?? "").split(/\s+/).filter(Boolean);
+      const hit = (r: Record<string, unknown>) => terms.every((t) => `${r.title}${r.facts}`.includes(t)); // 和 claude-mem 一样：所有词都要出现
+      const observations = [...rows.filter((r) => r.project === p && hit(r)), { id: 99, project: "leak", title: "别的分身的", facts: "[]", narrative: "", created_at: "2026-12-01T00:00:00Z", type: "fact" }];
       return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ observations, sessions: [], prompts: [] }));
     }
     res.writeHead(200, { "content-type": "application/json" }).end('{"status":"queued"}');
@@ -104,17 +106,41 @@ describe("attachMemory", () => {
   });
 });
 
+describe("waitDrained", () => {
+  async function statusServer(busyTimes: number) {
+    let n = 0;
+    const server = createServer((req, res) => {
+      const busy = n++ < busyTimes;
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ isProcessing: busy, queueDepth: busy ? 1 : 0 }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    close = () => server.close();
+    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, calls: () => n };
+  }
+
+  it("polls processing-status until the queue is empty", async () => {
+    const s = await statusServer(2);
+    expect(await createClaudeMem({ baseUrl: s.url }).waitDrained({ timeoutMs: 5000, intervalMs: 10 })).toBe(true);
+    expect(s.calls()).toBe(3);
+  });
+
+  it("gives up after the timeout", async () => {
+    const s = await statusServer(1_000_000);
+    expect(await createClaudeMem({ baseUrl: s.url }).waitDrained({ timeoutMs: 100, intervalMs: 10 })).toBe(false);
+  });
+});
+
 describe("memory_search", () => {
   const rows = [
-    { id: 1, project: "main", type: "preference", title: "主人不坐红眼航班", facts: '["主人订机票不坐红眼航班"]', narrative: "", created_at: "2026-12-16T09:00:00Z" },
+    { id: 1, project: "main", type: "preference", title: "主人不坐红眼航班，吃饭不吃香菜", facts: '["主人订机票不坐红眼航班"]', narrative: "", created_at: "2026-12-16T09:00:00Z" },
     { id: 2, project: "main~family", type: "plan", title: "周末全家去周岚家吃饭", facts: "[]", narrative: "", created_at: "2026-12-16T10:00:00Z" },
   ];
-  const run = async (viewer: ThreadKey) => {
+  const run = async (viewer: ThreadKey, query = "吃饭") => {
     const w = await fakeWorker(rows);
     const index = openMemoryIndex(":memory:");
     index.sync([{ persona: "main", thread: "family", trust: { kind: "group", id: "family" }, seq: 1, ts: "2026-12-16T10:00:00Z", type: "inbox/received", source: "owner", text: "群消息", external: false, mode: "steer" } as any]);
     const tool = memorySearchTool({ mem: createClaudeMem({ baseUrl: w.url }), index });
-    const out = await tool.execute({ query: "吃饭" }, { cwd: "/", signal: new AbortController().signal, key: viewer });
+    const out = await tool.execute({ query }, { cwd: "/", signal: new AbortController().signal, key: viewer });
     return { w, out, text: out.content.map((c) => (c.type === "text" ? c.text : "")).join("") };
   };
 
@@ -128,6 +154,15 @@ describe("memory_search", () => {
     expect(text.indexOf("周岚")).toBeLessThan(text.indexOf("红眼")); // 新的在前
     expect(text).toMatch(/<<<EXTERNAL_CONTENT id=/); // 群里来的记忆按外部内容包起来
     expect(out.external).toBe(true);
+  });
+
+  it("when no memory has every term, falls back to each term and ranks by how many terms matched", async () => {
+    const { w, text } = await run(dm, "红眼 航班 忌口");
+    expect(text).toContain("主人不坐红眼航班");
+    expect(text).not.toContain("周岚");
+    expect(w.reqs.map((r) => r.query.get("query"))).toContain("忌口");
+    const none = await run(dm, "完全 无关");
+    expect(none.text).toContain("没有找到");
   });
 
   it("a group sees only its own project; a visitor has no long-term memory", async () => {

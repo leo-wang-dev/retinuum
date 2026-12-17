@@ -89,8 +89,15 @@ thread = await createThread({
   cwd: process.cwd(),
 });
 const memory = attachMemory(thread, key, { index, mem, onError: (err) => print(dim(`[记忆出错：${clip(String(err))}]`)) });
+let lastSend: Promise<unknown> = Promise.resolve(); // 管道输入：输入结束时最后一条可能还没落盘
 const quit = async () => {
+  await lastSend;
+  await thread.whenIdle();
   await memory.flush();
+  if (mem && worker) {
+    print(dim("[等长期记忆把这次的对话整理完…]"));
+    if (!(await mem.waitDrained().catch(() => false))) print(dim("[长期记忆等了一分钟还没整理完就退出了，这一段可能没记进去]"));
+  }
   await worker?.stop();
   process.exit(0);
 };
@@ -165,12 +172,10 @@ rl.on("line", (line) => {
     thread.answer(pendingApprovals[0]!, c);
     return;
   }
-  if (text.startsWith(">>")) void thread.send(text.slice(2).trim(), { mode: "followUp" });
-  else void thread.send(text);
+  lastSend = text.startsWith(">>") ? thread.send(text.slice(2).trim(), { mode: "followUp" }) : thread.send(text);
 });
 rl.on("close", async () => {
   // 输入结束（比如用管道喂进来）：等这一轮跑完再退出
-  await thread.whenIdle();
   await quit();
 });
 await thread.whenIdle();
