@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { ThreadKey } from "@retinuum/core";
 import { decide } from "@retinuum/loop";
 import { describe, expect, it } from "vitest";
-import { delegateTool, loadPersonas, personaProposeTool, reportTool, spawnTool, type Household } from "../src/index.ts";
+import { createPersona, delegateTool, householdDirectory, loadPersonas, personaProposeTool, reportTool, spawnTool, type Household } from "../src/index.ts";
 
 const key: ThreadKey = { persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "leo" } };
 const ctx = (tainted: boolean) => ({ cwd: "/", signal: new AbortController().signal, key, tainted });
@@ -22,11 +22,25 @@ function fake(fail?: string) {
   return { h, calls };
 }
 
+describe("householdDirectory", () => {
+  it("lists the other personas as of now, so ones created later show up", async () => {
+    const root = await mkdtemp(join(tmpdir(), "rt-dir-"));
+    const home = { personas: () => loadPersonas(root) } as unknown as Household;
+    expect(householdDirectory(home, "main")).toBe("");
+    createPersona(root, { id: "travel", name: "旅行助理", instructions: "负责查航班\n第二行" });
+    const d = householdDirectory(home, "main");
+    expect(d).toContain("travel（旅行助理）：负责查航班");
+    expect(d).toContain("delegate");
+    expect(householdDirectory(home, "travel")).toContain("main（主分身）");
+    expect(householdDirectory(home, "travel")).not.toContain("travel（");
+  });
+});
+
 describe("persona tools", () => {
   it("delegate passes the caller's thread and taint; describes the other personas; refusals come back as errors", async () => {
     const { h, calls } = fake();
     const tool = delegateTool(h);
-    expect(tool.tool.description).toContain("travel（旅行助理）：订票");
+    expect(tool.tool.description).not.toContain("travel"); // 列表放系统提示词里每轮刷新，工具说明开线时就定死了
     const out = await tool.execute({ to: "travel", task: "查机票", context: "不坐红眼" }, ctx(true));
     expect(calls[0]).toEqual(["delegate", key, { to: "travel", task: "查机票", context: "不坐红眼", tainted: true }]);
     expect(text(out)).toContain("j1");

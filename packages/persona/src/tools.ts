@@ -13,13 +13,11 @@ const delegateParams = obj({
 });
 
 /** delegate：派活给另一个分身。立刻返回；结果做完后作为新一轮回到这条对话。 */
-export function delegateTool(home: Household, self?: string): ToolDefinition<Static<typeof delegateParams>> {
-  const others = home.personas().filter((p) => p.id !== self);
-  const list = others.map((p) => `- ${p.id}（${p.name}）：${p.instructions.split("\n")[0]?.slice(0, 60) ?? ""}`).join("\n");
+export function delegateTool(home: Household): ToolDefinition<Static<typeof delegateParams>> {
   return {
     tool: {
       name: "delegate",
-      description: `派活给另一个分身，它在自己那边做，做完结果会作为新消息回到这里（不用等，也不要反复查）。对方看不到你的对话，背景写进 context。一件活派一次，要追问就再派一次。\n现有分身：\n${list || "（没有别的分身）"}`,
+      description: "派活给另一个分身（现有分身见系统提示词里的「其他分身」），它在自己那边做，做完结果会作为新消息回到这里（不用等，也不要反复查）。对方看不到你的对话，背景写进 context。一件活派一次，要追问就再派一次。",
       parameters: delegateParams,
     },
     idempotent: false,
@@ -32,6 +30,17 @@ export function delegateTool(home: Household, self?: string): ToolDefinition<Sta
       }
     },
   };
+}
+
+/**
+ * 系统提示词里的「其他分身」一段：每轮开始取一次，新开的分身下一轮就看得到
+ * （工具说明在开线时就定死了，所以列表不放那里）。
+ */
+export function householdDirectory(home: Household, self: string): string {
+  const others = home.personas().filter((p) => p.id !== self);
+  if (others.length === 0) return "";
+  const lines = others.map((p) => `- ${p.id}（${p.name}）${p.instructions ? `：${p.instructions.split("\n")[0]!.slice(0, 80)}` : ""}`);
+  return ["## 其他分身", "需要时用 delegate 派活给它们（写清交接说明）：", ...lines].join("\n");
 }
 
 const reportParams = obj({

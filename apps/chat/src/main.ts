@@ -17,7 +17,7 @@ import { parseArgs } from "node:util";
 import { createLlmClient, loadModels, openJsonlEventLog, resolveModel, type HarnessEvent, type ThreadKey } from "@retinuum/core";
 import { createThread, planResume, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
 import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, rememberTool, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
-import { createHousehold, createPersona, delegateTool, MAIN, personaProposeTool, reportTool, spawnTool, type OpenInfo } from "@retinuum/persona";
+import { createHousehold, createPersona, delegateTool, householdDirectory, MAIN, personaProposeTool, reportTool, spawnTool, type OpenInfo } from "@retinuum/persona";
 import { createScheduler, routineTool } from "@retinuum/schedule";
 import { basicTools } from "@retinuum/tools-basic";
 import { webTools } from "@retinuum/tools-web";
@@ -146,7 +146,7 @@ async function toolsFor(key: ThreadKey, info: OpenInfo): Promise<ToolDefinition[
     scheduler.start();
     tools.push(routineTool(scheduler), rememberTool({ root: memRoot }));
   }
-  if (info.allowDelegate) tools.push(delegateTool(home, key.persona));
+  if (info.allowDelegate) tools.push(delegateTool(home));
   tools.push(spawnTool(home));
   if (key.persona === MAIN) {
     if (info.kind === "owner") tools.push(personaProposeTool({ root: personasRoot }));
@@ -172,7 +172,7 @@ const home = await createHousehold({
       llm,
       tools,
       systemPrompt: () =>
-        [BASE_PROMPT, info.kind === "owner" ? OWNER_PROMPT : "", who, info.persona.instructions ? `## 做法说明\n${info.persona.instructions}` : "", directory(key)]
+        [BASE_PROMPT, info.kind === "owner" ? OWNER_PROMPT : "", who, info.persona.instructions ? `## 做法说明\n${info.persona.instructions}` : "", info.allowDelegate ? householdDirectory(home, key.persona) : "", directory(key)]
           .filter(Boolean)
           .join("\n\n"),
       cwd: process.cwd(),
