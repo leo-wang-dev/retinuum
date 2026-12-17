@@ -17,7 +17,31 @@ export interface SandboxOptions {
   dataDir: string;
   /** 非主人的线各自的工作目录放在这下面：<workRoot>/<分身>/<线>/。 */
   workRoot: string;
+  /** 密钥仓库：这些环境变量在沙箱里只是替身，真值只在发往各自的 hosts 时由代理换上。 */
+  vault?: VaultEntry[];
 }
+
+export interface VaultEntry {
+  name: string;
+  hosts: string[];
+}
+
+/** 读 RETINUUM_VAULT：`名字=host,host; 名字=host`。放在进程环境里，模型改不了。 */
+export function parseVault(spec: string | undefined): VaultEntry[] {
+  return (spec ?? "")
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+      const [name, hosts = ""] = s.split("=", 2).map((x) => x.trim());
+      const list = hosts.split(",").map((h) => h.trim()).filter(Boolean);
+      if (!name || list.length === 0) throw new Error(`RETINUUM_VAULT 里的 ${s} 没写发往哪些 host`);
+      return { name, hosts: list };
+    });
+}
+
+// 看着像密钥的环境变量：不在仓库里的，沙箱里拿不到
+const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD)$/i;
 
 /**
  * 沙箱（可选，默认不开）：bash 命令跑在系统沙箱里（macOS Seatbelt / Linux bwrap，用 Anthropic 的 sandbox-runtime），
@@ -30,11 +54,22 @@ export async function createSandbox(o: SandboxOptions): Promise<{ wrap: Wrap; st
   if (!SandboxManager.isSupportedPlatform()) throw new Error("这个系统上用不了沙箱（支持 macOS 和装了 bubblewrap 的 Linux）");
   const running = new Map<number, { owner: boolean; networked: boolean }>();
   let next = 0;
+  const vault = o.vault ?? [];
+  const inVault = new Set(vault.map((v) => v.name));
   const config: SandboxRuntimeConfig = {
-    // 不列任何放行的域名：每个连接都进下面的回调
-    network: { allowedDomains: [], deniedDomains: [] },
+    // 不列任何放行的域名：每个连接都进下面的回调。
+    // 有密钥要换才拆 TLS（拆了以后个别带证书固定的工具会连不上）
+    network: { allowedDomains: [], deniedDomains: [], ...(vault.length ? { tlsTerminate: {} } : {}) },
     // 主人的线：读不限，写限在家目录和临时目录（沙箱本来就是主人自己选择开的）
     filesystem: { denyRead: [], allowWrite: [homedir(), tmpdir()], denyWrite: [] },
+    credentials: {
+      envVars: [
+        ...vault.map((v) => ({ name: v.name, mode: "mask" as const, injectHosts: v.hosts })),
+        ...Object.keys(process.env)
+          .filter((n) => SECRET_NAME.test(n) && !inVault.has(n))
+          .map((name) => ({ name, mode: "deny" as const })),
+      ],
+    },
   };
   await SandboxManager.initialize(config, async () => {
     const now = [...running.values()];

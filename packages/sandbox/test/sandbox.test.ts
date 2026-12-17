@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { ThreadKey } from "@retinuum/core";
 import { bashTool } from "@retinuum/tools-basic";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createSandbox } from "../src/index.ts";
+import { createSandbox, parseVault } from "../src/index.ts";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
 
 const owner: ThreadKey = { persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "leo" } };
@@ -23,7 +23,9 @@ describe.skipIf(!SandboxManager.isSupportedPlatform())("sandbox (real)", () => {
     root = await mkdtemp(join(tmpdir(), "rt-box-"));
     await mkdir(join(root, "data"), { recursive: true });
     await writeFile(join(root, "data", "owner-dm.jsonl"), "主人的日志\n");
-    box = await createSandbox({ dataDir: join(root, "data"), workRoot: join(root, "work") });
+    process.env.RT_TEST_ECHO_TOKEN = "real-secret-123";
+    process.env.RT_TEST_OTHER_SECRET = "should-not-leak";
+    box = await createSandbox({ dataDir: join(root, "data"), workRoot: join(root, "work"), vault: [{ name: "RT_TEST_ECHO_TOKEN", hosts: ["postman-echo.com"] }] });
     bash = bashTool({ wrap: box.wrap });
   });
   afterAll(() => box?.stop());
@@ -56,7 +58,35 @@ describe.skipIf(!SandboxManager.isSupportedPlatform())("sandbox (real)", () => {
     expect(out.external).toBeUndefined();
   });
 
+  it("inside the sandbox a vault key is a stand-in, and other key-like env vars are withheld", async () => {
+    const out = text(await run('echo "[$RT_TEST_ECHO_TOKEN] [$RT_TEST_OTHER_SECRET]"', owner));
+    expect(out).not.toContain("real-secret-123");
+    expect(out).not.toContain("should-not-leak");
+    expect(out).toMatch(/\[\S+\] \[\]/); // 仓库里的有个替身，别的密钥是空的
+  });
+
+  it.skipIf(!online)("a vault key reaches its own host as the real value, and other hosts only see the stand-in", async () => {
+    const mine = text(await run('curl -s -m 15 https://postman-echo.com/headers -H "X-T: $RT_TEST_ECHO_TOKEN"', owner));
+    expect(mine).toContain("real-secret-123");
+    const other = text(await run('curl -s -m 15 https://httpbin.org/headers -H "X-T: $RT_TEST_ECHO_TOKEN"', owner));
+    expect(other).not.toContain("real-secret-123");
+  });
+
   it("the owner can still read its own data", async () => {
     expect(text(await run(`cat ${join(root, "data", "owner-dm.jsonl")}`, owner))).toContain("主人的日志");
+  });
+});
+
+describe("parseVault", () => {
+  it("reads NAME=host,host;NAME=host", () => {
+    expect(parseVault("GITHUB_TOKEN=api.github.com,uploads.github.com; TAVILY_API_KEY=api.tavily.com")).toEqual([
+      { name: "GITHUB_TOKEN", hosts: ["api.github.com", "uploads.github.com"] },
+      { name: "TAVILY_API_KEY", hosts: ["api.tavily.com"] },
+    ]);
+    expect(parseVault(undefined)).toEqual([]);
+  });
+
+  it("refuses an entry without hosts, so a key never goes everywhere by mistake", () => {
+    expect(() => parseVault("GITHUB_TOKEN")).toThrow(/GITHUB_TOKEN/);
   });
 });

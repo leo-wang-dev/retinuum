@@ -8,6 +8,8 @@
  *   分身之间用 send 发消息；别的分身发来的消息进它和你的私聊，它的回复你都看得到。
  * 进程被杀后用同一个 --data 重启，会先把没跑完的一轮跑完。
  * --sandbox：bash 命令跑在系统沙箱里（默认不开）。联过网的命令输出按外部内容对待；非主人的线看不到主人的数据、不能联网。
+ *   RETINUUM_VAULT="GITHUB_TOKEN=api.github.com; …"：这些密钥在沙箱里只是替身，发往所列 host 时才换成真值；
+ *   别的名字像密钥的环境变量（…_KEY/_TOKEN/_SECRET/_PASSWORD）沙箱里拿不到。不开沙箱时这个设置不起作用。
  * 网页搜索要环境变量 TAVILY_API_KEY。要主人确认的工具调用会显示审批卡，回 y（这次允许）/ a（以后都允许）/ n（拒绝）。
  * 记忆：data/index.db（原始消息全文检索）、data/memory/（记忆文件，分身自己改，也可手改）、data/claude-mem/（长期记忆）。
  * claude-mem 要装 bun（或用 RETINUUM_BUN 指定）和 DASHSCOPE_API_KEY；起不来就不带 memory_search 继续。--no-claude-mem 关掉。
@@ -21,7 +23,7 @@ import { createThread, planResume, type ThreadRunner } from "@retinuum/loop";
 import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
 import { createHousehold, createPersona, householdFacts, MAIN, sendTool } from "@retinuum/persona";
 import { createScheduler, routineTool } from "@retinuum/schedule";
-import { createSandbox } from "@retinuum/sandbox";
+import { createSandbox, parseVault } from "@retinuum/sandbox";
 import { basicTools } from "@retinuum/tools-basic";
 import { webTools } from "@retinuum/tools-web";
 
@@ -68,15 +70,24 @@ if (!values["no-claude-mem"] && process.env.DASHSCOPE_API_KEY) {
   }
 }
 const mem = worker && createClaudeMem({ baseUrl: worker.baseUrl });
+const vault = values.sandbox ? parseVault(process.env.RETINUUM_VAULT) : [];
+if (!values.sandbox && process.env.RETINUUM_VAULT) console.error("RETINUUM_VAULT 只在开了 --sandbox 时起作用，这次没开");
 // 主人要了沙箱却起不来：不退回不隔离的跑法，直接退出
 const box = values.sandbox
-  ? await createSandbox({ dataDir: data, workRoot: join(data, "work") }).catch((err) => {
+  ? await createSandbox({ dataDir: data, workRoot: join(data, "work"), vault }).catch((err) => {
       console.error(`沙箱起不来：${err instanceof Error ? err.message : err}`);
       process.exit(1);
     })
   : undefined;
 // 被 kill / 关终端时走正常 exit，让启动器带走 claude-mem（默认处理不触发 exit 事件）
 for (const sig of ["SIGTERM", "SIGHUP"] as const) process.once(sig, () => process.exit(128 + (sig === "SIGTERM" ? 15 : 1)));
+// 开了沙箱：告诉模型命令在哪跑、能用哪些密钥（事实，不是规则）
+const SANDBOX_FACTS = box
+  ? [
+      "bash 命令跑在沙箱里：联网经代理，联过网的命令输出按外部内容对待。",
+      ...vault.map((v) => `命令里可以用 $${v.name}：沙箱里是替身，发往 ${v.hosts.join("、")} 时才换成真值。`),
+    ].join("\n")
+  : "";
 
 // ---------- 终端显示 ----------
 let current = MAIN; // 现在和哪个分身说话
@@ -167,7 +178,7 @@ const home = createHousehold({
       log,
       llm,
       tools,
-      systemPrompt: () => [BASE_PROMPT, householdFacts(home, personasRoot, persona.id), directory(key)].filter(Boolean).join("\n\n"),
+      systemPrompt: () => [BASE_PROMPT, SANDBOX_FACTS, householdFacts(home, personasRoot, persona.id), directory(key)].filter(Boolean).join("\n\n"),
       cwd: process.cwd(),
       timezone: tz,
       // 预算按整个一家子算：分身是模型随时能建的，按分身给额度等于没有上限
