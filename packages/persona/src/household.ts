@@ -21,8 +21,8 @@ export interface HouseholdOptions {
   root: string;
   /** 派活记录放这里（delegations.json）。 */
   dataDir: string;
-  /** 开一条对话线（建日志、配工具、建 ThreadRunner），由程序提供。 */
-  open(key: ThreadKey, info: OpenInfo): Promise<ThreadRunner>;
+  /** 开一条对话线（建日志、配工具、建 ThreadRunner），由程序提供；readAll 读这条线的日志（结果、花费、重启续交都从日志算）。 */
+  open(key: ThreadKey, info: OpenInfo): Promise<{ runner: ThreadRunner; readAll(): Promise<HarnessEvent[]> }>;
   /** 急事：立刻告诉主人。 */
   onUrgent?(from: string, text: string): void;
   maxHops?: number;
@@ -32,6 +32,8 @@ export interface HouseholdOptions {
   timezone?: string;
   /** 主人的身份 id（main 和主人私聊那条线的 trust.id）。 */
   ownerId?: string;
+  /** 测试用：现在几点。 */
+  now?: () => Date;
 }
 
 /** 一件派出去的活（派给别的分身，或后台小助手）。 */
@@ -83,10 +85,13 @@ export async function createHousehold(o: HouseholdOptions): Promise<Household> {
     renameSync(`${jobsPath}.tmp`, jobsPath);
   };
   const threads = new Map<string, Promise<ThreadRunner>>();
+  const readers = new Map<string, () => Promise<HarnessEvent[]>>();
   const pendingSends = new Set<Promise<unknown>>();
-  /** 今天的花费账：分身 → 美元。按每条线落盘的 budget/charged 记，派来的活记在发起方。 */
+  /** 花费账："日期|分身" → 美元。按每条线落盘的 budget/charged 记（开线时先把日志里已有的补上），派来的活记在发起方。 */
   const ledger = new Map<string, number>();
-  const today = () => localDate(new Date(), tz);
+  const now = o.now ?? (() => new Date());
+  const today = () => localDate(now(), tz);
+  const spent = (p: string) => ledger.get(`${today()}|${p}`) ?? 0;
 
   const persona = (id: string) => loadPersonas(o.root).find((p) => p.id === id);
   const jobOf = (key: ThreadKey) => {
@@ -101,10 +106,13 @@ export async function createHousehold(o: HouseholdOptions): Promise<Household> {
   };
 
   const charge = (key: ThreadKey, e: HarnessEvent) => {
-    if (e.type !== "budget/charged" || localDate(new Date(e.ts), tz) !== today()) return;
-    const who = payerOf(key);
-    ledger.set(who, (ledger.get(who) ?? 0) + e.usd);
+    if (e.type !== "budget/charged") return;
+    const k = `${localDate(new Date(e.ts), tz)}|${payerOf(key)}`;
+    ledger.set(k, (ledger.get(k) ?? 0) + e.usd);
   };
+  /** 这件活自己派出去、还没交回的活（第 2 手、小助手）。 */
+  const childrenRunning = (job: Job) =>
+    [...jobs.values()].some((j) => j.status === "running" && j.from.persona === job.to && j.from.thread === workThread(job));
 
   function thread(key: ThreadKey): Promise<ThreadRunner> {
     const k = `${key.persona}/${key.thread}`;
@@ -117,24 +125,29 @@ export async function createHousehold(o: HouseholdOptions): Promise<Household> {
       const payer = payerOf(key);
       const kind: OpenInfo["kind"] = job ? (job.kind === "spawn" ? "spawn" : "work") : "owner";
       const budgetOf = persona(payer)?.budgetUsd ?? o.defaultBudgetUsd ?? 5;
-      const t = await o.open(key, {
+      const { runner: t, readAll } = await o.open(key, {
         persona: ps,
         kind,
         allowDelegate: kind === "owner" || (kind === "work" && job!.hops < maxHops),
-        budget: { dailyUsd: budgetOf, timezone: tz, spentToday: () => ledger.get(payer) ?? 0 },
+        budget: { dailyUsd: budgetOf, timezone: tz, spentToday: () => spent(payer) },
       });
-      let turn: HarnessEvent[] = [];
+      readers.set(k, readAll);
+      // 记账：订阅到的和日志里已有的按 seq 去重（订阅先开，免得开线到订阅之间落盘的漏掉）
+      let maxSeq = 0;
+      const take = (e: HarnessEvent) => {
+        if (e.seq <= maxSeq) return;
+        maxSeq = e.seq;
+        charge(key, e);
+      };
       t.subscribe((te) => {
         if (te.type !== "logged") return;
-        charge(key, te.event);
-        if (!job) return;
-        turn.push(te.event);
-        if (te.event.type === "turn/end") {
-          const events = turn;
-          turn = [];
-          void track(finish(job, events, te.event.stop));
-        }
+        take(te.event);
+        if (job && te.event.type === "turn/end") void track(finish(job));
       });
+      const existing = await readAll();
+      for (const e of existing) take(e);
+      // 重启：这件活的线上一轮已经结束、结果却没交回（交之前崩了），现在补交
+      if (job?.status === "running" && existing.at(-1)?.type === "turn/end") void track(finish(job));
       return t;
     })();
     threads.set(k, p);
@@ -142,9 +155,17 @@ export async function createHousehold(o: HouseholdOptions): Promise<Household> {
     return p;
   }
 
-  /** 干活线的一轮结束：最后的回复作为结果送回发起方那条线（一问一答，按编号只送一次）。 */
-  async function finish(job: Job, events: HarnessEvent[], stop: string) {
-    if (job.status === "done") return;
+  /**
+   * 干活线停下了：它自己派出去的活都交回了，就把最后的回复作为结果送回发起方那条线（一问一答，按编号只送一次）。
+   * 全从日志算：结果、整件活的花费、做的时候有没有碰外部内容（碰过就按外部交回，哪怕源头可信）。
+   */
+  async function finish(job: Job) {
+    if (job.status === "done" || childrenRunning(job)) return;
+    const events = await readers.get(`${job.to}/${workThread(job)}`)!();
+    const end = events.findLast((e) => e.type === "turn/end");
+    if (!end || end.type !== "turn/end" || events.at(-1) !== end) return; // 又开了一轮，等它结束
+    const stop = end.stop;
+    const touched = events.some((e) => (e.type === "inbox/received" || e.type === "tool/result") && e.external === true);
     const reply = events
       .filter((e): e is Extract<HarnessEvent, { type: "llm/response" }> => e.type === "llm/response")
       .map((e) => e.message.content.map((c) => (c.type === "text" ? c.text : "")).join(""))
@@ -158,10 +179,11 @@ export async function createHousehold(o: HouseholdOptions): Promise<Household> {
       reply ?? "（没有回复）",
       `—— 花费 $${usd.toFixed(2)}`,
     ].join("\n");
+    const from = await thread(job.from);
+    await from.send(text, { source: "delegate", mode: "followUp", external: !job.trusted || touched, msgId: `job:${job.id}:result` });
+    // 送到之后才算完：送之前崩了，重启时按编号补交（对方按 msgId 去重）
     job.status = "done";
     save();
-    const from = await thread(job.from);
-    await from.send(text, { source: "delegate", mode: "followUp", external: !job.trusted, msgId: `job:${job.id}:result` });
   }
 
   function start(job: Job, text: string) {
@@ -170,10 +192,12 @@ export async function createHousehold(o: HouseholdOptions): Promise<Household> {
     void track(thread(workKey(job)).then((t) => t.send(text, { source: "delegate", external: !job.trusted, msgId: `job:${job.id}:task` })));
   }
 
+  const workThread = (job: Job) => `${job.kind === "spawn" ? SPAWN : WORK}${job.id}`;
+
   /** 干活线的身份。源头可信的派活：替主人跑腿，沿用源头的主人身份（能用对方自己的记忆）；其余按分身间对话（外部）。新建和重启都用它。 */
   function workKey(job: Job): ThreadKey {
     const owner = job.trusted && job.kind === "delegate" && job.from.trust.kind === "owner";
-    return { persona: job.to, thread: `${job.kind === "spawn" ? SPAWN : WORK}${job.id}`, trust: owner ? job.from.trust : { kind: "persona", id: job.from.persona } };
+    return { persona: job.to, thread: workThread(job), trust: owner ? job.from.trust : { kind: "persona", id: job.from.persona } };
   }
 
   const brief = (head: string, task: string, context?: string) =>
@@ -222,7 +246,7 @@ export async function createHousehold(o: HouseholdOptions): Promise<Household> {
       start({ id, kind: "spawn", from, to: from.persona, hops: parent?.hops ?? 0, trusted, payer: parent?.payer ?? from.persona, status: "running" }, brief("你是后台小助手，只管做完下面这件事。", task, context));
       return id;
     },
-    spentToday: (p) => ledger.get(p) ?? 0,
+    spentToday: spent,
     async settled() {
       for (let i = 0; i < 100; i++) {
         await Promise.all([...pendingSends]);

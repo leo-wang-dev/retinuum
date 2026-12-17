@@ -75,7 +75,9 @@ for (const sig of ["SIGTERM", "SIGHUP"] as const) process.once(sig, () => proces
 // ---------- 终端显示 ----------
 let current = MAIN; // 现在和哪个分身说话
 const busy = new Set<string>(); // 正在跑一轮的线
-const pendingApprovals: { thread: ThreadRunner; seq: number }[] = []; // 在等主人回答的审批，先来先答
+// 在等主人回答的审批。每张卡有编号；只有一张时回 y/a/n，好几张时要写编号（y 2），免得批错线
+const pendingApprovals: { thread: ThreadRunner; seq: number; n: number }[] = [];
+let cardNo = 0;
 const memories: { flush(): Promise<void> }[] = [];
 let midLine = false;
 const print = (s: string) => {
@@ -107,10 +109,15 @@ function show(k: ThreadKey, t: ThreadRunner, e: HarnessEvent) {
     case "inbox/received":
       if (e.source !== "owner") print(dim(`${p}[${e.source === "schedule" ? "定时任务到点" : `收到 ${e.source}`}] ${clip(e.text)}`));
       break;
-    case "approval/requested":
-      pendingApprovals.push({ thread: t, seq: e.seq });
-      print(yellow(`${p}[需要你确认] ${e.name} ${clip(JSON.stringify(e.args), 200)}\n  原因：${e.reason}\n  回 y 这次允许 / a 以后都允许 / n 拒绝`));
+    case "approval/requested": {
+      const n = ++cardNo;
+      pendingApprovals.push({ thread: t, seq: e.seq, n });
+      // 建分身的做法说明会成为它长期的提示词：整段给主人看，不截断
+      const args = e.name === "persona_propose" ? JSON.stringify(e.args, null, 2) : clip(JSON.stringify(e.args), 200);
+      const how = pendingApprovals.length > 1 ? `现在有 ${pendingApprovals.length} 张卡在等，回 y ${n} / a ${n} / n ${n}` : "回 y 这次允许 / a 以后都允许 / n 拒绝";
+      print(yellow(`${p}[需要你确认 #${n}] ${e.name} ${args}\n  原因：${e.reason}\n  ${how}`));
       break;
+    }
     case "approval/answered": {
       const i = pendingApprovals.findIndex((a) => a.thread === t && a.seq === e.requestSeq);
       if (i >= 0) pendingApprovals.splice(i, 1);
@@ -186,7 +193,7 @@ const home = await createHousehold({
         midLine = !e.delta.delta.endsWith("\n");
       } else if (e.type === "logged") show(key, t, e.event);
     });
-    return t;
+    return { runner: t, readAll: () => log.readAll() };
   },
 });
 // 每个分身和主人的私聊都开起来：定时任务才会到点触发，上次没跑完的也会接着跑
@@ -195,7 +202,7 @@ for (const p of home.personas()) await home.thread(ownerKey(p.id));
 let lastSend: Promise<unknown> = Promise.resolve(); // 管道输入：输入结束时最后一条可能还没落盘
 const quit = async () => {
   await lastSend;
-  await home.settled(); // 派出去的活做完、结果送回、所有线停下
+  await home.settled().catch((err) => print(dim(`[有活没等到做完就退出了：${err instanceof Error ? err.message : err}]`))); // 派出去的活做完、结果送回、所有线停下
   await Promise.all(memories.map((m) => m.flush()));
   if (mem && worker) {
     print(dim("[等长期记忆把这次的对话整理完…]"));
@@ -242,9 +249,11 @@ rl.on("line", (line) => {
   const text = line.trim();
   if (!text) return;
   const choice = { y: "once", a: "always", n: "deny" } as const;
-  const c = choice[text.toLowerCase() as keyof typeof choice];
-  if (c && pendingApprovals.length > 0) {
-    const a = pendingApprovals[0]!;
+  const m = /^([yan])(?:\s+#?(\d+))?$/i.exec(text);
+  if (m && pendingApprovals.length > 0) {
+    const c = choice[m[1]!.toLowerCase() as keyof typeof choice];
+    const a = m[2] ? pendingApprovals.find((x) => x.n === Number(m[2])) : pendingApprovals.length === 1 ? pendingApprovals[0] : undefined;
+    if (!a) return print(dim(`[有 ${pendingApprovals.length} 张卡在等（${pendingApprovals.map((x) => `#${x.n}`).join(" ")}），回 y <编号> 指明是哪张]`));
     a.thread.answer(a.seq, c);
     return;
   }
