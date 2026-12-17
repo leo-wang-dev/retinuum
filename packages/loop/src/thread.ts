@@ -192,6 +192,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
             signal: AbortSignal.any([ac!.signal, timeout.signal]),
             key: log.key,
             ...(cfg.profile?.domains ? { domains: cfg.profile.domains } : {}),
+            tainted: contextTainted(await log.readAll()),
             onProcess: async (p) => void (await append({ type: "tool/process", callId: call.id, ...p }, at)),
           }),
           new Promise<ToolOutput>((_, reject) => {
@@ -306,7 +307,12 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     return batch.halt ?? (at.step >= limits.maxSteps ? "max_steps" : undefined);
   }
 
-  const overBudget = async () => !!cfg.budget && spentToday(await log.readAll(), cfg.budget.timezone, new Date()) >= cfg.budget.dailyUsd;
+  const overBudget = async () => {
+    const b = cfg.budget;
+    if (!b) return false;
+    const spent = b.spentToday ? await b.spentToday() : spentToday(await log.readAll(), b.timezone, new Date());
+    return spent >= b.dailyUsd;
+  };
 
   async function end(stop: StopReason, error?: string): Promise<StopReason> {
     await append(error === undefined ? { type: "turn/end", stop } : { type: "turn/end", stop, error }, { turn });

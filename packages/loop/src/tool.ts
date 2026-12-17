@@ -9,6 +9,8 @@ export interface ToolContext {
   onProcess?: (p: ProcessInfo) => Promise<void>;
   /** 权限档案限定的域名（不填不限）：联网工具每一跳都要检查。 */
   domains?: string[];
+  /** 这一轮是否沾过外部内容（派活时据此决定对方按主人线还是外部对待）。 */
+  tainted?: boolean;
 }
 
 /** external：这次的输出含外部内容（工具已自行包好标记），会让上下文沾染。 */
