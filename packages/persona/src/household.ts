@@ -30,6 +30,8 @@ export interface HouseholdOptions {
   /** 没在档案里写预算的分身，每天多少美元。 */
   defaultBudgetUsd?: number;
   timezone?: string;
+  /** 主人的身份 id（main 和主人私聊那条线的 trust.id）。 */
+  ownerId?: string;
 }
 
 /** 一件派出去的活（派给别的分身，或后台小助手）。 */
@@ -177,9 +179,11 @@ export async function createHousehold(o: HouseholdOptions): Promise<Household> {
   const brief = (head: string, task: string, context?: string) =>
     [head, `任务：${task}`, ...(context?.trim() ? [`背景：${context.trim()}`] : []), "做完直接回复结果（你的回复会原样交回去）；不要反问，缺信息就说明缺什么。"].join("\n");
 
-  // 重启：没做完的活重新开出它的干活线（会自己续跑），等它结束后照常交回
-  for (const j of jobs.values())
-    if (j.status === "running") void thread(workKey(j));
+  // 重启：没做完的活重新开出它的干活线（会自己续跑），等它结束后照常交回。
+  // 放到下一拍：open 里常要用到 createHousehold 的返回值（建工具），这时调用方还没拿到它
+  setImmediate(() => {
+    for (const j of jobs.values()) if (j.status === "running") void thread(workKey(j));
+  });
 
   return {
     personas: () => loadPersonas(o.root),
@@ -206,7 +210,7 @@ export async function createHousehold(o: HouseholdOptions): Promise<Household> {
       const line = `分身 ${from.persona}（${ps?.name ?? from.persona}）汇报${urgent ? "【急，已直接告诉主人】" : ""}：${text}`;
       if (urgent) o.onUrgent?.(from.persona, text);
       const trusted = (jobOf(from)?.trusted ?? from.trust.kind === "owner") && !tainted;
-      const main = await thread({ persona: MAIN, thread: "owner-dm", trust: { kind: "owner", id: "owner" } });
+      const main = await thread({ persona: MAIN, thread: "owner-dm", trust: { kind: "owner", id: o.ownerId ?? "owner" } });
       await track(main.send(line, { source: "persona", mode: "followUp", external: !trusted }));
     },
     async spawn(from, { task, context, tainted }) {

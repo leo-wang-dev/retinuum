@@ -32,6 +32,9 @@ importers:
       '@retinuum/memory':
         specifier: workspace:*
         version: link:../../packages/memory
+      '@retinuum/persona':
+        specifier: workspace:*
+        version: link:../../packages/persona
       '@retinuum/schedule':
         specifier: workspace:*
         version: link:../../packages/schedule
