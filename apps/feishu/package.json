@@ -1,0 +1,11 @@
+{
+  "name": "@retinuum/feishu",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.78.0",
+    "@retinuum/channel-feishu": "workspace:*",
+    "@retinuum/home": "workspace:*"
+  }
+}

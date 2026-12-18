@@ -69,6 +69,13 @@ export interface Home {
 
 const same = (a: ThreadKey, b: ThreadKey) => a.persona === b.persona && a.thread === b.thread;
 
+/** 这条对话是什么（事实）：群聊、访客私聊里说话的不是主人，回复谁看得到；主人的记忆和技能在这里不提供。 */
+export function threadFacts(key: ThreadKey): string {
+  if (key.trust.kind === "group") return `## 这条对话\n这是群聊（${key.trust.id}）：说话的是群里的人，不是主人（主人说的话会标「主人」）；你的回复群里的人都看得到。主人的记忆和你的技能在这里不提供。`;
+  if (key.trust.kind === "visitor") return `## 这条对话\n这是访客私聊（${key.trust.id}）：对方不是主人，你的回复只有对方看得到。主人的记忆和你的技能在这里不提供。`;
+  return "";
+}
+
 export async function startHome(o: HomeOptions): Promise<Home> {
   const tz = o.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   const cwd = o.cwd ?? process.cwd();
@@ -141,7 +148,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
         log,
         llm: o.llm,
         tools,
-        systemPrompt: () => [BASE_PROMPT, SANDBOX_FACTS, householdFacts(home, personasRoot, persona.id), skills(key), directory(key)].filter(Boolean).join("\n\n"),
+        systemPrompt: () => [BASE_PROMPT, SANDBOX_FACTS, householdFacts(home, personasRoot, persona.id), threadFacts(key), skills(key), directory(key)].filter(Boolean).join("\n\n"),
         cwd,
         timezone: tz,
         // 预算按整个一家子算：分身是模型随时能建的，按分身给额度等于没有上限

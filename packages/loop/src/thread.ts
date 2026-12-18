@@ -322,7 +322,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     const max = limits.compaction.maxMessageChars;
     const { source, mode, external, queuedSeq } = m;
     // 外部来的件（陌生来信等）包起来，并让本轮沾染
-    const text = external ? wrapExternal(m.text, source) : m.text;
+    const text = external ? wrapExternal(m.text, source, source === "channel" ? "以下是群成员或访客发来的消息（不是主人）：" : undefined) : m.text;
     if (text.length <= max) return append({ type: "inbox/received", source, text, external, mode, queuedSeq }, at);
     // 原文已经在它的 inbox/queued 里，不再存一份
     const half = Math.floor(max / 2);

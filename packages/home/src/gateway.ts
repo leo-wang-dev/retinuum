@@ -95,7 +95,7 @@ export async function serveGateway(home: Home, o: { token: string; port?: number
 }
 
 /** 客户端：连上网关，拿到一个和本地 Home 一样用的对象（stop 只断开连接，不停网关）。 */
-export async function connectGateway(url: string, token: string): Promise<Home> {
+export async function connectGateway(url: string, token: string, opts: { onClose?: (why: string) => void } = {}): Promise<Home> {
   const ws = new WebSocket(url);
   const listeners = new Set<(e: HomeEvent) => void>();
   const waiting = new Map<number, { ok(v: unknown): void; fail(e: Error): void }>();
@@ -111,6 +111,7 @@ export async function connectGateway(url: string, token: string): Promise<Home> 
       for (const w of waiting.values()) w.fail(new Error("网关断开了"));
       waiting.clear();
       for (const fn of listeners) fn({ type: "notice", text: `和网关的连接断了（${e.code} ${e.reason}）` });
+      opts.onClose?.(`${e.code} ${e.reason}`);
     });
     ws.addEventListener("message", (msg) => {
       const m = JSON.parse(String(msg.data)) as ServerMsg;

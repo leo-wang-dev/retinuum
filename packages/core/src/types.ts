@@ -11,7 +11,8 @@ export type StopReason = "done" | "budget" | "max_steps" | "loop_detected" | "er
 
 export type ApprovalChoice = "once" | "always" | "deny" | "expired" | "aborted";
 
-export type InboxSource = "owner" | "schedule" | "event" | "persona" | "approval";
+/** channel：渠道里不是主人的人说的（群成员、访客）。主人从渠道说的话还是 owner。 */
+export type InboxSource = "owner" | "schedule" | "event" | "persona" | "approval" | "channel";
 
 export type EventBody =
   /** 一件到达收件箱：先落盘再处理。不属于任何一轮，不进上下文；msgId 是渠道的消息编号，用来去重。 */

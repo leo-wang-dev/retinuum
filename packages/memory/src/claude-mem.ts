@@ -113,7 +113,7 @@ export function transcriptOf(events: HarnessEvent[], opts: { keepExternalMessage
   let tainted = false;
   for (const e of events) {
     if (e.type === "inbox/received") {
-      const who = e.source === "owner" ? (e.external ? "群成员" : "主人") : e.source === "schedule" ? "定时任务" : e.source;
+      const who = e.source === "owner" ? (e.external ? "群成员" : "主人") : e.source === "channel" ? "群成员或访客" : e.source === "schedule" ? "定时任务" : e.source;
       const t = e.fullText ?? e.text;
       if (e.external) tainted = true;
       if (who === "主人") owner.push(t);
