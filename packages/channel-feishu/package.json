@@ -3,10 +3,13 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "exports": { ".": "./src/index.ts" },
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "dependencies": {
     "@retinuum/core": "workspace:*",
-    "@retinuum/home": "workspace:*"
+    "@retinuum/home": "workspace:*",
+    "@retinuum/channel": "workspace:*"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.8.0",

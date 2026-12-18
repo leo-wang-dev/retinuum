@@ -5,7 +5,9 @@
  *   FEISHU_APP_ID、FEISHU_APP_SECRET   飞书自建应用（开机器人能力，事件和回调都用长连接）
  *   FEISHU_OWNER_OPEN_ID               主人的 open_id（每个应用不同；没设时给机器人发私聊，它会告诉你）
  *   FEISHU_GROUPS="oc_xxx=travel,oc_yyy=main"  哪个群归哪个分身（没列的归 main）
+ *   FEISHU_GROUPS_ONLY=1               只接 FEISHU_GROUPS 里列了的群（默认任何把机器人拉进去的群都接）
  *   FEISHU_ALLOW_VISITORS=1            接陌生人私聊（默认只回一句只服务主人）
+ *   FEISHU_PUSH=0                      定时任务结果、提醒、审批不推这个渠道（同时开几个渠道时只让一个推）
  *   FEISHU_DOMAIN                      Lark 国际版用 https://open.larksuite.com
  * 应用要的权限：接收和发送消息（im:message、im:message:send_as_bot）、读消息（im:message:readonly，取引用和新卡片），
  * 可选通讯录读权限（显示群成员名字）；事件订阅 im.message.receive_v1，回调订阅 card.action.trigger（审批卡按钮）。
@@ -36,9 +38,11 @@ const groups = Object.fromEntries(
     .filter((p): p is [string, string] => p.length === 2 && !!p[0] && !!p[1]),
 );
 
-// 和网关断开就退出：交给守护进程重启，不留一个收了消息却投不进去的连接器
+// 和网关断开就退出：交给守护进程重启，不留一个收了消息却投不进去的连接器（自己要停时不算）
+let stopping = false;
 const home = await connectGateway(values.gateway, gatewayToken(resolve(values.data)), {
   onClose: (why) => {
+    if (stopping) return;
     console.error(`和网关断开了（${why}），退出`);
     process.exit(1);
   },
@@ -54,6 +58,9 @@ const bot = await api.botInfo().catch((err) => {
 });
 const fs = createFeishuConnector({
   home,
+  data: resolve(values.data),
+  listedGroupsOnly: process.env.FEISHU_GROUPS_ONLY === "1",
+  push: process.env.FEISHU_PUSH !== "0",
   api,
   appId,
   botOpenId: bot.openId,
@@ -77,6 +84,7 @@ console.log(`飞书已连上 · 机器人 ${bot.name} · 网关 ${values.gateway
 
 for (const sig of ["SIGINT", "SIGTERM"] as const)
   process.on(sig, async () => {
+    stopping = true;
     await fs.stop();
     await home.stop();
     process.exit(0);

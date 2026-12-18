@@ -55,3 +55,9 @@ export type EventBody =
     };
 
 export type HarnessEvent = EventBody & ThreadKey & { seq: number; ts: string; turn?: number; step?: number };
+
+/** 一条线的工作目录：<workRoot>/<分身>/<线>/。线的 id 来自外面（群名等），每段转义，`..`、`/` 出不了 workRoot。 */
+export function threadWorkDir(workRoot: string, key: ThreadKey): string {
+  const seg = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, (c) => "%" + c.charCodeAt(0).toString(16));
+  return `${workRoot}/${seg(key.persona)}/${seg(key.thread)}`;
+}

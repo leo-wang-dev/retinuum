@@ -1,4 +1,4 @@
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
@@ -29,6 +29,8 @@ const lastUser = (ctx: Context) => JSON.stringify(ctx.messages.filter((m) => m.r
 type Sent = { op: string; to: string; text: string; card: any };
 function fakeApi(messages: Record<string, FeishuMessage> = {}) {
   const sent: Sent[] = [];
+  const reacts: string[] = [];
+  const downloads: string[] = [];
   let n = 0;
   const api: FeishuApi = {
     async botInfo() {
@@ -51,8 +53,16 @@ function fakeApi(messages: Record<string, FeishuMessage> = {}) {
     async userName(id) {
       return ({ [OWNER]: "Leo", ou_zs: "张三" } as Record<string, string>)[id];
     },
+    async download(mid, key, _type, dest) {
+      downloads.push(`${mid}/${key}`);
+      if (key === "bad") throw new Error("404");
+      await writeFile(dest, "bytes");
+    },
+    async react(mid) {
+      reacts.push(mid);
+    },
   };
-  return { api, sent };
+  return { api, sent, reacts, downloads };
 }
 
 let seq = 0;
@@ -72,15 +82,15 @@ const ev = (o: { from: string; chat?: string; type?: "p2p" | "group"; text?: str
 async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise<string | AssistantMessage>, opts: { owner?: string | null; allowVisitors?: boolean; messages?: Record<string, FeishuMessage> } = {}) {
   const data = await mkdtemp(join(tmpdir(), "rt-feishu-"));
   const home = await startHome({ data, llm: llmOf(brain), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 0 } });
-  const { api, sent } = fakeApi(opts.messages);
+  const { api, sent, reacts, downloads } = fakeApi(opts.messages);
   const events: { key: string; source: string; external: boolean; text: string }[] = [];
   home.subscribe((e) => {
     if (e.type === "event" && e.event.type === "inbox/received") events.push({ key: `${e.key.persona}/${e.key.thread}/${e.key.trust.kind}`, source: e.event.source, external: e.event.external, text: e.event.text });
   });
-  const fs = createFeishuConnector({ home, api, appId: "cli_app", botOpenId: BOT, ownerOpenId: opts.owner === null ? undefined : (opts.owner ?? OWNER), allowVisitors: opts.allowVisitors });
+  const fs = createFeishuConnector({ home, data, api, appId: "cli_app", botOpenId: BOT, ownerOpenId: opts.owner === null ? undefined : (opts.owner ?? OWNER), allowVisitors: opts.allowVisitors });
   fs.start();
   const turnsEnded = () => sent.length;
-  return { home, fs, sent, events, data, turnsEnded, done: async () => (await fs.stop(), await home.stop()) };
+  return { home, fs, sent, reacts, downloads, events, data, turnsEnded, done: async () => (await fs.stop(), await home.stop()) };
 }
 
 describe("feishu connector", () => {
@@ -280,8 +290,26 @@ describe("feishu connector", () => {
     await until(() => b.events.length === 1);
     expect(b.events[0]!.text).toContain("报销单 300 元");
     await b.fs.onMessage(ev({ from: OWNER, text: "改到周三", parent: "om_parent" }));
+    // 被引用的消息单独一件、按外部内容（可能是群里别人的话），主人的话还是主人的
+    await until(() => b.events.length === 3);
+    expect(b.events[1]).toMatchObject({ source: "channel", external: true });
+    expect(b.events[1]!.text).toContain("下周二开会");
+    expect(b.events[2]).toMatchObject({ source: "owner", external: false, text: "改到周三" });
+    await b.done();
+  });
+
+  it("attachments are saved into the thread's work dir and the path is given; a failed download says so; the message gets an 'on it' reaction", async () => {
+    const b = await boot(() => "看到了");
+    const e = ev({ from: OWNER, msgType: "image", content: '{"image_key":"img_1"}' });
+    await b.fs.onMessage(e);
+    await until(() => b.events.length === 1);
+    const path = /已存到 (\S+)\]/.exec(b.events[0]!.text)![1]!;
+    expect(path.startsWith(join(b.data, "work", "main", "owner-dm", "files"))).toBe(true);
+    expect(await readFile(path, "utf8")).toBe("bytes");
+    expect(b.reacts).toEqual([e.message.message_id]);
+    await b.fs.onMessage(ev({ from: OWNER, msgType: "file", content: '{"file_key":"bad","file_name":"a.pdf"}' }));
     await until(() => b.events.length === 2);
-    expect(b.events[1]!.text).toContain("[引用：下周二开会]");
+    expect(b.events[1]!.text).toContain("没下载下来");
     await b.done();
   });
 });

@@ -34,9 +34,15 @@ describe("parseMessage", () => {
     expect(parseMessage(msg({ message_type: "interactive", content: JSON.stringify(raw) }), bot).text).toBe("新卡片正文");
   });
 
-  it("media and other types become placeholders; bad JSON does not throw", () => {
-    expect(parseMessage(msg({ message_type: "image", content: '{"image_key":"k"}' }), bot).text).toBe("[图片]");
-    expect(parseMessage(msg({ message_type: "file", content: '{"file_key":"k","file_name":"合同.pdf"}' }), bot).text).toBe("[文件 合同.pdf]");
+  it("attachments are listed for download (a post's image once, not twice); other types become placeholders; bad JSON does not throw", () => {
+    expect(parseMessage(msg({ message_type: "image", content: '{"image_key":"img_1"}' }), bot)).toMatchObject({ text: "", media: [{ type: "image", key: "img_1", kind: "图片" }] });
+    expect(parseMessage(msg({ message_type: "file", content: '{"file_key":"f_1","file_name":"合同.pdf"}' }), bot).media).toEqual([{ type: "file", key: "f_1", name: "合同.pdf", kind: "文件" }]);
+    expect(parseMessage(msg({ message_type: "audio", content: '{"file_key":"f_2"}' }), bot).media[0]).toMatchObject({ type: "file", kind: "语音" });
+    const img = { tag: "img", image_key: "img_2" };
+    const post = parseMessage(msg({ message_type: "post", content: JSON.stringify({ content: [[img]], content_v2: { content: [[img]] } }) }), bot);
+    expect(post.media).toHaveLength(1);
+    expect(parseMessage(msg({ message_type: "image", content: '{"image_key":"../x"}' }), bot).media).toEqual([]); // key 不对不下载
+    expect(parseMessage(msg({ content: JSON.stringify({ text: "@_user_1 和 @_user_10" }), mentions: [{ key: "@_user_1", name: "甲" }, { key: "@_user_10", name: "乙" }] }), bot).text).toBe("@甲 和 @乙");
     expect(parseMessage(msg({ message_type: "merge_forward", content: "{}" }), bot).text).toBe("[合并转发的聊天记录]");
     expect(parseMessage(msg({ message_type: "text", content: "not json" }), bot).text).toBe("");
   });

@@ -69,8 +69,27 @@ importers:
         specifier: workspace:*
         version: link:../../packages/home
 
+  packages/channel:
+    dependencies:
+      '@retinuum/core':
+        specifier: workspace:*
+        version: link:../core
+      '@retinuum/home':
+        specifier: workspace:*
+        version: link:../home
+    devDependencies:
+      '@earendil-works/pi-ai':
+        specifier: 1.8.0
+        version: 1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.6.7)
+      '@retinuum/loop':
+        specifier: workspace:*
+        version: link:../loop
+
   packages/channel-feishu:
     dependencies:
+      '@retinuum/channel':
+        specifier: workspace:*
+        version: link:../channel
       '@retinuum/core':
         specifier: workspace:*
         version: link:../core

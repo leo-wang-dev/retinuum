@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createFeishuApi } from "../src/api.ts";
 
@@ -46,5 +49,34 @@ describe("feishu api", () => {
     expect((await api.getMessage("om_1"))!.message_type).toBe("interactive");
     expect(reqs.at(-1)!.path).toContain("card_msg_content_type=raw_card_content");
     expect(await api.userName("ou_x")).toBeUndefined();
+  });
+
+  it("a network error or unreadable answer is not retried as text or as a new message (it may have gone out)", async () => {
+    let posts = 0;
+    const f = (async (url: string, init: RequestInit) => {
+      if (url.includes("/auth/")) return new Response(JSON.stringify({ code: 0, tenant_access_token: "t", expire: 7200 }));
+      posts++;
+      if (init.method === "POST" && url.includes("/reply")) return new Response("<html>502</html>", { status: 502 });
+      throw new Error("network");
+    }) as unknown as typeof fetch;
+    const api = createFeishuApi({ appId: "a", appSecret: "s", fetch: f });
+    await expect(api.reply({ messageId: "om_1", chatId: "oc_1" }, { card: {}, text: "hi" })).rejects.toThrow();
+    expect(posts).toBe(1);
+    await expect(api.sendToUser("ou_1", { card: {}, text: "hi" })).rejects.toThrow("network");
+    expect(posts).toBe(2);
+  });
+
+  it("downloads an attachment to a file; one over the size limit is refused and leaves nothing behind", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-dl-"));
+    const f = (async (url: string) => {
+      if (url.includes("/auth/")) return new Response(JSON.stringify({ code: 0, tenant_access_token: "t", expire: 7200 }));
+      expect(url).toContain("/im/v1/messages/om_1/resources/img_1?type=image");
+      return new Response(new Uint8Array(2000), { headers: { "content-type": "image/png" } });
+    }) as unknown as typeof fetch;
+    const api = createFeishuApi({ appId: "a", appSecret: "s", fetch: f });
+    await api.download("om_1", "img_1", "image", join(dir, "a.png"));
+    expect((await stat(join(dir, "a.png"))).size).toBe(2000);
+    await expect(api.download("om_1", "img_1", "image", join(dir, "b.png"), 1000)).rejects.toThrow("太大");
+    await expect(readFile(join(dir, "b.png"))).rejects.toThrow();
   });
 });
