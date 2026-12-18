@@ -7,7 +7,8 @@
     "typecheck": "tsc -p .",
     "rt-trace": "tsx packages/core/bin/trace.ts",
     "compact-eval": "tsx apps/compact-eval/src/main.ts",
-    "chat": "tsx apps/chat/src/main.ts"
+    "chat": "tsx apps/chat/src/main.ts",
+    "gateway": "tsx apps/gateway/src/main.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
