@@ -1,0 +1,104 @@
+import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { createDingTalkApi, DingTalkError, trustedWebhook } from "../src/api.ts";
+
+type Req = { url: string; method: string; body: any; headers: Record<string, string> };
+const json = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+function fakeFetch(handler: (r: Req) => Response | Promise<Response>) {
+  const reqs: Req[] = [];
+  const f = (async (url: string | URL, init: RequestInit = {}) => {
+    const r: Req = { url: String(url), method: init.method ?? "GET", body: typeof init.body === "string" ? JSON.parse(init.body) : undefined, headers: (init.headers ?? {}) as Record<string, string> };
+    reqs.push(r);
+    return handler(r);
+  }) as unknown as typeof fetch;
+  return { f, reqs };
+}
+let tokens = 0;
+const tokenOk = (r: Req) => (r.url.endsWith("/v1.0/oauth2/accessToken") ? json({ accessToken: `t${++tokens}`, expireIn: 7200 }) : undefined);
+const opts = { clientId: "ding_app", clientSecret: "s", robotCode: "ding_robot" };
+
+describe("dingtalk api", () => {
+  it("caches the access token, and refreshes it once when DingTalk answers 401", async () => {
+    let failOnce = true;
+    const { f, reqs } = fakeFetch((r) => tokenOk(r) ?? (failOnce ? ((failOnce = false), json({ code: "InvalidAuthentication", message: "token expired" }, 401)) : json({ processQueryKey: "k" })));
+    const api = createDingTalkApi({ ...opts, fetch: f });
+    await api.sendToUser("staff1", "hi");
+    await api.sendToUser("staff1", "again");
+    expect(reqs.filter((r) => r.url.includes("oauth2"))).toHaveLength(2);
+    expect(reqs[0]!.body).toEqual({ appKey: "ding_app", appSecret: "s" });
+    expect(reqs.at(-1)!.headers["x-acs-dingtalk-access-token"]).toBe(reqs[3]!.headers["x-acs-dingtalk-access-token"]);
+  });
+
+  it("owner DM and group sends use the robot OpenAPI with markdown; group replies can @ the asker", async () => {
+    const { f, reqs } = fakeFetch((r) => tokenOk(r) ?? json({ processQueryKey: "k" }));
+    const api = createDingTalkApi({ ...opts, fetch: f });
+    await api.sendToUser("staff1", "**明天**晴\n第二行");
+    const dm = reqs.at(-1)!;
+    expect(dm.url).toBe("https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend");
+    expect(dm.body).toMatchObject({ robotCode: "ding_robot", userIds: ["staff1"], msgKey: "sampleMarkdown" });
+    expect(JSON.parse(dm.body.msgParam)).toEqual({ title: "明天晴", text: "**明天**晴\n第二行" });
+    await api.sendToGroup("cidX+/==", "好", ["staff2"]);
+    const g = reqs.at(-1)!;
+    expect(g.url).toBe("https://api.dingtalk.com/v1.0/robot/groupMessages/send");
+    expect(g.body).toMatchObject({ robotCode: "ding_robot", openConversationId: "cidX+/==", msgKey: "sampleMarkdown" });
+    expect(JSON.parse(g.body.msgParam).at).toEqual({ atUserIds: ["staff2"] });
+  });
+
+  it("a DM batchSend that answers 200 but lists the user as invalid or flow-controlled is a rejection", async () => {
+    const { f } = fakeFetch((r) => tokenOk(r) ?? json({ processQueryKey: "k", invalidStaffIdList: ["staff1"] }));
+    const api = createDingTalkApi({ ...opts, fetch: f });
+    await expect(api.sendToUser("staff1", "hi")).rejects.toBeInstanceOf(DingTalkError);
+  });
+
+  it("sessionWebhook replies: errcode != 0 is a DingTalk rejection; a 5xx page or network error is not (it may have gone out)", async () => {
+    const hook = "https://oapi.dingtalk.com/robot/sendBySession?session=abc";
+    const { f, reqs } = fakeFetch((r) => (r.body.markdown.text === "expired" ? json({ errcode: 300001, errmsg: "session expired" }) : r.body.markdown.text === "502" ? new Response("<html>502</html>", { status: 502 }) : json({ errcode: 0, errmsg: "ok" })));
+    const api = createDingTalkApi({ ...opts, fetch: f });
+    await api.replyWebhook(hook, "好", ["staff2"]);
+    expect(reqs[0]!.body).toEqual({ msgtype: "markdown", markdown: { title: "好", text: "好" }, at: { atUserIds: ["staff2"], isAtAll: false } });
+    expect(reqs[0]!.headers["x-acs-dingtalk-access-token"]).toBeUndefined(); // webhook 自带会话凭据，不带令牌
+    await expect(api.replyWebhook(hook, "expired")).rejects.toBeInstanceOf(DingTalkError);
+    const err = await api.replyWebhook(hook, "502").catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(DingTalkError);
+  });
+
+  it("only trusts sessionWebhooks on https *.dingtalk.com, no credentials, no odd port (YOS 3095dbd, SSRF)", () => {
+    expect(trustedWebhook("https://oapi.dingtalk.com/robot/sendBySession?session=x")).toBe("https://oapi.dingtalk.com/robot/sendBySession?session=x");
+    for (const bad of ["http://oapi.dingtalk.com/robot", "https://evil.example.com/x", "https://dingtalk.com.evil.com/x", "https://u:p@oapi.dingtalk.com/x", "https://oapi.dingtalk.com:8443/x", "not a url", undefined])
+      expect(trustedWebhook(bad)).toBeUndefined();
+  });
+
+  it("downloads an attachment from DingTalk's http OSS url (YOS 5abacab, a62934a), with no token sent to it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-dt-dl-"));
+    const oss = "http://lippi-space-zjk.oss-cn-zhangjiakou.aliyuncs.com/file.png?sig=1";
+    const { f, reqs } = fakeFetch((r) => tokenOk(r) ?? (r.url.endsWith("/messageFiles/download") ? json({ downloadUrl: oss }) : new Response(new Uint8Array(2000), { headers: { "content-type": "image/png" } })));
+    const api = createDingTalkApi({ ...opts, fetch: f });
+    await api.download("dc1", join(dir, "a.png"));
+    expect((await stat(join(dir, "a.png"))).size).toBe(2000);
+    expect(reqs.find((r) => r.url.endsWith("/messageFiles/download"))!.body).toEqual({ downloadCode: "dc1", robotCode: "ding_robot" });
+    expect(reqs.at(-1)!.url).toBe(oss);
+    expect(reqs.at(-1)!.headers["x-acs-dingtalk-access-token"]).toBeUndefined();
+  });
+
+  it("refuses download urls outside DingTalk (another bucket in the same region, a redirect out), and files over the limit", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-dt-dl-"));
+    let url = "";
+    const { f } = fakeFetch((r) => {
+      if (tokenOk(r)) return tokenOk(r)!;
+      if (r.url.endsWith("/messageFiles/download")) return json({ downloadUrl: url });
+      if (r.url.includes("redirect")) return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data" } });
+      return new Response(new Uint8Array(2000), { headers: { "content-type": "application/octet-stream" } });
+    });
+    const api = createDingTalkApi({ ...opts, fetch: f });
+    url = "http://someone-else.oss-cn-zhangjiakou.aliyuncs.com/x";
+    await expect(api.download("dc", join(dir, "a"))).rejects.toThrow("someone-else");
+    url = "https://down.dingtalk.com/redirect";
+    await expect(api.download("dc", join(dir, "b"))).rejects.toThrow("169.254.169.254");
+    url = "https://down.dingtalk.com/file";
+    await expect(api.download("dc", join(dir, "c"), 1000)).rejects.toThrow("太大");
+    await expect(readFile(join(dir, "c"))).rejects.toThrow();
+  });
+});
