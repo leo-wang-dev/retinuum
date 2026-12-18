@@ -1,0 +1,206 @@
+/**
+ * 一家子分身跑起来的样子：分身、定时任务、记忆、沙箱、审批，全在这里接好。
+ * 终端程序在进程里直接用它；网关常驻跑它，再让客户端（终端、渠道）经 WebSocket 连进来。
+ * 对外只有事件流和几个动作，怎么显示、往哪送由用它的人决定。
+ */
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { openJsonlEventLog, type HarnessEvent, type LlmClient, type LlmDelta, type ThreadKey } from "@retinuum/core";
+import { createThread, planResume, type SendOptions, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
+import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
+import { createHousehold, createPersona, householdFacts, sendTool, skillsDirectory, type Persona } from "@retinuum/persona";
+import { createSandbox, type VaultEntry } from "@retinuum/sandbox";
+import { createScheduler, routineTool } from "@retinuum/schedule";
+import { basicTools } from "@retinuum/tools-basic";
+import { webTools } from "@retinuum/tools-web";
+
+export interface HomeOptions {
+  data: string;
+  llm: LlmClient;
+  timezone?: string;
+  /** 主人的 id（owner 线的 trust.id）。 */
+  ownerId?: string;
+  /** 命令和文件工具的工作目录。 */
+  cwd?: string;
+  /** 每天的预算（整个一家子合起来），默认 $5。 */
+  dailyUsd?: number;
+  /** 长期记忆（claude-mem）：给了就试着起，起不来就不带它继续。 */
+  claudeMem?: { port: number; bun?: string; llm: { baseUrl: string; apiKey: string; model: string } };
+  /** 沙箱：给了就开，起不来就抛错（不退回不隔离的跑法）。 */
+  sandbox?: { vault: VaultEntry[] };
+  /** 测试用：换掉默认的工具（web 等）。 */
+  tools?: (base: ToolDefinition[]) => ToolDefinition[];
+  /** 测试用：收件箱的合并等待。 */
+  inbox?: { debounceMs: number };
+}
+
+/** 一条要主人回答的审批。 */
+export interface Approval {
+  key: ThreadKey;
+  seq: number;
+  name: string;
+  args: unknown;
+  reason: string;
+}
+
+export type HomeEvent =
+  | { type: "event"; key: ThreadKey; event: HarnessEvent }
+  | { type: "delta"; key: ThreadKey; delta: LlmDelta }
+  | { type: "notice"; text: string }
+  | { type: "resuming"; key: ThreadKey };
+
+export interface Home {
+  personas(): Persona[];
+  ownerDm(persona: string): ThreadKey;
+  newPersona(id: string, instructions: string): Promise<void>;
+  /** 投一条消息进某条线（没开就开出来）。 */
+  send(key: ThreadKey, text: string, opts?: SendOptions): Promise<boolean>;
+  /** 回答审批；没有在等的返回 false。 */
+  answer(key: ThreadKey, seq: number, choice: "once" | "always" | "deny"): boolean;
+  abort(key: ThreadKey): Promise<void>;
+  /** 正在等主人回答的审批（后连上来的客户端用它补上卡片）。 */
+  pending(): Approval[];
+  subscribe(fn: (e: HomeEvent) => void): () => void;
+  readonly memory: boolean;
+  readonly sandbox: boolean;
+  /** 分身之间的消息都送到、所有线停下，记忆整理完，再关掉后台进程。 */
+  stop(): Promise<void>;
+}
+
+const same = (a: ThreadKey, b: ThreadKey) => a.persona === b.persona && a.thread === b.thread;
+
+export async function startHome(o: HomeOptions): Promise<Home> {
+  const tz = o.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const cwd = o.cwd ?? process.cwd();
+  const personasRoot = join(o.data, "personas");
+  await mkdir(o.data, { recursive: true });
+  const listeners = new Set<(e: HomeEvent) => void>();
+  const emit = (e: HomeEvent) => {
+    for (const fn of listeners) fn(e);
+  };
+  const notice = (text: string) => emit({ type: "notice", text });
+
+  const index = openMemoryIndex(join(o.data, "index.db"));
+  const directory = memoryDirectory({ root: join(o.data, "memory") });
+  const skills = skillsDirectory({ root: personasRoot });
+  let worker: ClaudeMemWorker | undefined;
+  if (o.claudeMem) {
+    try {
+      worker = await startClaudeMem({ dataDir: join(o.data, "claude-mem"), ...o.claudeMem });
+    } catch (err) {
+      notice(`claude-mem 没起来，先不带长期记忆：${err instanceof Error ? err.message : err}`);
+    }
+  }
+  const mem = worker && createClaudeMem({ baseUrl: worker.baseUrl });
+  const box = o.sandbox ? await createSandbox({ dataDir: o.data, workRoot: join(o.data, "work"), vault: o.sandbox.vault }) : undefined;
+
+  // 只写事实：工具怎么用写在各自的说明里，怎么做交给模型
+  const BASE_PROMPT = `你运行在 Retinuum 上，是主人的私人助理。主人说中文，喜欢先结论后细节、简洁；主人在 ${tz} 时区。这台机器的工作目录是 ${cwd}。`;
+  // 开了沙箱：告诉模型命令在哪跑、能用哪些密钥（事实，不是规则）
+  const SANDBOX_FACTS = box
+    ? [
+        "bash 命令跑在沙箱里：联网经代理，联过网的命令输出按外部内容对待。",
+        ...o.sandbox!.vault.map((v) => `命令里可以用 $${v.name}：沙箱里是替身，发往 ${v.hosts.join("、")} 时才换成真值。`),
+      ].join("\n")
+    : "";
+
+  const approvals: Approval[] = [];
+  const schedulers = new Map<string, ReturnType<typeof createScheduler>>();
+  const schedulerOf = (persona: string, dir: string) => {
+    let s = schedulers.get(persona);
+    if (!s) {
+      s = createScheduler({
+        path: join(dir, "jobs.json"),
+        // 到点投进这个分身和主人的私聊：来源 schedule，msgId 防止重启后重复触发
+        deliver: async (d) => (await home.thread(home.ownerDm(persona))).send(d.text, { source: "schedule", msgId: d.msgId }),
+      }).then((x) => (x.start(), x));
+      schedulers.set(persona, s);
+    }
+    return s;
+  };
+  const runners = new Map<string, ThreadRunner>();
+  const memories: { flush(): Promise<void> }[] = [];
+
+  const home = createHousehold({
+    root: personasRoot,
+    timezone: tz,
+    ownerId: o.ownerId,
+    onLimit: (text) => notice(text),
+    async open(key, persona) {
+      // 每个分身的日志、定时任务放 data/threads/<id>/：分身 id 是模型起的，不能撞上 data 下面别的目录
+      const dir = join(o.data, "threads", key.persona);
+      await mkdir(dir, { recursive: true });
+      const log = await openJsonlEventLog(join(dir, `${key.thread}.jsonl`), key);
+      index.sync(await log.readAll()); // 补上索引里还没有的（插入已有的会跳过）
+      // 每个分身一个定时器（它的群聊、私聊共用一份 jobs.json；一条线一个会重复触发）
+      const scheduler = await schedulerOf(key.persona, dir);
+      const base = [...basicTools({ wrap: box?.wrap, confine: box?.confine }), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home)];
+      const tools = o.tools ? o.tools(base) : base;
+      if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? false).kind !== "clean") emit({ type: "resuming", key });
+      const t = await createThread({
+        log,
+        llm: o.llm,
+        tools,
+        systemPrompt: () => [BASE_PROMPT, SANDBOX_FACTS, householdFacts(home, personasRoot, persona.id), skills(key), directory(key)].filter(Boolean).join("\n\n"),
+        cwd,
+        timezone: tz,
+        // 预算按整个一家子算：分身是模型随时能建的，按分身给额度等于没有上限
+        budget: { dailyUsd: o.dailyUsd ?? 5, timezone: tz, spentToday: () => home.spentToday() },
+        ...(o.inbox ? { inbox: { ...o.inbox, maxWaitMs: 2_000, maxPerTurn: 20 } } : {}),
+      });
+      memories.push(attachMemory(t, key, { index, mem, onError: (err) => notice(`记忆出错：${String(err).slice(0, 200)}`) }));
+      t.subscribe((e) => {
+        if (e.type === "delta") emit({ type: "delta", key, delta: e.delta });
+        else if (e.type === "logged") {
+          const ev = e.event;
+          if (ev.type === "approval/requested") approvals.push({ key, seq: ev.seq, name: ev.name, args: ev.args, reason: ev.reason });
+          if (ev.type === "approval/answered") {
+            const i = approvals.findIndex((a) => same(a.key, key) && a.seq === ev.requestSeq);
+            if (i >= 0) approvals.splice(i, 1);
+          }
+          emit({ type: "event", key, event: ev });
+        }
+      });
+      runners.set(`${key.persona}/${key.thread}`, t);
+      return { runner: t, readAll: () => log.readAll() };
+    },
+  });
+  // 每个分身和主人的私聊都开起来：定时任务才会到点触发，上次没跑完的也会接着跑
+  for (const p of home.personas()) await home.thread(home.ownerDm(p.id));
+
+  return {
+    personas: () => home.personas(),
+    ownerDm: (p) => home.ownerDm(p),
+    async newPersona(id, instructions) {
+      createPersona(personasRoot, id, instructions);
+      await home.thread(home.ownerDm(id));
+    },
+    async send(key, text, opts) {
+      if (!home.personas().some((p) => p.id === key.persona)) throw new Error(`没有分身 ${key.persona}`);
+      return (await home.thread(key)).send(text, opts);
+    },
+    answer(key, seq, choice) {
+      return runners.get(`${key.persona}/${key.thread}`)?.answer(seq, choice) ?? false;
+    },
+    async abort(key) {
+      runners.get(`${key.persona}/${key.thread}`)?.abort();
+    },
+    pending: () => [...approvals],
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    memory: !!worker,
+    sandbox: !!box,
+    async stop() {
+      await home.settled();
+      await Promise.all(memories.map((m) => m.flush()));
+      if (mem && worker) {
+        notice("等长期记忆把这次的对话整理完…");
+        if (!(await mem.waitDrained().catch(() => false))) notice("长期记忆等了一分钟还没整理完就退出了，这一段可能没记进去");
+      }
+      await worker?.stop();
+      await box?.stop();
+    },
+  };
+}

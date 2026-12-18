@@ -1,0 +1,87 @@
+import { mkdtemp } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
+import { obj } from "@earendil-works/pi-schema";
+import type { LlmClient, ThreadKey } from "@retinuum/core";
+import type { ToolDefinition } from "@retinuum/loop";
+import { describe, expect, it } from "vitest";
+import { startHome, type HomeEvent } from "../src/index.ts";
+
+const fetchTool: ToolDefinition = {
+  tool: { name: "fetch", description: "f", parameters: obj({}) },
+  idempotent: true,
+  external: true,
+  async execute() {
+    return { content: [{ type: "text", text: "网页内容" }] };
+  },
+};
+const call = (name: string, args: Record<string, string>) => fauxAssistantMessage(fauxToolCall(name, args, { id: `c${Math.random()}` }), { stopReason: "toolUse" });
+const llmOf = (brain: (ctx: Context) => string | AssistantMessage): LlmClient => ({
+  modelId: "fake",
+  contextWindow: 100_000,
+  maxOutput: 1000,
+  async call(ctx) {
+    const r = brain(ctx);
+    return typeof r === "string" ? fauxAssistantMessage(r) : r;
+  },
+});
+const until = async (cond: () => boolean, ms = 5000) => {
+  const end = Date.now() + ms;
+  while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  expect(cond()).toBe(true);
+};
+
+async function boot(brain: (ctx: Context) => string | AssistantMessage) {
+  const data = await mkdtemp(join(tmpdir(), "rt-home-"));
+  const home = await startHome({ data, llm: llmOf(brain), ownerId: "leo", tools: (b) => [...b.filter((t) => t.tool.name !== "web_search" && t.tool.name !== "web_fetch"), fetchTool], inbox: { debounceMs: 0 } });
+  const seen: HomeEvent[] = [];
+  home.subscribe((e) => seen.push(e));
+  return { home, data, seen };
+}
+
+describe("home", () => {
+  it("a message to the owner chat runs a turn and streams its events", async () => {
+    const { home, seen } = await boot(() => "你好，主人");
+    await home.send(home.ownerDm("main"), "在吗");
+    await until(() => seen.some((e) => e.type === "event" && e.event.type === "turn/end"));
+    expect(seen.some((e) => e.type === "event" && e.event.type === "llm/response" && JSON.stringify(e.event.message).includes("你好，主人"))).toBe(true);
+    expect(seen.every((e) => e.type !== "event" || e.key.persona === "main")).toBe(true);
+    await home.stop();
+  });
+
+  it("keeps the approvals that are waiting, so a client that connects later can show them; answering clears it", async () => {
+    let step = 0;
+    const { home, data, seen } = await boot((ctx) => {
+      if (ctx.messages.at(-1)?.role !== "toolResult") return call("fetch", {});
+      return ++step === 1 ? call("write", { path: join(data, "x.txt"), content: "x" }) : "写好了";
+    });
+    await home.send(home.ownerDm("main"), "抓网页然后写文件");
+    await until(() => home.pending().length === 1);
+    const a = home.pending()[0]!;
+    expect(a.name).toBe("write");
+    expect(home.answer(a.key, a.seq, "once")).toBe(true);
+    await until(() => seen.some((e) => e.type === "event" && e.event.type === "turn/end"));
+    expect(home.pending()).toEqual([]);
+    expect(existsSync(join(data, "x.txt"))).toBe(true);
+    await home.stop();
+  });
+
+  it("a group thread gets its own log, next to the persona's owner chat", async () => {
+    const { home, data, seen } = await boot(() => "收到");
+    const group: ThreadKey = { persona: "main", thread: "family", trust: { kind: "group", id: "family" } };
+    await home.send(group, "大家好", { source: "event", external: true }); // 渠道的来源类型到接渠道时再定
+    await until(() => seen.some((e) => e.type === "event" && e.key.thread === "family" && e.event.type === "turn/end"));
+    expect(existsSync(join(data, "threads", "main", "family.jsonl"))).toBe(true);
+    await home.stop();
+  });
+
+  it("refuses a persona that does not exist, and opens one that was just created", async () => {
+    const { home } = await boot(() => "好");
+    await expect(home.send(home.ownerDm("nobody"), "x")).rejects.toThrow(/没有分身 nobody/);
+    await home.newPersona("travel", "查机票");
+    expect(home.personas().map((p) => p.id)).toContain("travel");
+    await home.stop();
+  });
+});

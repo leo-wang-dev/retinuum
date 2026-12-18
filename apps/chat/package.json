@@ -5,12 +5,8 @@
   "type": "module",
   "dependencies": {
     "@retinuum/core": "workspace:*",
-    "@retinuum/loop": "workspace:*",
-    "@retinuum/memory": "workspace:*",
+    "@retinuum/home": "workspace:*",
     "@retinuum/persona": "workspace:*",
-    "@retinuum/sandbox": "workspace:*",
-    "@retinuum/schedule": "workspace:*",
-    "@retinuum/tools-basic": "workspace:*",
-    "@retinuum/tools-web": "workspace:*"
+    "@retinuum/sandbox": "workspace:*"
   }
 }
