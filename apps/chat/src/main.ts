@@ -7,6 +7,7 @@
  *   预算每天 $5，整个一家子合起来算。
  *   分身之间用 send 发消息；别的分身发来的消息进它和你的私聊，它的回复你都看得到。
  * 进程被杀后用同一个 --data 重启，会先把没跑完的一轮跑完。
+ * --connect ws://127.0.0.1:7421：连上正在跑的网关（pnpm gateway），分身在网关里跑；退出终端不影响网关。
  * --sandbox：bash 命令跑在系统沙箱里（默认不开）。联过网的命令输出按外部内容对待；非主人的线看不到主人的数据、不能联网。
  *   RETINUUM_VAULT="GITHUB_TOKEN=api.github.com; …"：这些密钥在沙箱里只是替身，发往所列 host 时才换成真值；
  *   别的名字像密钥的环境变量（…_KEY/_TOKEN/_SECRET/_PASSWORD）沙箱里拿不到。不开沙箱时这个设置不起作用。
@@ -18,9 +19,8 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { createLlmClient, loadModels, resolveModel, type HarnessEvent, type ThreadKey } from "@retinuum/core";
-import { startHome, type HomeEvent } from "@retinuum/home";
+import { bootOptions, connectGateway, gatewayToken, startHome, type HomeEvent } from "@retinuum/home";
 import { MAIN } from "@retinuum/persona";
-import { parseVault } from "@retinuum/sandbox";
 
 const { values } = parseArgs({
   options: {
@@ -28,6 +28,7 @@ const { values } = parseArgs({
     model: { type: "string", default: process.env.RETINUUM_MODEL ?? "bailian/deepseek-v4.1-flash" },
     "no-claude-mem": { type: "boolean", default: false },
     sandbox: { type: "boolean", default: false },
+    connect: { type: "string" },
   },
 });
 
@@ -38,10 +39,7 @@ const clip = (s: string, n = 160) => {
 const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
 const yellow = (s: string) => `\x1b[33m${s}\x1b[0m`;
 
-const models = loadModels();
-const llm = createLlmClient(models, resolveModel(models, values.model));
 const data = resolve(values.data);
-if (!values.sandbox && process.env.RETINUUM_VAULT) console.error("RETINUUM_VAULT 只在开了 --sandbox 时起作用，这次没开");
 // 被 kill / 关终端时走正常 exit，让启动器带走 claude-mem（默认处理不触发 exit 事件）
 for (const sig of ["SIGTERM", "SIGHUP"] as const) process.once(sig, () => process.exit(128 + (sig === "SIGTERM" ? 15 : 1)));
 
@@ -110,23 +108,23 @@ function show(k: ThreadKey, e: HarnessEvent) {
 }
 
 // ---------- 一家子 ----------
-const home = await startHome({
-  data,
-  llm,
-  claudeMem:
-    !values["no-claude-mem"] && process.env.DASHSCOPE_API_KEY
-      ? {
-          port: Number(process.env.RETINUUM_CLAUDE_MEM_PORT ?? 37811),
-          bun: process.env.RETINUUM_BUN,
-          llm: { baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", apiKey: process.env.DASHSCOPE_API_KEY, model: process.env.RETINUUM_MEMORY_MODEL ?? "deepseek-v4.1-flash" },
-        }
-      : undefined,
-  // 主人要了沙箱却起不来：不退回不隔离的跑法，直接退出
-  sandbox: values.sandbox ? { vault: parseVault(process.env.RETINUUM_VAULT) } : undefined,
-}).catch((err) => {
+// --connect：连上正在跑的网关（分身在网关里跑，这里只管显示和输入）；否则在本进程里跑一家子
+const home = await (values.connect
+  ? connectGateway(values.connect, gatewayToken(data))
+  : startHome({
+      data,
+      llm: (() => {
+        const models = loadModels();
+        return createLlmClient(models, resolveModel(models, values.model));
+      })(),
+      ...bootOptions({ noClaudeMem: values["no-claude-mem"], sandbox: values.sandbox }),
+    })
+).catch((err) => {
   console.error(`起不来：${err instanceof Error ? err.message : err}`);
   process.exit(1);
 });
+// 连网关时，之前就在等的审批补成卡片
+for (const a of home.pending()) show(a.key, { type: "approval/requested", seq: a.seq, name: a.name, args: a.args, reason: a.reason } as HarnessEvent);
 const onHome = (e: HomeEvent) => {
   if (e.type === "notice") print(yellow(`[提醒] ${e.text}`));
   else if (e.type === "resuming") print(dim(`${tag(e.key)}[上次有一轮没跑完，先接着跑完]`));
@@ -147,7 +145,7 @@ const quit = async () => {
 };
 
 const help = `普通一行=插话，">>"开头=排队，Ctrl+C 中断，连按两次退出。/to <分身> 切换，/new <id> <做法> 开分身，/list 看分身。`;
-console.log(dim(`Retinuum · ${values.model} · 数据 ${data} · 长期记忆 ${home.memory ? "开" : "关"} · 沙箱 ${home.sandbox ? "开" : "关"}\n${help}`));
+console.log(dim(`Retinuum · ${values.connect ? `网关 ${values.connect}` : values.model} · 数据 ${data} · 长期记忆 ${home.memory ? "开" : "关"} · 沙箱 ${home.sandbox ? "开" : "关"}\n${help}`));
 const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY });
 let lastInt = 0;
 rl.on("SIGINT", async () => {

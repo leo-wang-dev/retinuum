@@ -323,6 +323,8 @@ policy 插在这条流水线上，不需要改动 loop。
 
 ### 5.11 gateway
 
+> 12-18：第 8 块按薄方案做，见 `docs/block8-decisions.md`。
+
 - 一个常驻进程，参照 OpenClaw 的网关：WebSocket 通信，协议带类型，并按 JSON Schema 校验。
 - 连接时要声明角色：渠道、控制客户端、设备节点。
 - 和 OpenClaw 不同：**渠道连接器放在产品层**，作为客户端连进网关，而不是写在网关内部。

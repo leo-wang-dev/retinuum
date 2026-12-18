@@ -14,10 +14,12 @@
     "@retinuum/sandbox": "workspace:*",
     "@retinuum/schedule": "workspace:*",
     "@retinuum/tools-basic": "workspace:*",
-    "@retinuum/tools-web": "workspace:*"
+    "@retinuum/tools-web": "workspace:*",
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-schema": "1.8.0"
+    "@earendil-works/pi-schema": "1.8.0",
+    "@types/ws": "8.18.1"
   }
 }

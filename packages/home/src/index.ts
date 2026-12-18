@@ -204,3 +204,5 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     },
   };
 }
+export * from "./gateway.ts";
+export * from "./boot.ts";
