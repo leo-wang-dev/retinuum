@@ -81,7 +81,7 @@ const ev = (o: { from: string; chat?: string; type?: "p2p" | "group"; text?: str
 
 async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise<string | AssistantMessage>, opts: { owner?: string | null; allowVisitors?: boolean; messages?: Record<string, FeishuMessage> } = {}) {
   const data = await mkdtemp(join(tmpdir(), "rt-feishu-"));
-  const home = await startHome({ data, llm: llmOf(brain), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 0 } });
+  const home = await startHome({ data, llm: llmOf(brain), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 30 } });
   const { api, sent, reacts, downloads } = fakeApi(opts.messages);
   const events: { key: string; source: string; external: boolean; text: string }[] = [];
   home.subscribe((e) => {
@@ -174,7 +174,7 @@ describe("feishu connector", () => {
     const at = ev({ from: "ou_zs", type: "group", text: "你觉得呢", mention: true });
     await b.fs.onMessage(at);
     await until(() => b.sent.length === 1);
-    const g = b.events.filter((e) => e.key === "main/feishu-oc_family/group");
+    const g = b.events.filter((e) => e.key === "main/feishu-g-oc_family/group");
     expect(g.map((e) => [e.source, e.external])).toEqual([
       ["channel", true],
       ["channel", true],
@@ -189,7 +189,7 @@ describe("feishu connector", () => {
     const b = await boot(() => "好的");
     await b.fs.onMessage(ev({ from: OWNER, type: "group", text: "帮大家订个会议室", mention: true }));
     await until(() => b.sent.length === 1);
-    expect(b.events[0]).toMatchObject({ key: "main/feishu-oc_family/group", source: "owner", external: false });
+    expect(b.events[0]).toMatchObject({ key: "main/feishu-g-oc_family/group", source: "owner", external: false });
     expect(b.events[0]!.text).toContain("Leo（主人）");
     await b.done();
   });

@@ -18,7 +18,7 @@
  * 审批（push 的渠道）：发到主人私聊，带编号；有卡片按钮的渠道用按钮，都能回 `y 3` / `a 3` / `n 3`（编号必须带：
  * 单回一个 y 可能是在回答模型的「要继续吗」）。编号由 Home 统一编、存盘，终端和各渠道是同一个号。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { threadWorkDir, type ApprovalChoice, type ThreadKey } from "@retinuum/core";
 import type { Approval, Home, HomeEvent, TurnDone } from "@retinuum/home";
@@ -125,7 +125,7 @@ export function approvalText(a: Approval): string {
 
 const safeName = (s: string) => s.replace(/[^\w.\u4e00-\u9fff-]/g, "_").replace(/^\.+/, "_").slice(0, 80) || "file";
 // 别人的名字和话里冒充主人的标记去掉（主人说的话单独投、不包外部标记）
-const unOwner = (s: string) => s.replace(/[（(]\s*主人\s*[）)]/g, "");
+const unOwner = (s: string) => s.replace(/[\u200b-\u200f\u2060\ufeff]/g, "").replace(/[（(【\[]\s*主\s*人\s*[）)】\]]/g, "");
 
 export function createChannel(o: ChannelOptions) {
   const { home, out, name } = o;
@@ -138,11 +138,17 @@ export function createChannel(o: ChannelOptions) {
   const chains = new Map<string, Promise<unknown>>();
   const storeFile = join(o.data, "channels", `${name}.json`);
   const fresh = !existsSync(storeFile);
-  const store: { delivered: string[]; cards: Record<string, string> } = fresh ? { delivered: [], cards: {} } : JSON.parse(readFileSync(storeFile, "utf8"));
+  // cards：审批编号 → 卡（handle 空 = 还在发）
+  const store: { delivered: string[]; cards: Record<string, { handle: string; key: string; seq: number }> } = fresh ? { delivered: [], cards: {} } : JSON.parse(readFileSync(storeFile, "utf8"));
+  const sending = new Set<string>();
   const save = () => {
-    mkdirSync(join(o.data, "channels"), { recursive: true });
-    if (store.delivered.length > 500) store.delivered.splice(0, store.delivered.length - 500);
-    writeFileSync(storeFile, JSON.stringify(store));
+    try {
+      mkdirSync(join(o.data, "channels"), { recursive: true });
+      if (store.delivered.length > 500) store.delivered.splice(0, store.delivered.length - 500);
+      writeFileSync(storeFile, JSON.stringify(store));
+    } catch (err) {
+      log(`渠道记录没存上：${err instanceof Error ? err.message : err}`);
+    }
   };
 
   const serial = (k: string, job: () => Promise<unknown>) => {
@@ -161,11 +167,15 @@ export function createChannel(o: ChannelOptions) {
   async function saveFiles(key: ThreadKey, m: ChannelMessage): Promise<string[]> {
     const lines: string[] = [];
     for (const [i, f] of (m.files ?? []).entries()) {
-      const dir = join(threadWorkDir(join(o.data, "work"), key), "files");
+      const base = threadWorkDir(join(o.data, "work"), key);
+      const dir = join(base, "files");
       const dest = join(dir, `${safeName(m.messageId)}-${i}-${safeName(f.name)}`);
       try {
         mkdirSync(dir, { recursive: true });
-        await f.save(dest);
+        // files/ 在这条线能写的地方：被换成指向别处的链接时不写（否则附件能写到工作目录外面）
+        if (realpathSync(dir) !== join(realpathSync(base), "files")) throw new Error("附件目录不对");
+        // 同一条消息又推了一次：文件已经在了，不再下
+        if (!existsSync(dest)) await f.save(dest);
         lines.push(`[${f.kind} ${f.name}，已存到 ${dest}]`);
       } catch (err) {
         log(`附件没下载下来：${err instanceof Error ? err.message : err}`);
@@ -175,13 +185,15 @@ export function createChannel(o: ChannelOptions) {
     return lines;
   }
 
-  async function deliverTo(key: ThreadKey, m: ChannelMessage, text: string, opts: { owner: boolean }) {
+  async function deliverTo(key: ThreadKey, m: ChannelMessage, text: string, opts: { owner: boolean; withBacklog?: boolean }) {
     const files = await saveFiles(key, m);
     const body = [text, ...files].filter(Boolean).join("\n");
     if (!body) return;
     const msgId = msgIdOf(m);
     if (m.quote) await home.send(key, `被引用的消息：${m.quote.slice(0, 1000)}`, { source: "channel", external: true, msgId: `${msgId}#quote` });
-    const accepted = await home.send(key, body, opts.owner ? { source: "owner", msgId } : { source: "channel", external: true, msgId });
+    // 带着引用或前情时不插进正在跑的一轮（插进去的只有主人的话，引用会落到下一轮，回两遍），和它们一起排到下一轮
+    const mode = m.quote || opts.withBacklog ? ("followUp" as const) : undefined;
+    const accepted = await home.send(key, body, opts.owner ? { source: "owner", msgId, mode } : { source: "channel", external: true, msgId, mode });
     if (accepted && out.working) void out.working({ conversation: m.conversation, messageId: m.messageId }).catch(() => {});
   }
 
@@ -207,6 +219,7 @@ export function createChannel(o: ChannelOptions) {
         await out.reply(to, "我是私人助理，只服务我的主人。");
         return;
       }
+      // 访客线 <渠道>-dm-…，群线 <渠道>-g-…：两种 id 撞不上
       const key: ThreadKey = { persona: "main", thread: `${name}-dm-${m.sender}`, trust: { kind: "visitor", id: `${name}:${m.sender}` } };
       await deliverTo(key, m, `[${who}] ${unOwner(m.text)}`, { owner: false });
       return;
@@ -216,17 +229,18 @@ export function createChannel(o: ChannelOptions) {
     const persona = o.groups?.[m.conversation] ?? "main";
     if (requireMention && !m.mentioned) {
       const b = buffers.get(m.conversation) ?? [];
-      b.push(`[${who}${isOwner ? "（主人）" : ""}] ${isOwner ? m.text : unOwner(m.text)}`);
+      const files = (m.files ?? []).map((f) => `[${f.kind} ${f.name}]`).join(" "); // 没 @ 的不下载附件，只记有过
+      b.push(`[${who}${isOwner ? "（主人）" : ""}] ${isOwner ? m.text : unOwner(m.text)}${files ? " " + files : ""}`);
       if (b.length > BUFFER_LINES) b.shift();
       buffers.set(m.conversation, b);
       return;
     }
-    const key: ThreadKey = { persona, thread: `${name}-${m.conversation}`, trust: { kind: "group", id: `${name}:${m.conversation}` } };
+    const key: ThreadKey = { persona, thread: `${name}-g-${m.conversation}`, trust: { kind: "group", id: `${name}:${m.conversation}` } };
     const before = buffers.get(m.conversation) ?? [];
     buffers.delete(m.conversation);
     // 前情单独投一件（按外部内容），不和主人的话混在一起：压缩时主人原话只认 owner 来源
     if (before.length) await home.send(key, `群里之前的消息：\n${before.join("\n")}`, { source: "channel", external: true, msgId: `${msgIdOf(m)}#before` });
-    await deliverTo(key, m, isOwner ? `[${who}（主人）] ${m.text}` : `[${who}] ${unOwner(m.text)}`, { owner: isOwner });
+    await deliverTo(key, m, isOwner ? `[${who}（主人）] ${m.text}` : `[${who}] ${unOwner(m.text)}`, { owner: isOwner, withBacklog: before.length > 0 });
   }
 
   /** 主人私聊里回 y 3 / a 3 / n 3：批第 3 张卡。是的话返回 true（这句不再当成对 main 说的话）。 */
@@ -249,46 +263,55 @@ export function createChannel(o: ChannelOptions) {
 
   function sendApproval(a: Approval) {
     if (!push || !o.ownerId || store.cards[a.n] !== undefined) return;
-    store.cards[a.n] = "";
+    store.cards[a.n] = { handle: "", key: keyStr(a.key), seq: a.seq };
     save();
     const how = `回 y ${a.n}（这次允许）/ a ${a.n}（以后都允许）/ n ${a.n}（拒绝）`;
     void serial("approvals", async () => {
       const handle = out.approvalCard ? await out.approvalCard(a, how) : (await ownerAll(`需要你确认 #${a.n}\n${approvalText(a)}\n${how}`), undefined);
-      if (handle) {
-        store.cards[a.n] = handle;
+      if (!handle) return;
+      const c = store.cards[a.n];
+      if (c) {
+        c.handle = handle;
         save();
-      }
+      } else if (out.approvalDone) await out.approvalDone(handle, a, "已经处理过了"); // 卡还没发完就答了
     });
   }
 
   function approvalDone(n: number, result: string) {
-    const handle = store.cards[n];
-    if (handle === undefined) return;
+    const c = store.cards[n];
+    if (c === undefined) return;
     delete store.cards[n];
     save();
-    if (handle && out.approvalDone) void serial("approvals", () => out.approvalDone!(handle, { n }, result));
+    if (c.handle && out.approvalDone) void serial("approvals", () => out.approvalDone!(c.handle, { n }, result));
   }
 
   function deliver(t: TurnDone) {
-    if (store.delivered.includes(t.id)) return;
-    store.delivered.push(t.id);
-    save();
+    if (store.delivered.includes(t.id) || sending.has(t.id)) return;
+    // 发完才记「发过」：发到一半进程退了，重启后再发一次（宁可重一次，不丢）
+    const done = () => {
+      sending.delete(t.id);
+      store.delivered.push(t.id);
+      save();
+    };
     const text = t.text || STOP_TEXT[t.stop] || "";
-    if (!text) return;
+    sending.add(t.id);
     const ours = t.msgIds.filter((id) => id.startsWith(`${name}:`));
     const last = ours.at(-1);
     if (last) {
       const [, conversation, mid] = last.split(":");
       const to = { conversation: conversation!, messageId: mid!.replace(/#.*/, "") };
-      void serial(keyStr(t.key), () => replyAll(to, text));
+      void serial(keyStr(t.key), () => replyAll(to, text)).finally(done);
       return;
     }
-    // 主人私聊里，不是主人说话引起的一轮（定时任务、别的分身来信）：推到主人私聊。别的渠道来的消息由那个渠道回
-    const proactive = t.msgIds.length === 0 && t.sources.some((s) => s !== "owner");
+    // 主人私聊里，没人说话、是定时任务或别的分身来信引起的一轮：推到主人私聊。
+    // 有主人或渠道里的人说话的一轮由说话的那边回（终端、别的渠道），这里不推（定时任务和分身来信也带 msgId，不能按 msgId 判断）
+    const proactive = t.sources.length > 0 && t.sources.every((s) => s !== "owner" && s !== "channel");
     if (push && o.ownerId && t.key.trust.kind === "owner" && t.key.thread === "owner-dm" && proactive && t.text) {
       const prefix = t.key.persona === "main" ? "" : `**[${t.key.persona}]** `;
-      void serial(keyStr(t.key), () => ownerAll(prefix + t.text));
+      void serial(keyStr(t.key), () => ownerAll(prefix + t.text)).finally(done);
+      return;
     }
+    done();
   }
 
   function onHome(e: HomeEvent) {
@@ -298,9 +321,8 @@ export function createChannel(o: ChannelOptions) {
       if (push && o.ownerId) void serial("notices", () => ownerAll(`[提醒] ${e.text}`));
     } else if (e.type === "event" && e.event.type === "approval/answered") {
       const ev = e.event;
-      // Home 的 pending 已经去掉了这张；按编号找卡：存的卡里，不在 pending 里的就是答完的
-      const still = new Set(home.pending().map((a) => String(a.n)));
-      for (const n of Object.keys(store.cards)) if (!still.has(n)) approvalDone(Number(n), CHOICE_TEXT[ev.choice] ?? ev.choice);
+      const k = keyStr(e.key);
+      for (const [n, c] of Object.entries(store.cards)) if (c.key === k && c.seq === ev.requestSeq) approvalDone(Number(n), CHOICE_TEXT[ev.choice] ?? ev.choice);
     }
   }
 
@@ -319,7 +341,8 @@ export function createChannel(o: ChannelOptions) {
       const pending = home.pending();
       for (const a of pending) sendApproval(a);
       const still = new Set(pending.map((a) => String(a.n)));
-      for (const n of Object.keys(store.cards)) if (!still.has(n)) approvalDone(Number(n), "已经处理过了");
+      // 重启前发的卡已经不在等了（答完了，或续跑时重新问、换了新编号）
+      for (const n of Object.keys(store.cards)) if (!still.has(n)) approvalDone(Number(n), "这张已失效（还要确认的话会另发一张）");
     },
     async stop() {
       unsub?.();

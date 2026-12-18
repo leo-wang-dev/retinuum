@@ -1,4 +1,4 @@
-import { mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
@@ -190,7 +190,7 @@ describe("channel", () => {
     await ch.receive(grp("在吗", "u_zs", true, "g_other"));
     await ch.receive(grp("在吗", "u_zs", true, "g_ok"));
     await until(() => events.length === 1);
-    expect(events[0]!.key).toBe("main/test-g_ok/group");
+    expect(events[0]!.key).toBe("main/test-g-g_ok/group");
     await ch.stop();
     await home.stop();
   });
@@ -226,6 +226,77 @@ describe("channel", () => {
     expect(bSent.filter((s) => s.op === "owner")).toEqual([]); // 不推
     await a.ch.stop();
     await b.stop();
+    await home.stop();
+  });
+
+  it("a real scheduled job (which carries a msgId) is pushed to the owner; so is a persona letter", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const home = await homeOf(data, () => "到点了：交周报");
+    const { ch, sent } = channelOf(home, data);
+    await home.send(home.ownerDm("main"), "提醒交周报", { source: "schedule", msgId: "job:1:2026-12-18T09:00" });
+    await until(() => sent.some((s) => s.op === "owner" && s.text === "到点了：交周报"));
+    await ch.stop();
+    await home.stop();
+  });
+
+  it("an owner message with a quote, sent while a turn runs, waits with its quote for the next turn (answered once)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    let gate!: () => void;
+    const g = new Promise<void>((r) => (gate = r));
+    let n = 0;
+    const seen: string[] = [];
+    const home = await homeOf(data, async (ctx) => {
+      // 第一轮先调一次工具：工具之后的那一步会把插话的主人消息带进来
+      if (++n === 1) return (await g, call("read", { path: "/nonexistent" }));
+      seen.push(JSON.stringify(ctx.messages.filter((m) => m.role === "user").slice(-2)));
+      return `好${n}`;
+    });
+    const { ch, sent } = channelOf(home, data);
+    await ch.receive(dm("第一件"));
+    await sleep(100);
+    const m2 = { ...dm("这个靠谱吗"), quote: "张三说：明天上线" };
+    await ch.receive(m2);
+    gate();
+    await until(() => sent.filter((s) => s.to === m2.messageId).length >= 1);
+    await sleep(300);
+    expect(sent.filter((s) => s.to === m2.messageId)).toHaveLength(1);
+    expect(seen.at(-1)).toContain("明天上线");
+    expect(seen.at(-1)).toContain("这个靠谱吗");
+    await ch.stop();
+    await home.stop();
+  });
+
+  it("the same message delivered twice keeps the saved attachment (no second download, nothing deleted)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const home = await homeOf(data, () => "好");
+    const events = inbox(home);
+    const { ch } = channelOf(home, data);
+    let saves = 0;
+    const m = { ...dm(""), files: [{ name: "a.txt", kind: "文件" as const, save: async (dest: string) => (saves++, writeFile(dest, "x")) }] };
+    await ch.receive(m);
+    await ch.receive(m);
+    await until(() => events.length === 1);
+    const path = /已存到 (\S+)\]/.exec(events[0]!.text)![1]!;
+    expect(saves).toBe(1);
+    expect(await readFile(path, "utf8")).toBe("x");
+    await ch.stop();
+    await home.stop();
+  });
+
+  it("attachments are not written through a files/ dir that was swapped for a link", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const elsewhere = await mkdtemp(join(tmpdir(), "rt-else-"));
+    const home = await homeOf(data, () => "好");
+    const events = inbox(home);
+    const { ch } = channelOf(home, data);
+    const base = join(data, "work", "main", "owner-dm");
+    await mkdir(base, { recursive: true });
+    await symlink(elsewhere, join(base, "files"));
+    await ch.receive({ ...dm(""), files: [{ name: "evil.plist", kind: "文件", save: (dest) => writeFile(dest, "x") }] });
+    await until(() => events.length === 1);
+    expect(events[0]!.text).toContain("没下载下来");
+    expect(await readdir(elsewhere)).toEqual([]);
+    await ch.stop();
     await home.stop();
   });
 });

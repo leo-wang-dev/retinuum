@@ -105,7 +105,13 @@ export async function startHome(o: HomeOptions): Promise<Home> {
   await mkdir(o.data, { recursive: true });
   const listeners = new Set<(e: HomeEvent) => void>();
   const emit = (e: HomeEvent) => {
-    for (const fn of listeners) fn(e);
+    // 一个订阅者出错（比如渠道写盘失败）不能连累发事件的那条线
+    for (const fn of listeners)
+      try {
+        fn(e);
+      } catch (err) {
+        console.error(`事件订阅出错：${err instanceof Error ? err.message : err}`);
+      }
   };
   const notice = (text: string) => emit({ type: "notice", text });
 
@@ -134,7 +140,15 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     : "";
 
   const approvals: Approval[] = [];
-  const recent: TurnDone[] = [];
+  // 最近做完的轮存盘：网关重启后渠道照样能补发
+  const recentFile = join(o.data, "recent-turns.json");
+  const recent: TurnDone[] = (() => {
+    try {
+      return existsSync(recentFile) ? (JSON.parse(readFileSync(recentFile, "utf8")) as TurnDone[]) : [];
+    } catch {
+      return [];
+    }
+  })();
   // 审批编号存盘：重启后接着编，旧卡上的编号不会撞上新卡
   const counterFile = join(o.data, "approvals.json");
   let nextApproval = existsSync(counterFile) ? (JSON.parse(readFileSync(counterFile, "utf8")).next ?? 1) : 1;
@@ -188,7 +202,11 @@ export async function startHome(o: HomeOptions): Promise<Home> {
           const ev = e.event;
           if (ev.type === "approval/requested") {
             approvals.push({ n: nextApproval++, key, seq: ev.seq, name: ev.name, args: ev.args, reason: ev.reason });
-            writeFileSync(counterFile, JSON.stringify({ next: nextApproval }));
+            try {
+              writeFileSync(counterFile, JSON.stringify({ next: nextApproval }));
+            } catch (err) {
+              notice(`审批编号没存上：${err instanceof Error ? err.message : err}`);
+            }
           }
           const fresh = ev.type === "approval/requested" ? approvals.at(-1) : undefined;
           if (ev.type === "approval/answered") {
@@ -220,6 +238,11 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     };
     recent.push(turn);
     if (recent.length > 200) recent.shift();
+    try {
+      writeFileSync(recentFile, JSON.stringify(recent));
+    } catch {
+      // 存不上只影响重启后补发
+    }
     emit({ type: "turn-done", turn });
   }
 

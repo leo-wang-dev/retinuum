@@ -139,10 +139,14 @@ export function createFeishuApi(o: { appId: string; appSecret: string; domain?: 
           cb(n > maxBytes ? new Error(`附件太大（超过 ${maxBytes >> 20}MB）`) : null, chunk);
         },
       });
+      // wx：已有的文件（或链接）不覆盖；失败时只删自己建的
+      const file = createWriteStream(dest, { flags: "wx" });
+      let created = false;
+      file.on("open", () => (created = true));
       try {
-        await pipeline(Readable.fromWeb(r.body as any), limit, createWriteStream(dest, { flags: "wx" }));
+        await pipeline(Readable.fromWeb(r.body as any), limit, file);
       } catch (err) {
-        await rm(dest, { force: true });
+        if (created) await rm(dest, { force: true });
         throw err;
       }
     },
