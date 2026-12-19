@@ -13,6 +13,7 @@ import { readFile, rm, stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { rateLimitWait } from "@retinuum/channel";
 
 export interface DingTalkApi {
   /** 换一次令牌（启动时确认凭证对不对）。 */
@@ -40,6 +41,9 @@ export class DingTalkError extends Error {
 }
 
 const API = "https://api.dingtalk.com";
+/** 限流：新接口 HTTP 429 / QpsLimit…，sessionWebhook 的 410100（发太快）、130101（每分钟超 20 条）。被拒了、肯定没发出去，等一会再试。 */
+const isRateLimited = (status: number, code?: string | number) => status === 429 || /QpsLimit|Throttl/i.test(String(code ?? "")) || code === 410100 || code === 130101;
+const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
 const DOWNLOAD_HOSTS = ["lippi-space-zjk.oss-cn-zhangjiakou.aliyuncs.com"];
 const isDingTalkHost = (h: string) => h === "dingtalk.com" || h.endsWith(".dingtalk.com");
 
@@ -59,7 +63,7 @@ export function trustedWebhook(v: unknown): string | undefined {
 const titleOf = (text: string) => text.split("\n").find((l) => l.trim())?.replace(/[#*>`_~\[\]()!|-]/g, "").trim().slice(0, 30) || "消息";
 const markdown = (text: string) => ({ title: titleOf(text), text });
 
-export function createDingTalkApi(o: { clientId: string; clientSecret: string; robotCode: string; fetch?: typeof fetch; timeoutMs?: number }): DingTalkApi {
+export function createDingTalkApi(o: { clientId: string; clientSecret: string; robotCode: string; fetch?: typeof fetch; timeoutMs?: number; retryBaseMs?: number }): DingTalkApi {
   const f = o.fetch ?? fetch;
   const timeout = () => AbortSignal.timeout(o.timeoutMs ?? 20_000);
   let token: { value: string; until: number } | undefined;
@@ -73,10 +77,19 @@ export function createDingTalkApi(o: { clientId: string; clientSecret: string; r
     return token.value;
   }
 
-  async function call(path: string, body: unknown, retried = false): Promise<any> {
+  /** 被限流了：等一会（有 Retry-After 照它），返回 true 再试；试够了抛普通错误（不换路重发，这一轮算没发出去）。 */
+  async function waitRateLimit(what: string, tries: number, r: Response, code?: string | number): Promise<true> {
+    const wait = rateLimitWait(tries, r.headers.get("retry-after"), o.retryBaseMs);
+    if (wait === undefined) throw new Error(`钉钉 ${what} 一直被限流：${code ?? r.status}`);
+    await sleep(wait);
+    return true;
+  }
+
+  async function call(path: string, body: unknown, retried = false, tries = 0): Promise<any> {
     const r = await f(API + path, { method: "POST", headers: { "content-type": "application/json", "x-acs-dingtalk-access-token": await accessToken(retried) }, body: JSON.stringify(body), signal: timeout() });
-    if (r.status === 401 && !retried) return call(path, body, true);
+    if (r.status === 401 && !retried) return call(path, body, true, tries);
     const j = (await r.json().catch(() => undefined)) as { code?: string; message?: string } | undefined;
+    if (isRateLimited(r.status, j?.code) && (await waitRateLimit(path, tries, r, j?.code))) return call(path, body, retried, tries + 1);
     // 4xx 带错误码：钉钉明确拒绝。5xx、读不出：不知道发没发出去
     if (r.status >= 400 && r.status < 500 && j?.code) throw new DingTalkError(`钉钉 ${path} 出错：${j.code} ${j.message ?? ""}`, j.code);
     if (!r.ok || !j) throw new Error(`钉钉 ${path}：HTTP ${r.status}，结果读不出来`);
@@ -128,10 +141,14 @@ export function createDingTalkApi(o: { clientId: string; clientSecret: string; r
       await accessToken(true);
     },
     async replyWebhook(url, text, atUserIds = []) {
-      const r = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ msgtype: "markdown", markdown: markdown(text), at: { atUserIds, isAtAll: false } }), signal: timeout() });
-      const j = (await r.json().catch(() => undefined)) as { errcode?: number; errmsg?: string } | undefined;
-      if (!j || typeof j.errcode !== "number") throw new Error(`钉钉 sessionWebhook：HTTP ${r.status}，结果读不出来`);
-      if (j.errcode !== 0) throw new DingTalkError(`钉钉 sessionWebhook 出错：${j.errcode} ${j.errmsg ?? ""}`, String(j.errcode));
+      for (let tries = 0; ; tries++) {
+        const r = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ msgtype: "markdown", markdown: markdown(text), at: { atUserIds, isAtAll: false } }), signal: timeout() });
+        const j = (await r.json().catch(() => undefined)) as { errcode?: number; errmsg?: string } | undefined;
+        if (isRateLimited(r.status, j?.errcode) && (await waitRateLimit("sessionWebhook", tries, r, j?.errcode))) continue;
+        if (!j || typeof j.errcode !== "number") throw new Error(`钉钉 sessionWebhook：HTTP ${r.status}，结果读不出来`);
+        if (j.errcode !== 0) throw new DingTalkError(`钉钉 sessionWebhook 出错：${j.errcode} ${j.errmsg ?? ""}`, String(j.errcode));
+        return;
+      }
     },
     async sendToGroup(openConversationId, text, atUserIds = []) {
       await robotSend("/v1.0/robot/groupMessages/send", { openConversationId }, text, atUserIds.length ? { at: { atUserIds } } : {});

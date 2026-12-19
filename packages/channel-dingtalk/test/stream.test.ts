@@ -77,6 +77,18 @@ describe("dingtalk stream", () => {
     s.stop();
   });
 
+  it("onMessage is called (and gets to store the message) before the ack goes out", async () => {
+    const r = rig();
+    let acksBefore = -1;
+    const s = startStream({ clientId: "a", clientSecret: "b", fetch: r.f, socket: r.socket, onMessage: () => void (acksBefore = r.sockets[0]!.sent.length) });
+    await until(() => r.sockets.length === 1);
+    const ws = r.sockets[0]!;
+    ws.frame(robotFrame("m1", { msgId: "msg1", msgtype: "text" }));
+    await until(() => ws.sent.length === 1);
+    expect(acksBefore).toBe(0);
+    s.stop();
+  });
+
   it("answers the server's ping, acks other events, and reconnects when told to disconnect", async () => {
     const r = rig();
     const s = startStream({ clientId: "a", clientSecret: "b", fetch: r.f, socket: r.socket, onMessage: () => {}, backoffMs: 5 });

@@ -327,4 +327,46 @@ describe("chunks", () => {
     expect(parts[0]!.endsWith("a")).toBe(true);
     expect(parts.join("")).toBe(emoji);
   });
+
+  it("a message received while the gateway drops is on disk before the SDK acks it, and is handed over after the restart (once, even if it had got through)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-feishu-"));
+    const home = await startHome({ data, llm: llmOf(() => "收到"), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 0 } });
+    const received: string[] = [];
+    home.subscribe((e) => e.type === "event" && e.event.type === "inbox/received" && received.push(e.event.text));
+    const { api, sent } = fakeApi();
+    // 网关断了：交接失败（a），交上去了但还没来得及记（b）
+    let mode: "down" | "lost-ack" | "up" = "down";
+    const flaky = new Proxy(home, {
+      get(t, k) {
+        if (k !== "send") return Reflect.get(t, k);
+        return async (...args: Parameters<typeof home.send>) => {
+          if (mode === "down") throw new Error("和网关断开了");
+          const r = await t.send(...args);
+          if (mode === "lost-ack") throw new Error("和网关断开了");
+          return r;
+        };
+      },
+    });
+    const mk = (h: typeof home) => createFeishuConnector({ home: h, data, api, appId: "cli_app", botOpenId: BOT, ownerOpenId: OWNER });
+    const a = mk(flaky);
+    a.start();
+    const e1 = ev({ from: OWNER, text: "第一条" });
+    const p1 = expect(a.onMessage(e1)).rejects.toThrow("断开"); // SDK 在 handler 返回后就回执：这时必须已经落盘
+    expect(await readFile(join(data, "channels", "feishu-inbound.json"), "utf8")).toContain(e1.message.message_id);
+    await p1;
+    mode = "lost-ack";
+    const e2 = ev({ from: OWNER, text: "第二条" });
+    await expect(a.onMessage(e2)).rejects.toThrow("断开");
+    await until(() => received.includes("第二条"));
+    await a.stop();
+    const b = mk(home); // 渠道重启
+    await b.start();
+    await until(() => received.includes("第一条"));
+    await until(() => sent.length >= 2);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(received.filter((t) => t === "第二条")).toHaveLength(1);
+    expect(received.filter((t) => t === "第一条")).toHaveLength(1);
+    await b.stop();
+    await home.stop();
+  }, 20000);
 });
