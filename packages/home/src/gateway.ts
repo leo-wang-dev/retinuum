@@ -4,15 +4,18 @@
  * - 客户端第一帧 {type:"hello", token}；口令不对就断开。
  * - 之后发 {id, type:"send"|"answer"|"abort"|"new-persona", …}，每条回一个 {type:"reply", id, ok, …}。
  * - 服务端推 {type:"ready", …}（连上时：分身、在等的审批）和 {type:"home", event}（Home 的每个事件）。
- * 拿到口令的就是主人这边的程序（终端、主人自己的渠道连接器），可以替任何线投消息：默认只听本机。
+ * 令牌分角色（clients.ts）：owner 能做一切；adapter 只能碰自己前缀下的线、只收那几条线的事件；node 是设备。
+ * HTTP 和 WebSocket 同一个端口（Tailscale Serve 只代理一个端口；控制台同源不用 CORS），HTTP 路由由调用方给。默认只听本机。
  */
-import { timingSafeEqual } from "node:crypto";
-import type { ThreadKey } from "@retinuum/core";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { HarnessEvent, ThreadKey } from "@retinuum/core";
 import type { SendOptions } from "@retinuum/loop";
 import type { Persona } from "@retinuum/persona";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { gatewayToken } from "./boot.ts";
+import { openClients, type ClientRecord, type ClientRole, type Clients } from "./clients.ts";
 import { keepTurn, type AnswerResult, type Approval, type Home, type HomeEvent, type TurnDone } from "./index.ts";
 
 export type ClientMsg =
@@ -20,32 +23,134 @@ export type ClientMsg =
   | { id: number; type: "send"; key: ThreadKey; text: string; opts?: SendOptions }
   | { id: number; type: "answer"; key: ThreadKey; seq: number; choice: "once" | "always" | "deny" }
   | { id: number; type: "abort"; key: ThreadKey }
-  | { id: number; type: "new-persona"; persona: string; instructions: string };
+  | { id: number; type: "new-persona"; persona: string; instructions: string }
+  /** 主人才能读：有哪些线、某条线的日志（控制台用）。 */
+  | { id: number; type: "threads" }
+  | { id: number; type: "history"; persona: string; thread: string; before?: number; limit?: number };
 
 export type ServerMsg =
-  | { type: "ready"; owner: ThreadKey["trust"]; personas: Persona[]; pending: Approval[]; recent: TurnDone[]; memory: boolean; sandbox: boolean; data?: string }
+  | { type: "ready"; protocol: number; role: ClientRole; owner: ThreadKey["trust"]; personas: Persona[]; pending: Approval[]; recent: TurnDone[]; memory: boolean; sandbox: boolean; data?: string }
   | { type: "home"; event: HomeEvent }
   /** 每条回复都带上最新的分身列表：分身随时可能被模型写出来，客户端据此更新。 */
   | { type: "reply"; id: number; ok: true; value?: unknown; personas: Persona[] }
   | { type: "reply"; id: number; ok: false; error: string; personas: Persona[] };
 
+/** 协议版本：改了消息格式就加一，客户端（控制台的缓存）对不上时提示刷新。 */
+export const PROTOCOL = 2;
+
 const isKey = (k: unknown): k is ThreadKey => {
   const x = k as ThreadKey;
   return !!x && typeof x.persona === "string" && typeof x.thread === "string" && !!x.trust && typeof x.trust.kind === "string" && typeof x.trust.id === "string";
 };
-// 按字节比：字符数一样、字节数不一样（非 ASCII）时 timingSafeEqual 会抛错（12-19 整体审查：一个连接就能把网关打崩）
-const sameToken = (a: string, b: string) => {
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
-};
+const ID = /^[\w.@-]{1,128}$/;
 /** 客户端落后太多（不读、被挂起）：先不给它发流式片段，再多就断开它，网关的内存不跟着涨。 */
 const SKIP_DELTAS_BYTES = 1 << 20;
 const DROP_CLIENT_BYTES = 32 << 20;
 
-export async function serveGateway(home: Home, o: { token: string; port?: number; host?: string }): Promise<{ port: number; close(): Promise<void> }> {
-  const wss = new WebSocketServer({ host: o.host ?? "127.0.0.1", port: o.port ?? 0, maxPayload: 1 << 20 });
-  await new Promise<void>((ok, fail) => wss.once("listening", ok).once("error", fail));
+/** HTTP 路由（同一个端口）：处理了返回 true。 */
+export type Route = (ctx: HttpCtx) => Promise<boolean> | boolean;
+export interface HttpCtx {
+  req: IncomingMessage;
+  res: ServerResponse;
+  url: URL;
+  home: Home;
+  /** Authorization: Bearer <令牌> 对应的客户端；不对时记一次失败（限流）。 */
+  auth(): ClientRecord | undefined;
+  /** 读请求体，超过 limit 字节就抛错（并回 413）。 */
+  body(limit?: number): Promise<Buffer>;
+  json(code: number, value: unknown, headers?: Record<string, string>): void;
+}
+
+/**
+ * 认证失败限流：同一个来源 60 秒内错 20 次，之后 60 秒都拒绝（429）。本机来的也算：
+ * 经过 Tailscale Serve 之类的代理，所有请求看起来都是 127.0.0.1。
+ */
+function failGate() {
+  const fails = new Map<string, { n: number; since: number }>();
+  return {
+    blocked(ip: string) {
+      const f = fails.get(ip);
+      if (!f) return false;
+      if (Date.now() - f.since > 60_000) return void fails.delete(ip), false;
+      return f.n >= 20;
+    },
+    fail(ip: string) {
+      const f = fails.get(ip);
+      if (!f || Date.now() - f.since > 60_000) fails.set(ip, { n: 1, since: Date.now() });
+      else f.n++;
+      if (fails.size > 10_000) fails.clear();
+    },
+  };
+}
+
+/** adapter 收得到的事件：只有自己那几条线的；审批只给一句「在等主人批」，不带参数。 */
+function forAdapter(e: HomeEvent, mine: (k: ThreadKey) => boolean): HomeEvent | undefined {
+  if (e.type === "turn-done") return mine(e.turn.key) ? e : undefined;
+  if (e.type === "approval") return mine(e.approval.key) ? { type: "notice", text: `这一步在等主人批（#${e.approval.n}）` } : undefined;
+  if (e.type === "event") return mine(e.key) && !e.event.type.startsWith("approval/") ? e : undefined;
+  if (e.type === "delta" || e.type === "resuming") return mine(e.key) ? e : undefined;
+  return undefined; // notice：全家的提醒，可能带别处的事
+}
+
+export async function serveGateway(
+  home: Home,
+  o: { token: string; port?: number; host?: string; clients?: Clients; routes?: Route[] },
+): Promise<{ port: number; close(): Promise<void> }> {
+  const clients = o.clients ?? openClients(home.dataDir ?? "", o.token);
+  const gate = failGate();
+  const ipOf = (req: IncomingMessage) => req.socket.remoteAddress ?? "?";
+
+  const server = createServer((req, res) => void route(req, res).catch(() => !res.headersSent && (res.writeHead(500).end(), undefined)));
+  const route = async (req: IncomingMessage, res: ServerResponse) => {
+    const url = new URL(req.url ?? "/", "http://gateway");
+    const ip = ipOf(req);
+    const json = (code: number, value: unknown, headers: Record<string, string> = {}) => {
+      res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers }).end(JSON.stringify(value));
+    };
+    const ctx: HttpCtx = {
+      req,
+      res,
+      url,
+      home,
+      json,
+      auth() {
+        const m = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "");
+        const c = m && !gate.blocked(ip) ? clients.check(m[1]!) : undefined;
+        if (!c) gate.fail(ip);
+        return c;
+      },
+      async body(limit = 1 << 20) {
+        const chunks: Buffer[] = [];
+        let n = 0;
+        const timer = setTimeout(() => req.destroy(), 30_000);
+        try {
+          for await (const c of req as AsyncIterable<Buffer>) {
+            n += c.length;
+            if (n > limit) {
+              json(413, { error: "请求体太大" });
+              req.destroy();
+              throw new Error("too large");
+            }
+            chunks.push(c);
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+        return Buffer.concat(chunks);
+      },
+    };
+    if (gate.blocked(ip)) return json(429, { error: "认证失败太多次，过一分钟再试" }, { "retry-after": "60" });
+    for (const r of o.routes ?? []) if (await r(ctx)) return;
+    json(404, { error: "没有这个地址" });
+  };
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20 });
+  server.on("upgrade", (req, socket, head) => {
+    if (gate.blocked(ipOf(req))) return socket.destroy();
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+  });
+  await new Promise<void>((ok, fail) => server.once("error", fail).listen(o.port ?? 0, o.host ?? "127.0.0.1", () => ok()));
+
   const send = (ws: WsSocket, m: ServerMsg) => {
     if (ws.readyState !== ws.OPEN) return;
     if (ws.bufferedAmount > DROP_CLIENT_BYTES) return ws.terminate();
@@ -54,6 +159,7 @@ export async function serveGateway(home: Home, o: { token: string; port?: number
   };
   // 心跳：30 秒没回 pong 的连接（对面死了、网络半开）断掉
   const alive = new WeakMap<WsSocket, boolean>();
+  const who = new Map<WsSocket, ClientRecord>();
   const beat = setInterval(() => {
     for (const c of wss.clients) {
       if (alive.get(c) === false) {
@@ -65,18 +171,28 @@ export async function serveGateway(home: Home, o: { token: string; port?: number
     }
   }, 30_000);
   beat.unref();
+  // 吊销（命令行改 clients.json）后，这把令牌正连着的立刻断开
+  const sweep = setInterval(() => {
+    if (!clients.reload()) return;
+    for (const [ws, c] of who) if (c.name !== "owner" && !clients.list().some((r) => r.name === c.name && r.hash === c.hash)) ws.close(4003, "revoked");
+  }, 2000);
+  sweep.unref();
 
-  wss.on("connection", (ws) => {
+  wss.on("connection", (ws: WsSocket, req: IncomingMessage) => {
     let unsub: (() => void) | undefined;
+    let client: ClientRecord | undefined;
     alive.set(ws, true);
     ws.on("pong", () => alive.set(ws, true));
     // 连上来 5 秒内不报口令就断
     const timer = setTimeout(() => ws.close(4001, "hello timeout"), 5000);
     ws.on("close", () => {
       clearTimeout(timer);
+      who.delete(ws);
       unsub?.();
     });
     ws.on("message", (raw) => void handle(raw).catch(() => ws.close(4000, "bad message"))); // 处理里任何错都只断这一个连接，不打崩网关
+    const prefixOf = () => client?.scope?.threadPrefix ?? "";
+    const mine = (k: ThreadKey) => k.thread.startsWith(prefixOf());
     const handle = async (raw: unknown) => {
       let m: ClientMsg;
       try {
@@ -85,46 +201,136 @@ export async function serveGateway(home: Home, o: { token: string; port?: number
         return ws.close(4000, "bad json");
       }
       if (!m || typeof m !== "object") return ws.close(4000, "bad message");
-      if (!unsub) {
-        if (m.type !== "hello" || typeof m.token !== "string" || !sameToken(m.token, o.token)) return ws.close(4003, "bad token");
+      if (!client) {
+        const c = m.type === "hello" && !gate.blocked(ipOf(req)) ? clients.check(m.token) : undefined;
+        if (!c) {
+          gate.fail(ipOf(req));
+          return ws.close(4003, "bad token");
+        }
+        client = c;
+        who.set(ws, c);
         clearTimeout(timer);
-        unsub = home.subscribe((event) => send(ws, { type: "home", event }));
-        send(ws, { type: "ready", owner: home.ownerDm("main").trust, personas: home.personas(), pending: home.pending(), recent: home.recentTurns(), data: home.dataDir, memory: home.memory, sandbox: home.sandbox });
+        const owner = c.role === "owner";
+        unsub = home.subscribe((event) => {
+          const e = owner ? event : c.role === "adapter" ? forAdapter(event, mine) : undefined;
+          if (e) send(ws, { type: "home", event: e });
+        });
+        send(ws, {
+          type: "ready",
+          protocol: PROTOCOL,
+          role: c.role,
+          owner: home.ownerDm("main").trust,
+          personas: home.personas(),
+          pending: owner ? home.pending() : [],
+          recent: owner ? home.recentTurns() : c.role === "adapter" ? home.recentTurns().filter((t) => mine(t.key)) : [],
+          ...(owner ? { data: home.dataDir } : {}),
+          memory: home.memory,
+          sandbox: home.sandbox,
+        });
         return;
       }
       if (m.type === "hello" || typeof m.id !== "number") return;
       const reply = (r: { ok: true; value?: unknown } | { ok: false; error: string }) => send(ws, { type: "reply", id: m.id, ...r, personas: home.personas() } as ServerMsg);
       try {
-        if (m.type === "send") {
-          if (!isKey(m.key) || typeof m.text !== "string") throw new Error("send 要 key 和 text");
-          reply({ ok: true, value: await home.send(m.key, m.text, m.opts) });
-        } else if (m.type === "answer") {
-          if (!isKey(m.key) || typeof m.seq !== "number" || !["once", "always", "deny"].includes(m.choice)) throw new Error("answer 要 key、seq、choice");
-          reply({ ok: true, value: await home.answerAsync(m.key, m.seq, m.choice) });
-        } else if (m.type === "abort") {
-          if (!isKey(m.key)) throw new Error("abort 要 key");
-          await home.abort(m.key);
-          reply({ ok: true });
-        } else if (m.type === "new-persona") {
-          if (typeof m.persona !== "string" || typeof m.instructions !== "string") throw new Error("new-persona 要 persona 和 instructions");
-          await home.newPersona(m.persona, m.instructions);
-          reply({ ok: true });
-        } else throw new Error(`不认识的 type ${(m as { type: string }).type}`);
+        if (client.role === "owner") reply({ ok: true, value: await ownerCall(m) });
+        else if (client.role === "adapter") reply({ ok: true, value: await adapterCall(client, m) });
+        else throw new Error("设备节点不能发这个");
       } catch (err) {
         reply({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     };
   });
 
+  const ownerCall = async (m: Exclude<ClientMsg, { type: "hello" }>): Promise<unknown> => {
+    if (m.type === "send") {
+      if (!isKey(m.key) || typeof m.text !== "string") throw new Error("send 要 key 和 text");
+      return home.send(m.key, m.text, m.opts);
+    }
+    if (m.type === "answer") {
+      if (!isKey(m.key) || typeof m.seq !== "number" || !["once", "always", "deny"].includes(m.choice)) throw new Error("answer 要 key、seq、choice");
+      return home.answerAsync(m.key, m.seq, m.choice);
+    }
+    if (m.type === "abort") {
+      if (!isKey(m.key)) throw new Error("abort 要 key");
+      return void (await home.abort(m.key));
+    }
+    if (m.type === "new-persona") {
+      if (typeof m.persona !== "string" || typeof m.instructions !== "string") throw new Error("new-persona 要 persona 和 instructions");
+      return void (await home.newPersona(m.persona, m.instructions));
+    }
+    if (m.type === "threads") return listThreads(home.dataDir);
+    if (m.type === "history") {
+      if (!ID.test(m.persona) || !ID.test(m.thread)) throw new Error("history 要 persona 和 thread");
+      return readHistory(home.dataDir, m.persona, m.thread, m.before, m.limit);
+    }
+    throw new Error(`不认识的 type ${(m as { type: string }).type}`);
+  };
+
+  /** adapter：只能往自己前缀下的线投消息、叫停这些线；trust、来源、沾染由网关按它的范围定，不信它送来的。 */
+  const adapterCall = async (c: ClientRecord, m: Exclude<ClientMsg, { type: "hello" }>): Promise<unknown> => {
+    const scope = c.scope!;
+    const keyOf = (k: unknown): ThreadKey => {
+      const x = k as Partial<ThreadKey> | undefined;
+      if (!x || typeof x.persona !== "string" || typeof x.thread !== "string" || !ID.test(x.thread) || !x.thread.startsWith(scope.threadPrefix)) throw new Error(`只能用 ${scope.threadPrefix} 开头的线`);
+      if (!home.personas().some((p) => p.id === x.persona)) throw new Error(`没有分身 ${x.persona}`);
+      const trust = scope.trust === "owner" ? home.ownerDm(x.persona).trust : { kind: "visitor" as const, id: `${c.name}:${x.thread.slice(scope.threadPrefix.length)}` };
+      return { persona: x.persona, thread: x.thread, trust };
+    };
+    if (m.type === "send") {
+      if (typeof m.text !== "string") throw new Error("send 要 text");
+      const key = keyOf(m.key);
+      const msgId = typeof m.opts?.msgId === "string" ? `${c.name}:${m.opts.msgId}` : undefined;
+      const asOwner = scope.trust === "owner" && scope.asOwner;
+      return home.send(key, m.text, { source: asOwner ? "owner" : scope.trust === "owner" ? "event" : "channel", external: !asOwner, mode: "followUp", ...(msgId ? { msgId } : {}) });
+    }
+    if (m.type === "abort") return void (await home.abort(keyOf(m.key)));
+    throw new Error(`${c.role} 不能 ${m.type}`);
+  };
+
   return {
-    port: (wss.address() as { port: number }).port,
+    port: (server.address() as { port: number }).port,
     close: () =>
       new Promise<void>((ok) => {
         clearInterval(beat);
+        clearInterval(sweep);
         for (const c of wss.clients) c.terminate();
-        wss.close(() => ok());
+        wss.close();
+        server.closeAllConnections();
+        server.close(() => ok());
       }),
   };
+}
+
+/** 有哪些线：data/threads/<分身>/<线>.jsonl，按最近改动排。 */
+export function listThreads(data: string | undefined): { persona: string; thread: string; updated: string }[] {
+  if (!data) return [];
+  const root = join(data, "threads");
+  const out: { persona: string; thread: string; updated: string; t: number }[] = [];
+  for (const persona of existsSync(root) ? readdirSync(root) : [])
+    for (const f of readdirSync(join(root, persona), { withFileTypes: true }))
+      if (f.isFile() && f.name.endsWith(".jsonl")) {
+        const t = statSync(join(root, persona, f.name)).mtimeMs;
+        out.push({ persona, thread: f.name.slice(0, -6), updated: new Date(t).toISOString(), t });
+      }
+  return out.sort((a, b) => b.t - a.t).map(({ t: _t, ...r }) => r);
+}
+
+/** 一条线的日志（只读）：seq 小于 before 的最后 limit 条（最多 500）。 */
+export function readHistory(data: string | undefined, persona: string, thread: string, before?: number, limit = 200): HarnessEvent[] {
+  if (!data) return [];
+  const file = join(data, "threads", persona, `${thread}.jsonl`);
+  if (!existsSync(file)) return [];
+  const events: HarnessEvent[] = [];
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    if (!line) continue;
+    try {
+      const e = JSON.parse(line) as HarnessEvent;
+      if (before === undefined || e.seq < before) events.push(e);
+    } catch {
+      // 写到一半的最后一行
+    }
+  }
+  return events.slice(-Math.min(Math.max(1, limit), 500));
 }
 
 /** 客户端：连上网关，拿到一个和本地 Home 一样用的对象（stop 只断开连接，不停网关）。 */
