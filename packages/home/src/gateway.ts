@@ -11,7 +11,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { HarnessEvent, ThreadKey } from "@retinuum/core";
 import type { SendOptions } from "@retinuum/loop";
-import type { Persona } from "@retinuum/persona";
+import { personaTemplates, type Persona } from "@retinuum/persona";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { join, resolve } from "node:path";
 import { gatewayToken } from "./boot.ts";
@@ -27,7 +27,11 @@ export type ClientMsg =
   /** 主人才能读：有哪些线、某条线的日志（控制台用）。 */
   | { id: number; type: "threads" }
   | { id: number; type: "status" }
-  | { id: number; type: "history"; persona: string; thread: string; before?: number; limit?: number };
+  | { id: number; type: "history"; persona: string; thread: string; before?: number; limit?: number }
+  /** 主人才能读写：分身的工具白名单和每天预算（set 不给就只读）。 */
+  | { id: number; type: "persona-config"; persona: string; set?: { tools?: string[] | null; dailyUsd?: number | null } }
+  /** 分身模板（控制台「新建分身」选一个，填进做法）。 */
+  | { id: number; type: "persona-templates" };
 
 export type ServerMsg =
   /** client：令牌的名字（网关给 adapter 的 msgId 加的前缀就是它）；scope：adapter 的范围（桥据此知道自己的线前缀）。 */
@@ -271,6 +275,12 @@ export async function serveGateway(
     if (m.type === "history") {
       if (!ID.test(m.persona) || !ID.test(m.thread)) throw new Error("history 要 persona 和 thread");
       return readHistory(home.dataDir, m.persona, m.thread, m.before, m.limit);
+    }
+    if (m.type === "persona-templates") return personaTemplates();
+    if (m.type === "persona-config") {
+      if (!home.personaConfig) throw new Error("这个网关不支持分身设置");
+      if (typeof m.persona !== "string" || (m.set !== undefined && (typeof m.set !== "object" || m.set === null))) throw new Error("persona-config 要 persona（和可选的 set）");
+      return home.personaConfig(m.persona, m.set && { tools: m.set.tools, dailyUsd: m.set.dailyUsd });
     }
     throw new Error(`不认识的 type ${(m as { type: string }).type}`);
   };

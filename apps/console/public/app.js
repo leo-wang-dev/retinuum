@@ -145,10 +145,46 @@ function Threads({ gw, open }) {
   </table>`;
 }
 
+/** 一个分身的设置：工具白名单（空 = 不限）、每天预算（空 = 只受一家子的上限）。只有主人能改。 */
+function PersonaConfig({ gw, id }) {
+  const [c, setC] = useState();
+  const [tools, setTools] = useState("");
+  const [usd, setUsd] = useState("");
+  const [msg, setMsg] = useState("");
+  const show = (x) => (setC(x), setTools((x.tools ?? []).join(", ")), setUsd(x.dailyUsd ?? ""));
+  useEffect(() => void gw.call({ type: "persona-config", persona: id }).then(show, (e) => setMsg(e.message)), [id]);
+  const save = async (e) => {
+    e.preventDefault();
+    const list = tools.split(/[,，\s]+/).filter(Boolean);
+    try {
+      show(await gw.call({ type: "persona-config", persona: id, set: { tools: list.length ? list : null, dailyUsd: usd === "" ? null : Number(usd) } }));
+      setMsg("存好了（放宽的工具要重启网关才出现在它的工具清单里）");
+    } catch (x) {
+      setMsg(x.message);
+    }
+  };
+  if (!c) return html`<p class="mute">${msg}</p>`;
+  return html`<form onSubmit=${save} style="display:grid;gap:6px">
+    <span class="mute">今天花了 $${c.todayUsd.toFixed(3)}</span>
+    <input value=${tools} onInput=${(e) => setTools(e.target.value)} placeholder="能用的工具（空 = 不限），如 group:fs, web_fetch, routine" />
+    <input value=${usd} onInput=${(e) => setUsd(e.target.value)} inputmode="decimal" placeholder="每天预算 $（空 = 只受一家子的上限）" />
+    <div class="row"><button>存设置</button><span class="mute">${msg}</span></div>
+  </form>`;
+}
+
 function Personas({ gw, personas }) {
   const [id, setId] = useState("");
   const [ins, setIns] = useState("");
   const [msg, setMsg] = useState("");
+  const [templates, setTemplates] = useState([]);
+  const [open, setOpen] = useState("");
+  useEffect(() => void gw.call({ type: "persona-templates" }).then(setTemplates, () => {}), []);
+  const pick = (tid) => {
+    const t = templates.find((x) => x.id === tid);
+    if (!t) return;
+    setIns(t.text);
+    if (!id) setId(t.id);
+  };
   const create = async (e) => {
     e.preventDefault();
     try {
@@ -159,11 +195,22 @@ function Personas({ gw, personas }) {
     }
   };
   return html`<div>
-    ${personas.map((p) => html`<div class="card" style="background:none" key=${p.id}><b>${p.id}</b><p class="mute" style="white-space:pre-wrap">${short(p.instructions ?? "", 600)}</p></div>`)}
+    ${personas.map(
+      (p) => html`<div class="card" style="background:none" key=${p.id}>
+        <div class="row"><b>${p.id}</b><button onClick=${() => setOpen(open === p.id ? "" : p.id)}>${open === p.id ? "收起" : "工具和预算"}</button></div>
+        <p class="mute" style="white-space:pre-wrap">${short(p.instructions ?? "", 600)}</p>
+        ${open === p.id && html`<${PersonaConfig} gw=${gw} id=${p.id} />`}
+      </div>`,
+    )}
     <form onSubmit=${create} style="display:grid;gap:8px;margin-top:16px">
       <b>新建分身</b>
+      ${templates.length > 0 &&
+      html`<select onChange=${(e) => pick(e.target.value)}>
+        <option value="">从模板开始（可不选）</option>
+        ${templates.map((t) => html`<option value=${t.id}>${t.title}</option>`)}
+      </select>`}
       <input value=${id} onInput=${(e) => setId(e.target.value)} placeholder="名字（字母开头）" />
-      <textarea style="height:120px" value=${ins} onInput=${(e) => setIns(e.target.value)} placeholder="它是谁、管什么"></textarea>
+      <textarea style="height:160px" value=${ins} onInput=${(e) => setIns(e.target.value)} placeholder="它是谁、管什么"></textarea>
       <div class="row"><button class="primary">建</button><span class="mute">${msg}</span></div>
     </form>
   </div>`;
