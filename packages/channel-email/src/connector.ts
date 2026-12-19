@@ -1,0 +1,279 @@
+/**
+ * 邮箱渠道：助理自己的邮箱，主人（和名单里的人）写信给它、它回信。收件箱的信 → 公共渠道（@retinuum/channel），
+ * 公共渠道要发的 → SMTP。往哪条线、回复给谁、推送、审批都在公共渠道里；这里管收信、认主人、回信接上原邮件串。
+ *
+ * - 一个通信人 = 一个会话：主人的信进 main 和主人的私聊，名单里的人各自一条访客线。邮件串（In-Reply-To/References）
+ *   只用来让回信在对方邮箱里接在原信下面。
+ * - 主人：发件地址是主人、且本机验 DKIM 通过（见 auth.ts）。没过的不处理，给主人真实邮箱发一封提醒（每小时最多一封）。
+ * - 陌生人：不回、不进任何线（回信会把助理变成垃圾邮件反射器，From 是伪造的话还会砸到无辜的人）。
+ * - 自动发的信（自动回复、退信、群发）不回，助理发的信也标 Auto-Submitted，免得和别的自动程序互相回。
+ * - 收信：记住处理到哪个 UID（存盘），每轮只取比它新的；第一次开不处理邮箱里原有的信。
+ */
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
+import { dkimOwnerPass, dkimRetryable, verifyDkim, type Dkim, type VerifyDkim } from "./auth.ts";
+import type { Mailbox } from "./mailbox.ts";
+import { convOf, mailHash, parseMail, replySubject, splitQuoted } from "./parse.ts";
+
+/** 发出去的一封信（字段和 nodemailer 的 sendMail 一致，可以直接把 transport 传进来）。 */
+export interface OutMail {
+  from: string;
+  to: string;
+  subject: string;
+  text: string;
+  messageId: string;
+  inReplyTo?: string;
+  references?: string[];
+  headers: Record<string, string>;
+}
+
+export interface EmailConnectorOptions extends Pick<ChannelOptions, "home" | "data" | "push" | "log"> {
+  mailbox: Mailbox;
+  smtp: { sendMail(m: OutMail): Promise<unknown> };
+  /** 助理自己的邮箱地址：发信人，也用来核对主人的信是不是写给它的。 */
+  address: string;
+  fromName?: string;
+  /** 主人的邮箱。 */
+  ownerEmail: string;
+  /** 还接谁的信（进各自的访客线，按外部内容）。默认只接主人。 */
+  allowFrom?: string[];
+  verify?: VerifyDkim;
+  /** 附件最大多少字节，默认 20MB。 */
+  maxFileBytes?: number;
+  /** 回信失败后隔多久重试（毫秒），默认 3000。 */
+  retryMs?: number;
+  now?: () => number;
+}
+
+interface Thread {
+  to: string;
+  subject: string;
+  messageId: string;
+  references: string[];
+}
+interface State {
+  uidValidity?: string;
+  lastUid: number;
+  /** 消息编号 → 回信要的东西（收件人、主题、邮件串）。 */
+  mails: Record<string, Thread>;
+  /** 会话 id → 地址。 */
+  convs: Record<string, string>;
+  /** 助理发出去的信的 Message-ID：回它的信里引用的旧信就是助理自己说过的，不再投。 */
+  sent: string[];
+}
+
+// 公共渠道认主人靠 sender === ownerId：用一个不可能是地址、也不可能是 convOf 结果的值，伪造的信怎么写都撞不上
+const OWNER = "!owner";
+const MAX_BODY = 10_000;
+const DKIM_RETRIES = 3;
+const SPOOF_NOTICE_MS = 60 * 60 * 1000;
+
+const kindOf = (type: string) => (type.startsWith("image/") ? "图片" : type.startsWith("audio/") ? "语音" : type.startsWith("video/") ? "视频" : "文件");
+/** 主动发的信（推送、审批）的主题：第一行去掉 markdown 记号。 */
+const subjectOf = (text: string) => (text.split("\n").find((l) => l.trim()) ?? "").replace(/^[#>\s]+/, "").replace(/[*`]/g, "").trim().slice(0, 60) || "来自助理";
+
+export function createEmailConnector(o: EmailConnectorOptions) {
+  const log = o.log ?? (() => {});
+  const self = o.address.toLowerCase();
+  const owner = o.ownerEmail.toLowerCase();
+  const allow = new Set((o.allowFrom ?? []).map((a) => a.toLowerCase()));
+  const verify = o.verify ?? verifyDkim();
+  const maxFile = o.maxFileBytes ?? 20 * 1024 * 1024;
+  const now = o.now ?? Date.now;
+  const domain = self.split("@").pop()!;
+  const from = o.fromName ? `"${o.fromName.replace(/["\\]/g, "")}" <${self}>` : self;
+
+  const file = join(o.data, "channels", "email-mail.json");
+  const state: State = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { lastUid: 0, mails: {}, convs: {}, sent: [] };
+  const save = () => {
+    const trim = (r: Record<string, unknown>, n: number) => Object.keys(r).slice(0, -n).forEach((k) => delete r[k]);
+    trim(state.mails, 500);
+    trim(state.convs, 500);
+    if (state.sent.length > 200) state.sent.splice(0, state.sent.length - 200);
+    mkdirSync(join(o.data, "channels"), { recursive: true });
+    writeFileSync(file, JSON.stringify(state));
+  };
+
+  async function send(m: Omit<OutMail, "from" | "messageId">): Promise<void> {
+    const mail: OutMail = { ...m, from, messageId: `<${randomUUID()}@${domain}>` };
+    for (let i = 1; ; i++) {
+      try {
+        await o.smtp.sendMail(mail);
+        break;
+      } catch (err) {
+        if (i >= 3) throw err;
+        log(`发信失败（第 ${i} 次），稍后重试：${err instanceof Error ? err.message : err}`);
+        await new Promise((r) => setTimeout(r, (o.retryMs ?? 3000) * i));
+      }
+    }
+    state.sent.push(mail.messageId);
+    save();
+  }
+
+  const channel = createChannel({
+    home: o.home,
+    data: o.data,
+    push: o.push,
+    log: o.log,
+    name: "email",
+    ownerId: OWNER,
+    allowVisitors: allow.size > 0,
+    out: {
+      // 一封信写得下，不切成几封
+      maxText: 100_000,
+      async reply(to, text) {
+        const t = to.messageId ? state.mails[to.messageId] : undefined;
+        const addr = t?.to ?? state.convs[to.conversation];
+        if (!addr) throw new Error(`不知道会话 ${to.conversation} 是谁`);
+        if (!t) return send({ to: addr, subject: subjectOf(text), text, headers: { "Auto-Submitted": "auto-replied" } });
+        const references = [...t.references, t.messageId].filter(Boolean).slice(-10);
+        await send({ to: addr, subject: replySubject(t.subject), text, inReplyTo: t.messageId || undefined, references, headers: { "Auto-Submitted": "auto-replied" } });
+      },
+      async toOwner(text) {
+        await send({ to: owner, subject: subjectOf(text), text, headers: { "Auto-Submitted": "auto-generated" } });
+      },
+    },
+  });
+
+  let lastSpoofNotice = -Infinity;
+  /** 自称主人但没通过认证：告诉主人（是冒充，主人知情；是主人自己的信没签名，主人知道为什么没回）。 */
+  async function spoofNotice(subject: string) {
+    if (now() - lastSpoofNotice < SPOOF_NOTICE_MS) return;
+    lastSpoofNotice = now();
+    // 主题是对方写的：截短、标明是来信自称，免得提醒本身成了钓鱼信
+    const s = subject.replace(/\s+/g, " ").slice(0, 30);
+    await send({
+      to: owner,
+      subject: "有一封以你名义发来的信没有通过认证",
+      text: `刚收到一封发件人写成 ${owner} 的信（来信自称主题：${s}${subject.length > 30 ? "…" : ""}），但它没有通过发件人认证（DKIM 签名），我没有处理。\n如果是你本人发的，可能是你用的邮箱或客户端没给信签名，换常用邮箱的网页版或官方客户端一般就能通过；如果不是你发的，说明有人在冒充你，忽略这封提醒就好。`,
+      headers: { "Auto-Submitted": "auto-generated" },
+    }).catch((err) => log(`冒充提醒没发出去：${err instanceof Error ? err.message : err}`));
+  }
+
+  const dkimTries = new Map<number, number>();
+  /** 处理一封信。"retry"：主人的信暂时验不了签，这封和后面的下一轮再来。 */
+  async function handle(uid: number, raw: Buffer): Promise<"done" | "retry"> {
+    const mail = await parseMail(raw);
+    const addr = mail.from.address;
+    if (!addr.includes("@") || addr === self) return "done";
+    if (mail.automatic) {
+      log(`自动发的信，不回：${addr}`);
+      return "done";
+    }
+    let isOwner = false;
+    if (addr === owner) {
+      let dkim: Dkim | undefined;
+      try {
+        dkim = await verify(raw);
+      } catch (err) {
+        log(`验签出错：${err instanceof Error ? err.message : err}`);
+      }
+      const tries = dkimTries.get(uid) ?? 0;
+      if (dkimRetryable(dkim) && tries < DKIM_RETRIES) {
+        // 限次数：伪造一个查不到的 selector 也只能拖几轮
+        dkimTries.set(uid, tries + 1);
+        log(`主人的信暂时验不了签（${tries + 1}/${DKIM_RETRIES}），下一轮再验`);
+        return "retry";
+      }
+      dkimTries.delete(uid);
+      isOwner = dkimOwnerPass(dkim, owner) && mail.recipients.includes(self);
+      if (!isOwner) {
+        log(`自称主人 ${addr} 但没通过认证，不处理`);
+        await spoofNotice(mail.subject);
+        return "done";
+      }
+    } else if (!allow.has(addr)) {
+      log(`不在名单里的来信，不回：${addr}`);
+      return "done";
+    }
+
+    const conversation = convOf(addr);
+    const messageId = mailHash(mail.messageId || `uid:${state.uidValidity}:${uid}`);
+    const replyToUs = !!mail.inReplyTo && state.sent.includes(mail.inReplyTo);
+    const { body, quoted } = splitQuoted(mail.text);
+    const clamped = body.length > MAX_BODY ? `${body.slice(0, MAX_BODY)}\n（后面还有 ${body.length - MAX_BODY} 字，截掉了）` : body;
+    // 回助理的信时主题就是原来那个，不再写；新写的信主题可能就是要说的事
+    const text = [!replyToUs && mail.subject ? `主题：${mail.subject}` : "", clamped].filter(Boolean).join("\n");
+    const msg: ChannelMessage = {
+      conversation,
+      messageId,
+      sender: isOwner ? OWNER : conversation,
+      senderName: mail.from.name || addr,
+      group: false,
+      text,
+      // 引用和转发的旧信是别人写的：公共渠道把它单独投、按外部内容。回助理的信里引用的是助理自己说过的，不投
+      quote: replyToUs ? undefined : quoted || undefined,
+      files: mail.files.map((f) => ({
+        name: f.name,
+        kind: kindOf(f.contentType),
+        async save(dest: string) {
+          if (f.content.length > maxFile) throw new Error(`附件 ${f.name} 超过 ${Math.round(maxFile / 1024 / 1024)}MB`);
+          await writeFile(dest, f.content);
+        },
+      })),
+    };
+    if (!msg.text && !msg.files?.length) return "done";
+    state.mails[messageId] = { to: addr, subject: mail.subject, messageId: mail.messageId, references: mail.references };
+    state.convs[conversation] = addr;
+    save();
+    await channel.receive(msg);
+    return "done";
+  }
+
+  let polling: Promise<void> | undefined;
+  /** 收一轮信。出错（断网、网关断了）就停在这里，下一轮从没处理的那封接着来。 */
+  function pollOnce(): Promise<void> {
+    polling ??= (async () => {
+      try {
+        const box = await o.mailbox.open();
+        if (state.uidValidity !== box.uidValidity) {
+          // 第一次开，或邮箱重建过：从现在起算，原有的信不处理
+          state.uidValidity = box.uidValidity;
+          state.lastUid = box.uidNext - 1;
+          save();
+          log(`从 UID ${box.uidNext} 起收信`);
+          return;
+        }
+        for (const uid of await o.mailbox.newUids(state.lastUid)) {
+          const raw = await o.mailbox.source(uid);
+          if (raw && (await handle(uid, raw)) === "retry") break;
+          state.lastUid = uid;
+          save();
+          await o.mailbox.markSeen(uid).catch(() => {});
+        }
+      } catch (err) {
+        log(`收信出错：${err instanceof Error ? err.message : err}`);
+      } finally {
+        polling = undefined;
+      }
+    })();
+    return polling;
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+  let stopped = false;
+  return {
+    pollOnce,
+    /** 开始：公共渠道补发没发出去的回复；每 intervalMs 收一轮信（不传就不自己收，测试里手动调 pollOnce）。 */
+    start(intervalMs?: number) {
+      channel.start();
+      if (intervalMs) {
+        const tick = () => void pollOnce().then(() => {
+          if (!stopped) timer = setTimeout(tick, intervalMs);
+        });
+        tick();
+      }
+    },
+    async stop() {
+      stopped = true;
+      clearTimeout(timer);
+      timer = undefined;
+      await polling;
+      await o.mailbox.close();
+      await channel.stop();
+    },
+  };
+}
