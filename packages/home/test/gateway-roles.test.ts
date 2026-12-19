@@ -235,8 +235,10 @@ describe("gateway roles", () => {
       const base = `http://127.0.0.1:${b.gw.port}/whoami`;
       const as = (xff: string, token = "wrong") => fetch(base, { headers: { authorization: `Bearer ${token}`, "x-forwarded-for": xff } });
       for (let i = 0; i < 20; i++) expect((await as(`10.9.9.${i}, 100.64.0.7`)).status).toBe(401);
-      expect((await as("100.64.0.7", "owner-token")).status).toBe(429);
-      expect((await as("100.64.0.8", "owner-token")).status).toBe(200);
+      // 超限后错的令牌一律 429（换左边那段也躲不掉），对的令牌照样能进（第 11 块评审：限流不锁对的令牌）
+      expect((await as("1.2.3.4, 100.64.0.7")).status).toBe(429);
+      expect((await as("100.64.0.7", "owner-token")).status).toBe(200);
+      expect((await as("100.64.0.8")).status).toBe(401);
     } finally {
       delete process.env.RETINUUM_TRUST_PROXY;
       await b.done();

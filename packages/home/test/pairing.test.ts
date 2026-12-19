@@ -34,7 +34,9 @@ describe("device pairing", () => {
     expect(c.dataDir).toBe(data); // owner 才拿得到
     await c.stop();
     for (let i = 0; i < 20; i++) expect((await fetch(`${base}/pair`, { method: "POST", body: JSON.stringify({ code: `x${i}` }) })).status).toBe(401);
-    expect((await fetch(`${base}/pair`, { method: "POST", body: JSON.stringify({ code: createPairing(data, "late") }) })).status).toBe(429);
+    expect((await fetch(`${base}/pair`, { method: "POST", body: JSON.stringify({ code: "x-more" }) })).status).toBe(429);
+    // 对的码照样能用（码是 144 位随机数，猜不中；限流只为挡噪音，不能让人借它把主人锁在外面）
+    expect((await fetch(`${base}/pair`, { method: "POST", body: JSON.stringify({ code: createPairing(data, "late") }) })).status).toBe(200);
     await gw.close();
     await home.stop();
   });

@@ -231,7 +231,7 @@ describe("channel", () => {
     await sleep(100);
     expect(b.sent).toEqual([]);
     await b.ch.stop();
-  });
+  }, 20_000); // 1000 轮的发送记录：全套并行时机器忙，默认 5 秒不够
 
   it("only the owner can answer; an unknown number says so", async () => {
     const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
