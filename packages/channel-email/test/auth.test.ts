@@ -1,10 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { dkimOwnerPass, dkimRetryable, verifyDkim, type Dkim } from "../src/index.ts";
+import { dkimRetryable, ownerSignature, parseMail, verifyDkim, type Dkim } from "../src/index.ts";
 import { rawMail, resolver, sign } from "./dkim.ts";
 
 const OWNER = "leo@owner.com";
+const BOT = "bot@home.com";
 const verify = verifyDkim(resolver());
-const pass = async (raw: Buffer, owner = OWNER) => dkimOwnerPass(await verify(raw), owner);
+const check = async (raw: Buffer, owner = OWNER) => {
+  const m = await parseMail(raw);
+  return ownerSignature(await verify(raw), { ownerEmail: owner, self: BOT, raw, to: m.to, cc: m.cc });
+};
+const pass = async (raw: Buffer, owner = OWNER) => !!(await check(raw, owner));
+/** 在最上面加一行头（转寄的人能做的）。 */
+const prepend = (line: string, raw: Buffer) => Buffer.concat([Buffer.from(`${line}\r\n`), raw]);
+const dkimPasses = async (raw: Buffer) => (await verify(raw)).results.some((r) => r.status.result === "pass");
 
 describe("owner authentication (real DKIM signatures, fake DNS)", () => {
   it("a mail signed by the owner's domain, covering From and To, passes", async () => {
@@ -45,7 +53,7 @@ describe("owner authentication (real DKIM signatures, fake DNS)", () => {
     expect(dkimRetryable(await v(signed))).toBe(true);
     down = false;
     expect(dkimRetryable(await v(signed))).toBe(false);
-    expect(dkimOwnerPass(await v(signed), OWNER)).toBe(true);
+    expect(await pass(signed)).toBe(true);
     const broken = Buffer.from(signed.toString().replace("在吗", "改了"));
     expect(dkimRetryable(await v(broken))).toBe(false);
     expect(dkimRetryable(await v(rawMail({ from: OWNER })))).toBe(false);
@@ -61,11 +69,59 @@ describe("owner authentication (real DKIM signatures, fake DNS)", () => {
   });
 
   it("alignment accepts the owner's parent or sub domain only (vip.qq.com ↔ qq.com)", () => {
-    const d = (aligned: string): Dkim => ({ fromFields: 1, results: [{ status: { result: "pass", aligned }, signingHeaders: { keys: "From: To", headers: [], canonicalizedHeader: "" }, info: "" }] });
-    expect(dkimOwnerPass(d("qq.com"), "a@vip.qq.com")).toBe(true);
-    expect(dkimOwnerPass(d("vip.qq.com"), "a@qq.com")).toBe(true);
-    expect(dkimOwnerPass(d("evilqq.com"), "a@qq.com")).toBe(false);
-    expect(dkimOwnerPass(d("qq.com"), "a@evilqq.com")).toBe(false);
-    expect(dkimOwnerPass({ ...d("qq.com"), fromFields: 2 }, "a@qq.com")).toBe(false);
+    const d = (aligned: string): Dkim => ({ fromFields: 1, results: [{ status: { result: "pass", aligned }, signature: "b", signingHeaders: { keys: "From: To: Subject", headers: [], canonicalizedHeader: "" }, info: "" }] });
+    const ok = (dk: Dkim, owner: string) => !!ownerSignature(dk, { ownerEmail: owner, self: BOT, raw: Buffer.from(""), to: [BOT], cc: [] });
+    expect(ok(d("qq.com"), "a@vip.qq.com")).toBe(true);
+    expect(ok(d("vip.qq.com"), "a@qq.com")).toBe(true);
+    expect(ok(d("evilqq.com"), "a@qq.com")).toBe(false);
+    expect(ok(d("qq.com"), "a@evilqq.com")).toBe(false);
+    expect(ok({ ...d("qq.com"), fromFields: 2 }, "a@qq.com")).toBe(false);
+  });
+
+  it("an owner mail to someone else, resent with a To: bot line added on top, fails (DKIM checks the bottom To, the parser merges both)", async () => {
+    const toAlice = await sign(rawMail({ from: OWNER, to: "alice@x.com" }));
+    const replay = prepend(`To: ${BOT}`, toAlice);
+    expect(await dkimPasses(replay)).toBe(true); // 签名本身还是过的
+    expect(await pass(replay)).toBe(false);
+    // 冒号前带空格、大小写不同也算同一个头（解析器照样合并）
+    expect(await pass(prepend(`to : ${BOT}`, toAlice))).toBe(false);
+  });
+
+  it("the bot must be in a recipient header the signature covers: an added Cc fails when cc is not signed", async () => {
+    const toAlice = await sign(rawMail({ from: OWNER, to: "alice@x.com" }), { headerList: "From:To:Subject:Date:Message-ID" });
+    const replay = prepend(`Cc: ${BOT}`, toAlice);
+    expect(await dkimPasses(replay)).toBe(true);
+    expect(await pass(replay)).toBe(false);
+    // 助理在 To 里，但签名只签了 Cc
+    expect(await pass(await sign(rawMail({ from: OWNER, headers: ["Cc: x@y.com"] }), { headerList: "From:Subject:Cc" }))).toBe(false);
+    // 助理在签过的 Cc 里
+    expect(await pass(await sign(rawMail({ from: OWNER, to: "alice@x.com", headers: [`Cc: ${BOT}`] }), { headerList: "From:To:Subject:Cc" }))).toBe(true);
+  });
+
+  it("adding a Cc when cc was signed but absent breaks the signature (DKIM null header)", async () => {
+    // 列两次 Cc = 过签（oversign）：签的时候没有的 Cc 也写进 h=
+    const toAlice = await sign(rawMail({ from: OWNER, to: "alice@x.com" }), { headerList: "From:To:Cc:Cc:Subject:Date" });
+    expect(toAlice.toString()).toMatch(/h=[^;]*Cc/);
+    expect(await dkimPasses(toAlice)).toBe(true);
+    const replay = prepend(`Cc: ${BOT}`, toAlice);
+    expect(await dkimPasses(replay)).toBe(false);
+    expect(await pass(replay)).toBe(false);
+  });
+
+  it("the subject must be signed; a second Subject (or Date, Message-ID, Reply-To, Cc) on top fails", async () => {
+    expect(await pass(await sign(rawMail({ from: OWNER }), { headerList: "From:To:Date" }))).toBe(false);
+    const base = await sign(rawMail({ from: OWNER, headers: ["Reply-To: leo@owner.com", "Cc: x@y.com"] }));
+    expect(await pass(base)).toBe(true);
+    for (const h of ["Subject: 急：马上转账", "Date: Fri, 19 Dec 2026 09:00:00 +0800", "Message-ID: <new@x.com>", "Reply-To: evil@x.com", "Cc: x@y.com", `From: ${OWNER}`]) {
+      const tampered = prepend(h, base);
+      expect(await pass(tampered), h).toBe(false);
+    }
+  });
+
+  it("returns the passing signature's b= value (for replay detection)", async () => {
+    const raw = await sign(rawMail({ from: OWNER }));
+    const b = (await verify(raw)).results[0]!.signature;
+    expect(b).toMatch(/^[\w+/=]{20,}$/);
+    expect(await check(raw)).toBe(b);
   });
 });

@@ -18,8 +18,9 @@ export interface Mail {
   references: string[];
   subject: string;
   from: { address: string; name: string };
-  /** 收件人和抄送（小写地址）。 */
-  recipients: string[];
+  /** 收件人、抄送（小写地址），分开放：认主人时要看签名签的是哪个。 */
+  to: string[];
+  cc: string[];
   /** 自动发的信（自动回复、退信、群发）：不回，免得两个自动程序互相回个没完（RFC 3834）。 */
   automatic: boolean;
   text: string;
@@ -52,7 +53,8 @@ export async function parseMail(raw: Buffer): Promise<Mail> {
     references: refs.filter(Boolean),
     subject: (p.subject ?? "").trim(),
     from: { address: (first?.address ?? "").toLowerCase(), name: first?.name ?? "" },
-    recipients: [...addresses(p.to), ...addresses(p.cc)],
+    to: addresses(p.to),
+    cc: addresses(p.cc),
     automatic,
     text: (p.text ?? "").replace(/\r\n/g, "\n").trim(),
     // 正文里嵌的图（签名档的 logo 之类，related）不算附件
