@@ -162,4 +162,24 @@ describe("gateway roles", () => {
     await expect(connectGateway(b.url, "owner-token")).rejects.toThrow();
     await b.done();
   });
+
+  it("behind a reverse proxy (RETINUUM_TRUST_PROXY=1) the limit is per right-most X-Forwarded-For hop; a forged left hop does not dodge it", async () => {
+    const route: Route = (ctx) => {
+      if (ctx.url.pathname !== "/whoami") return false;
+      ctx.json(ctx.auth() ? 200 : 401, {});
+      return true;
+    };
+    process.env.RETINUUM_TRUST_PROXY = "1";
+    const b = await boot(() => "好", [route]);
+    try {
+      const base = `http://127.0.0.1:${b.gw.port}/whoami`;
+      const as = (xff: string, token = "wrong") => fetch(base, { headers: { authorization: `Bearer ${token}`, "x-forwarded-for": xff } });
+      for (let i = 0; i < 20; i++) expect((await as(`10.9.9.${i}, 100.64.0.7`)).status).toBe(401);
+      expect((await as("100.64.0.7", "owner-token")).status).toBe(429);
+      expect((await as("100.64.0.8", "owner-token")).status).toBe(200);
+    } finally {
+      delete process.env.RETINUUM_TRUST_PROXY;
+      await b.done();
+    }
+  });
 });
