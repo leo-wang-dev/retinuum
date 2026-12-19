@@ -10,9 +10,13 @@
  * - 中途插进来的几条各有一个气泡，回复只回最后一条：前面的气泡跟着收尾。
  * - 渠道重启后不知道 req_id 了：主动发。
  * 主动发要对方先给机器人发过消息（企微的规定）；主人私聊推送、审批也是主动发。
+ *
+ * 发文件：分片上传临时素材（aibot_upload_media_init → chunk × N → finish，拿到 media_id），再主动发
+ * 一条图片 / 文件消息。不走被动回复：那条消息的 req_id 已经用来结束气泡了，YOS 生产验证过的也是主动发。
  */
 import { createHash, randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { basename, extname } from "node:path";
 import { approvalText, createChannel, type ChannelMessage, type ChannelOptions, type Target } from "@retinuum/channel";
 import { downloadMedia } from "./media.ts";
 import { parseBody } from "./parse.ts";
@@ -35,6 +39,13 @@ export const WECOM_MAX_TEXT = 6000;
 export const WORKING_TEXT = "正在处理…";
 export const CLOSED_NOTE = "（处理时间较长，结果好了另外发）";
 export const MERGED_NOTE = "（和后面的消息一起回复）";
+/** 只有文件、没有文字的一轮：气泡收尾成这句。 */
+export const FILES_NOTE = "（文件见下）";
+/** 上传分片：每片最多 512KB（base64 前），最多 100 片（官方 SDK）。 */
+const CHUNK = 512 * 1024;
+/** 企微临时素材的上限：图片 10MB（jpg/png），文件 20MB；都要大于 5 字节。 */
+const MAX_IMAGE = 10 * 1024 * 1024;
+const MAX_FILE = 20 * 1024 * 1024;
 /** 记住多少个会话是单聊还是群（最久没动静的先忘）。 */
 export const MAX_CHATS = 1000;
 
@@ -81,6 +92,42 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     );
   };
 
+  /** 上传一个本地文件，主动发到会话（图片按图片发，其余按文件发）。不重试：超时、断线时不知道发没发出去。 */
+  async function sendFile(to: Target | "owner", path: string) {
+    const chatid = to === "owner" ? o.ownerUserId : to.conversation;
+    if (!chatid) throw new Error("企微发文件：还没设置主人");
+    const name = basename(path);
+    const { size } = await stat(path);
+    if (size <= 5) throw new Error(`企微发不了 ${name}：文件太小（企微要求大于 5 字节）`);
+    if (size > MAX_FILE) throw new Error(`企微发不了 ${name}：超过 20MB`);
+    const type = [".jpg", ".jpeg", ".png"].includes(extname(name).toLowerCase()) && size <= MAX_IMAGE ? "image" : "file";
+    // 只有文件、没有文字的一轮：公共层不调 reply，气泡还在转，这里收尾
+    if (to !== "owner" && to.messageId) {
+      const key = `${to.conversation}:${to.messageId}`;
+      const e = inbound.get(key);
+      if (e) {
+        forget(key, e);
+        for (const [k, x] of inbound)
+          if (x.conversation === e.conversation && x.streamId && !x.closed && x.at <= e.at) {
+            forget(k, x);
+            await close(x, MERGED_NOTE);
+          }
+        if (fresh(e) && e.streamId) await close(e, FILES_NOTE);
+      }
+    }
+    const data = await readFile(path);
+    const chunks = Math.ceil(data.length / CHUNK);
+    const init = await socket.request("aibot_upload_media_init", { type, filename: name, total_size: data.length, total_chunks: chunks, md5: createHash("md5").update(data).digest("hex") });
+    const upload_id = init.body?.upload_id;
+    if (!upload_id) throw new Error(`企微上传 ${name}：没拿到 upload_id`);
+    // 一片一片传（官方 SDK 注释：并发多了企微会报 system error）；chunk_index 从 0 起（YOS 10-07 踩过官方注释写错的坑）
+    for (let i = 0; i < chunks; i++)
+      await socket.request("aibot_upload_media_chunk", { upload_id, chunk_index: i, base64_data: data.subarray(i * CHUNK, (i + 1) * CHUNK).toString("base64") });
+    const media_id = (await socket.request("aibot_upload_media_finish", { upload_id })).body?.media_id;
+    if (!media_id) throw new Error(`企微上传 ${name}：没拿到 media_id`);
+    await send(chatid, { msgtype: type, [type]: { media_id } });
+  }
+
   async function reply(to: Target, text: string) {
     const key = to.messageId ? `${to.conversation}:${to.messageId}` : "";
     const e = inbound.get(key);
@@ -112,6 +159,7 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     out: {
       maxText: WECOM_MAX_TEXT,
       reply,
+      sendFile,
       async toOwner(text) {
         await markdown(o.ownerUserId!, text);
       },
