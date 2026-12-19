@@ -62,6 +62,9 @@ importers:
       '@retinuum/home':
         specifier: workspace:*
         version: link:../../packages/home
+      '@retinuum/memory':
+        specifier: workspace:*
+        version: link:../../packages/memory
     devDependencies:
       '@earendil-works/pi-ai':
         specifier: 1.8.0

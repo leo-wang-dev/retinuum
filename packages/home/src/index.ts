@@ -164,7 +164,8 @@ export async function startHome(o: HomeOptions): Promise<Home> {
         console.error(`事件订阅出错：${err instanceof Error ? err.message : err}`);
       }
   };
-  const notice = (text: string) => emit({ type: "notice", text });
+  // 启动时的提醒（长期记忆没起来等）发出时还没人订阅：打到终端，不能悄悄丢掉
+  const notice = (text: string) => (listeners.size ? emit({ type: "notice", text }) : console.error(`[提醒] ${text}`));
 
   const index = openMemoryIndex(join(o.data, "index.db"));
   const directory = memoryDirectory({ root: join(o.data, "memory") });

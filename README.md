@@ -37,7 +37,8 @@ pnpm chat --connect ws://127.0.0.1:7421 --data ./data      # 终端也能连上�
 - 同时开几个渠道时，`RETINUUM_PUSH=feishu` 让定时任务结果、提醒、审批只推这一个（不设就每个都推一遍）。
 - 交给守护进程（pm2、systemd）管：网关断了渠道会退出、重启后等网关最多 2 分钟。让守护进程直接跑 `node --import tsx …`，不要经过 pnpm/npx（只杀到外壳时真正的进程还活着）。同一个数据目录只能开一个网关（`data/home.lock`）。
 - 网关和渠道要在同一台机器上（附件、要发的文件按路径交接）。
-- 整体测试：`DASHSCOPE_API_KEY=... pnpm day-eval [--sandbox]`，结果在 `docs/evals/day-*`。
+- 沙箱（`--sandbox`）在 Linux 上要 bubblewrap、socat、ripgrep；Ubuntu 24.04 以后还要放开 user namespace（`sysctl kernel.apparmor_restrict_unprivileged_userns=0`，并卸掉 `/etc/apparmor.d/bwrap-userns-restrict`），见 `.github/workflows/ci.yml`。
+- 整体测试：`DASHSCOPE_API_KEY=... pnpm day-eval [--sandbox] [--memory]`，结果在 `docs/evals/day-*`；假模型版在单元测试里（`apps/day-eval/test`）。
 
 ## 文档
 
