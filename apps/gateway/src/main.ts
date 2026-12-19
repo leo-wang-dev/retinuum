@@ -3,14 +3,52 @@
  *   pnpm gateway [--data ./data] [--port 7421] [--model …] [--sandbox] [--no-claude-mem]
  *   终端连上来：pnpm chat --connect ws://127.0.0.1:7421 --data ./data（口令从 data/gateway.token 读）
  * 口令：环境变量 RETINUUM_GATEWAY_TOKEN，没有就用 data/gateway.token（第一次生成）。默认只听本机。
+ * 管令牌和 webhook（网关开着也能改，立刻生效）：
+ *   pnpm gateway clients add <名字> --role adapter --prefix mcp- --trust owner|visitor [--as-owner] [--data ./data]
+ *   pnpm gateway clients list | revoke <名字>
+ *   pnpm gateway hooks add <名字> --persona main --signature github|standard|bearer [--events push,issues]
+ *   pnpm gateway hooks list | remove <名字>
  * 同一个数据目录只能开一个（data/home.lock）。交给守护进程（pm2、systemd）时让它直接跑 node/tsx，
  * 不要经过 pnpm/npx：只杀到外壳的话真正的网关还活着。
  */
+import { mkdirSync } from "node:fs";
 import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { createLlmClient, loadModels, resolveModel } from "@retinuum/core";
-import { bootOptions, gatewayToken, serveGateway, startHome } from "@retinuum/home";
+import { addHook, readHooks, removeHook, webhookRoute, type HookSignature } from "@retinuum/adapters";
+import { bootOptions, gatewayToken, openClients, serveGateway, startHome, type ClientRole } from "@retinuum/home";
+
+const [cmd, sub, name] = process.argv.slice(2);
+if (cmd === "clients" || cmd === "hooks") {
+  const { values: v } = parseArgs({
+    args: process.argv.slice(4 + (name && !name.startsWith("--") ? 1 : 0)),
+    options: { data: { type: "string", default: "./data" }, role: { type: "string" }, prefix: { type: "string" }, trust: { type: "string" }, "as-owner": { type: "boolean" }, persona: { type: "string", default: "main" }, signature: { type: "string", default: "github" }, events: { type: "string" } },
+  });
+  const data = resolve(v.data);
+  mkdirSync(data, { recursive: true });
+  try {
+    if (cmd === "clients") {
+      const clients = openClients(data);
+      if (sub === "add" && name) {
+        const role = (v.role ?? "adapter") as ClientRole;
+        const scope = role === "adapter" ? { threadPrefix: v.prefix ?? `${name}-`, trust: (v.trust ?? "owner") as "owner" | "visitor", ...(v["as-owner"] ? { asOwner: true } : {}) } : undefined;
+        console.log(`令牌（只显示这一次）：${clients.add(name, role, scope)}`);
+      } else if (sub === "revoke" && name) console.log(clients.revoke(name) ? `已吊销 ${name}（正连着的会被断开）` : `没有 ${name}`);
+      else for (const c of clients.list()) console.log(`${c.name}\t${c.role}\t${c.scope ? `${c.scope.threadPrefix} ${c.scope.trust}${c.scope.asOwner ? " 算主人原话" : ""}` : ""}\t${c.created}`);
+    } else {
+      if (sub === "add" && name) {
+        const h = addHook(data, { name, persona: v.persona, signature: v.signature as HookSignature, ...(v.events ? { events: v.events.split(",") } : {}) });
+        console.log(`POST /hooks/${h.name} → 分身 ${h.persona}，签名 ${h.signature}\n密钥（只显示这一次）：${h.secret}`);
+      } else if (sub === "remove" && name) console.log(removeHook(data, name) ? `已删 ${name}` : `没有 ${name}`);
+      else for (const h of readHooks(data)) console.log(`${h.name}\t→ ${h.persona}\t${h.signature}${h.events ? `\t${h.events.join(",")}` : ""}`);
+    }
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  }
+  process.exit(0);
+}
 
 const { values } = parseArgs({
   options: {
@@ -41,7 +79,8 @@ home.subscribe((e) => {
   if (e.type === "notice") console.log(`[提醒] ${e.text}`);
   else if (e.type === "event" && (e.event.type === "turn/end" || e.event.type === "approval/requested")) console.log(`[${e.key.persona}/${e.key.thread}] ${e.event.type}`);
 });
-const gw = await serveGateway(home, { token: gatewayToken(data), port: Number(values.port), host: values.host });
+const token = gatewayToken(data);
+const gw = await serveGateway(home, { token, port: Number(values.port), host: values.host, clients: openClients(data, token), routes: [webhookRoute(data)] });
 console.log(`Retinuum 网关 · ${values.model} · 数据 ${data} · ws://${values.host}:${gw.port} · 长期记忆 ${home.memory ? "开" : "关"} · 沙箱 ${home.sandbox ? "开" : "关"}`);
 
 let stopping = false;

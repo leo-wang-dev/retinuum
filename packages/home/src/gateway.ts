@@ -56,6 +56,8 @@ export interface HttpCtx {
   home: Home;
   /** Authorization: Bearer <令牌> 对应的客户端；不对时记一次失败（限流）。 */
   auth(): ClientRecord | undefined;
+  /** 别的认证（webhook 签名等）没过：记一次失败，和令牌错一起限流。 */
+  fail(): void;
   /** 读请求体，超过 limit 字节就抛错（并回 413）。 */
   body(limit?: number): Promise<Buffer>;
   json(code: number, value: unknown, headers?: Record<string, string>): void;
@@ -113,6 +115,7 @@ export async function serveGateway(
       url,
       home,
       json,
+      fail: () => gate.fail(ip),
       auth() {
         const m = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "");
         const c = m && !gate.blocked(ip) ? clients.check(m[1]!) : undefined;
@@ -172,8 +175,9 @@ export async function serveGateway(
   }, 30_000);
   beat.unref();
   // 吊销（命令行改 clients.json）后，这把令牌正连着的立刻断开
+  // （每次都比：同一进程里吊销的，文件的修改时间已经被自己记下，看不出「变了」）
   const sweep = setInterval(() => {
-    if (!clients.reload()) return;
+    clients.reload();
     for (const [ws, c] of who) if (c.name !== "owner" && !clients.list().some((r) => r.name === c.name && r.hash === c.hash)) ws.close(4003, "revoked");
   }, 2000);
   sweep.unref();
@@ -268,22 +272,12 @@ export async function serveGateway(
 
   /** adapter：只能往自己前缀下的线投消息、叫停这些线；trust、来源、沾染由网关按它的范围定，不信它送来的。 */
   const adapterCall = async (c: ClientRecord, m: Exclude<ClientMsg, { type: "hello" }>): Promise<unknown> => {
-    const scope = c.scope!;
-    const keyOf = (k: unknown): ThreadKey => {
-      const x = k as Partial<ThreadKey> | undefined;
-      if (!x || typeof x.persona !== "string" || typeof x.thread !== "string" || !ID.test(x.thread) || !x.thread.startsWith(scope.threadPrefix)) throw new Error(`只能用 ${scope.threadPrefix} 开头的线`);
-      if (!home.personas().some((p) => p.id === x.persona)) throw new Error(`没有分身 ${x.persona}`);
-      const trust = scope.trust === "owner" ? home.ownerDm(x.persona).trust : { kind: "visitor" as const, id: `${c.name}:${x.thread.slice(scope.threadPrefix.length)}` };
-      return { persona: x.persona, thread: x.thread, trust };
-    };
+    const k = m as { key?: Partial<ThreadKey> };
     if (m.type === "send") {
       if (typeof m.text !== "string") throw new Error("send 要 text");
-      const key = keyOf(m.key);
-      const msgId = typeof m.opts?.msgId === "string" ? `${c.name}:${m.opts.msgId}` : undefined;
-      const asOwner = scope.trust === "owner" && scope.asOwner;
-      return home.send(key, m.text, { source: asOwner ? "owner" : scope.trust === "owner" ? "event" : "channel", external: !asOwner, mode: "followUp", ...(msgId ? { msgId } : {}) });
+      return sendAs(home, c, String(k.key?.persona), String(k.key?.thread), m.text, typeof m.opts?.msgId === "string" ? m.opts.msgId : undefined);
     }
-    if (m.type === "abort") return void (await home.abort(keyOf(m.key)));
+    if (m.type === "abort") return void (await home.abort(keyAs(home, c, String(k.key?.persona), String(k.key?.thread))));
     throw new Error(`${c.role} 不能 ${m.type}`);
   };
 
@@ -299,6 +293,51 @@ export async function serveGateway(
         server.close(() => ok());
       }),
   };
+}
+
+/**
+ * 某个客户端能用的线：adapter 只能用自己前缀下的；主人（没有范围）的协议调用走 owner 域。
+ * trust 由网关定：主人域的给主人的 trust，访客域的是 <客户端名>:<前缀后面那段>。
+ */
+export function keyAs(home: Home, c: ClientRecord, persona: string, thread: string): ThreadKey {
+  const prefix = c.scope?.threadPrefix ?? "";
+  if (c.role === "node") throw new Error("设备节点不能发消息");
+  if (!ID.test(thread) || !thread.startsWith(prefix)) throw new Error(`只能用 ${prefix} 开头的线`);
+  if (!home.personas().some((p) => p.id === persona)) throw new Error(`没有分身 ${persona}`);
+  if (c.role === "adapter" && thread === "owner-dm") throw new Error("不能用主人私聊");
+  const trust = !c.scope || c.scope.trust === "owner" ? home.ownerDm(persona).trust : { kind: "visitor" as const, id: `${c.name}:${thread.slice(prefix.length)}` };
+  return { persona, thread, trust };
+}
+
+/**
+ * 替一个客户端投消息：来源和沾染按它的范围定——主人域默认算「事件、外部内容」（调用方是主人自己的 Agent，
+ * 但它可能刚读过恶意内容：这一轮往外发要主人批），asOwner 时算主人原话；访客域算渠道来的外人。
+ * 一律 followUp（不插进正在跑的一轮）。msgId 加上客户端名做前缀，不会和别家的撞。
+ */
+export function sendAs(home: Home, c: ClientRecord, persona: string, thread: string, text: string, msgId?: string): Promise<boolean> {
+  const key = keyAs(home, c, persona, thread);
+  const owner = !c.scope || c.scope.trust === "owner";
+  const asOwner = c.role === "owner" || (owner && !!c.scope?.asOwner);
+  return home.send(key, text, { source: asOwner ? "owner" : owner ? "event" : "channel", external: !asOwner, mode: "followUp", ...(msgId ? { msgId: `${c.name}:${msgId}` } : {}) });
+}
+
+/** 等某条消息所在的那一轮做完（按 msgId 认，不认「下一个做完的轮」：中间可能插着定时任务）。超时返回 undefined。 */
+export function waitTurn(home: Home, msgId: string, ms: number, signal?: AbortSignal): Promise<TurnDone | undefined> {
+  const hit = (t: TurnDone) => t.msgIds.includes(msgId);
+  const done = home.recentTurns().find(hit);
+  if (done) return Promise.resolve(done);
+  return new Promise((ok) => {
+    const finish = (t?: TurnDone) => {
+      clearTimeout(timer);
+      unsub();
+      signal?.removeEventListener("abort", onAbort);
+      ok(t);
+    };
+    const onAbort = () => finish(undefined);
+    const unsub = home.subscribe((e) => e.type === "turn-done" && hit(e.turn) && finish(e.turn));
+    const timer = setTimeout(() => finish(undefined), ms);
+    signal?.addEventListener("abort", onAbort);
+  });
 }
 
 /** 有哪些线：data/threads/<分身>/<线>.jsonl，按最近改动排。 */

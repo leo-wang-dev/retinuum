@@ -1,0 +1,16 @@
+{
+  "name": "@retinuum/adapters",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@retinuum/core": "workspace:*",
+    "@retinuum/home": "workspace:*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.8.0"
+  }
+}
