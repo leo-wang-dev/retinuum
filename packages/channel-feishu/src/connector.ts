@@ -110,7 +110,7 @@ export function createFeishuConnector(o: FeishuConnectorOptions) {
     const v = ev.action?.value ?? {};
     const choice = v.choice as "once" | "always" | "deny";
     if (!["once", "always", "deny"].includes(choice) || typeof v.n !== "number") return { toast: { type: "error", content: "这张卡片看不懂" } };
-    const r = channel.answer(v.n, choice, ev.operator?.open_id ?? "");
+    const r = await channel.answer(v.n, choice, ev.operator?.open_id ?? "");
     return { toast: { type: r.ok ? "success" : r.text === "只有主人能批" ? "error" : "info", content: r.text } };
   }
 

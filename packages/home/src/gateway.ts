@@ -13,7 +13,7 @@ import type { Persona } from "@retinuum/persona";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { resolve } from "node:path";
 import { gatewayToken } from "./boot.ts";
-import type { Approval, Home, HomeEvent, TurnDone } from "./index.ts";
+import { keepTurn, type AnswerResult, type Approval, type Home, type HomeEvent, type TurnDone } from "./index.ts";
 
 export type ClientMsg =
   | { type: "hello"; token: string }
@@ -100,7 +100,7 @@ export async function serveGateway(home: Home, o: { token: string; port?: number
           reply({ ok: true, value: await home.send(m.key, m.text, m.opts) });
         } else if (m.type === "answer") {
           if (!isKey(m.key) || typeof m.seq !== "number" || !["once", "always", "deny"].includes(m.choice)) throw new Error("answer 要 key、seq、choice");
-          reply({ ok: true, value: home.answer(m.key, m.seq, m.choice) });
+          reply({ ok: true, value: await home.answerAsync(m.key, m.seq, m.choice) });
         } else if (m.type === "abort") {
           if (!isKey(m.key)) throw new Error("abort 要 key");
           await home.abort(m.key);
@@ -176,8 +176,7 @@ export async function connectGateway(url: string, token: string, opts: { onClose
         const e = m.event;
         if (e.type === "approval") pending.push(e.approval);
         if (e.type === "turn-done") {
-          recent.push(e.turn);
-          if (recent.length > 200) recent.shift();
+          keepTurn(recent, e.turn);
         }
         if (e.type === "event" && e.event.type === "approval/answered") {
           const ev = e.event;
@@ -215,6 +214,7 @@ export async function connectGateway(url: string, token: string, opts: { onClose
       void call({ type: "answer", key, seq, choice }).catch(() => {});
       return true;
     },
+    answerAsync: async (key, seq, choice) => (await call({ type: "answer", key, seq, choice })) as AnswerResult,
     abort: async (key) => void (await call({ type: "abort", key })),
     pending: () => [...pending],
     recentTurns: () => [...recent],

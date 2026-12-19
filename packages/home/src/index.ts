@@ -3,11 +3,11 @@
  * 终端程序在进程里直接用它；网关常驻跑它，再让客户端（终端、渠道）经 WebSocket 连进来。
  * 对外只有事件流和几个动作，怎么显示、往哪送由用它的人决定。
  */
-import { linkSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { openJsonlEventLog, readJsonFile, writeJsonFile, type HarnessEvent, type InboxSource, type LlmClient, type LlmDelta, type StopReason, type ThreadKey } from "@retinuum/core";
-import { createThread, planResume, type SendOptions, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
+import { openJsonlEventLog, readJsonFile, writeJsonFile, type ApprovalChoice, type EventLog, type HarnessEvent, type InboxSource, type LlmClient, type LlmDelta, type StopReason, type ThreadKey } from "@retinuum/core";
+import { createThread, planResume, spentToday, type SendOptions, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
 import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
 import { createHousehold, createPersona, householdFacts, sendTool, skillsDirectory, type Persona } from "@retinuum/persona";
 import { createSandbox, type VaultEntry } from "@retinuum/sandbox";
@@ -62,6 +62,25 @@ export interface TurnDone {
   stop: StopReason;
 }
 
+/** 只有一轮是「主人私聊里没人说话、定时任务或别的分身来信引起的、有东西可推」时，渠道才推给主人。 */
+export function isProactive(t: TurnDone): boolean {
+  return t.key.trust.kind === "owner" && t.key.thread === "owner-dm" && t.sources.length > 0 && t.sources.every((s) => s !== "owner" && s !== "channel") && (!!t.text || (t.files ?? []).length > 0);
+}
+
+/**
+ * 记下做完的一轮（网关和客户端同一个规则）：普通的留最近 200 个；要推给主人的另留最近 500 个，
+ * 渠道都不在时欠着的推送不会被忙的群挤出去（12-19 整体审查 #12）。
+ */
+export function keepTurn(list: TurnDone[], t: TurnDone): void {
+  list.push(t);
+  const kind = isProactive(t);
+  const same = list.filter((x) => isProactive(x) === kind);
+  if (same.length > (kind ? 500 : 200)) list.splice(list.indexOf(same[0]!), 1);
+}
+
+/** 网关给的审批结果：没批上时 was 是这张卡实际的结果（别处先答了、过期了…），查不到就没有。 */
+export type AnswerResult = { ok: true } | { ok: false; was?: ApprovalChoice };
+
 export type HomeEvent =
   | { type: "turn-done"; turn: TurnDone }
   /** 有一条新的审批要主人回答（带编号；紧跟在它的 approval/requested 事件后面）。 */
@@ -77,14 +96,16 @@ export interface Home {
   newPersona(id: string, instructions: string): Promise<void>;
   /** 投一条消息进某条线（没开就开出来）。 */
   send(key: ThreadKey, text: string, opts?: SendOptions): Promise<boolean>;
-  /** 回答审批；没有在等的返回 false。 */
+  /** 回答审批；没有在等的返回 false。经网关时按本地记的「在等」先回答，不等网关（要准话用 answerAsync）。 */
   answer(key: ThreadKey, seq: number, choice: "once" | "always" | "deny"): boolean;
+  /** 回答审批，结果以网关（Home 本身）为准：卡已过期、别的渠道先答了，都如实说。 */
+  answerAsync(key: ThreadKey, seq: number, choice: "once" | "always" | "deny"): Promise<AnswerResult>;
   abort(key: ThreadKey): Promise<void>;
   /** 正在等主人回答的审批（后连上来的客户端用它补上卡片）。 */
   pending(): Approval[];
   /** 数据目录（网关的；渠道据此核对 --data）。 */
   dataDir?: string;
-  /** 最近做完的轮（最多 200 个）：渠道重启后据此补发没发出去的回复。 */
+  /** 最近做完的轮（最近 200 个，加上最近 500 个要推给主人的）：渠道重启后据此补发没发出去的回复。 */
   recentTurns(): TurnDone[];
   subscribe(fn: (e: HomeEvent) => void): () => void;
   readonly memory: boolean;
@@ -191,7 +212,45 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       ].join("\n")
     : "";
 
+  // 今天的花费从日志算（预算按整个一家子）：开着的线读内存里的日志；没开的线（重启后没人再开的群线、访客线）
+  // 启动时扫一遍今天改过的日志文件记下来（它们不开就不会再花钱）
+  const logs = new Map<string, EventLog>();
+  const day = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(d);
+  const closed = new Map<string, { day: string; usd: number }>();
+  const threadsRoot = join(o.data, "threads");
+  const list = (dir: string) => {
+    try {
+      return readdirSync(dir);
+    } catch {
+      return [];
+    }
+  };
+  for (const persona of list(threadsRoot))
+    for (const f of list(join(threadsRoot, persona))) {
+      const file = join(threadsRoot, persona, f);
+      if (!f.endsWith(".jsonl") || day(statSync(file).mtime) !== day(new Date())) continue; // 今天没写过就没有今天的花费
+      const events = readFileSync(file, "utf8")
+        .split("\n")
+        .flatMap((l) => {
+          try {
+            return [JSON.parse(l) as HarnessEvent];
+          } catch {
+            return [];
+          }
+        });
+      closed.set(`${persona}/${f.slice(0, -".jsonl".length)}`, { day: day(new Date()), usd: spentToday(events, tz, new Date()) });
+    }
+  const spent = async () => {
+    const now = new Date();
+    let usd = 0;
+    for (const l of logs.values()) usd += spentToday(await l.readAll(), tz, now);
+    for (const [k, c] of closed) if (!logs.has(k) && c.day === day(now)) usd += c.usd;
+    return usd;
+  };
+
   const approvals: Approval[] = [];
+  // 答过的卡是什么结果（答了到 approval/answered 落盘之间有一小段，这段里再答也要说得出结果）
+  const decided = new Map<string, ApprovalChoice>();
   // 最近做完的轮存盘：网关重启后渠道照样能补发
   const recentFile = join(o.data, "recent-turns.json");
   const recent: TurnDone[] = (() => {
@@ -230,6 +289,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       const dir = join(o.data, "threads", key.persona);
       await mkdir(dir, { recursive: true });
       const log = await openJsonlEventLog(join(dir, `${key.thread}.jsonl`), key);
+      logs.set(`${key.persona}/${key.thread}`, log);
       index.sync(await log.readAll()); // 补上索引里还没有的（插入已有的会跳过）
       // 每个分身一个定时器（它的群聊、私聊共用一份 jobs.json；一条线一个会重复触发）
       const scheduler = await schedulerOf(key.persona, dir);
@@ -244,7 +304,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
         cwd,
         timezone: tz,
         // 预算按整个一家子算：分身是模型随时能建的，按分身给额度等于没有上限
-        budget: { dailyUsd: o.dailyUsd ?? 5, timezone: tz, spentToday: () => home.spentToday() },
+        budget: { dailyUsd: o.dailyUsd ?? 5, timezone: tz, spentToday: spent },
         ...(o.inbox ? { inbox: { ...o.inbox, maxWaitMs: 2_000, maxPerTurn: 20 } } : {}),
       });
       memories.push(attachMemory(t, key, { index, mem, onError: (err) => notice(`记忆出错：${String(err).slice(0, 200)}`) }));
@@ -295,8 +355,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       ],
       stop: end.stop,
     };
-    recent.push(turn);
-    if (recent.length > 200) recent.shift();
+    keepTurn(recent, turn);
     try {
       writeJsonFile(recentFile, recent);
     } catch {
@@ -320,7 +379,16 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       return (await home.thread(key)).send(text, opts);
     },
     answer(key, seq, choice) {
-      return runners.get(`${key.persona}/${key.thread}`)?.answer(seq, choice) ?? false;
+      const ok = runners.get(`${key.persona}/${key.thread}`)?.answer(seq, choice) ?? false;
+      if (ok) decided.set(`${key.persona}/${key.thread}#${seq}`, choice);
+      return ok;
+    },
+    async answerAsync(key, seq, choice) {
+      const k = `${key.persona}/${key.thread}`;
+      if (runners.get(k)?.answer(seq, choice)) return decided.set(`${k}#${seq}`, choice), { ok: true };
+      const logged = (await logs.get(k)?.readAll())?.findLast((e) => e.type === "approval/answered" && e.requestSeq === seq);
+      const was = decided.get(`${k}#${seq}`) ?? (logged?.type === "approval/answered" ? logged.choice : undefined);
+      return { ok: false, ...(was ? { was } : {}) };
     },
     async abort(key) {
       runners.get(`${key.persona}/${key.thread}`)?.abort();
