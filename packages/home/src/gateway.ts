@@ -102,7 +102,12 @@ export async function serveGateway(
 ): Promise<{ port: number; close(): Promise<void> }> {
   const clients = o.clients ?? openClients(home.dataDir ?? "", o.token);
   const gate = failGate();
-  const ipOf = (req: IncomingMessage) => req.socket.remoteAddress ?? "?";
+  // 反代后面（RETINUUM_TRUST_PROXY=1）按 X-Forwarded-For 的最右一跳限流：那是紧挨着的代理亲眼看到的地址；
+  // 左边的几跳是客户端自己能写的，信了就能每次换个假 IP 绕过限流。没开时代理后面所有失败共用一个桶。
+  const ipOf = (req: IncomingMessage) => {
+    const hop = process.env.RETINUUM_TRUST_PROXY === "1" ? String(req.headers["x-forwarded-for"] ?? "").split(",").pop()?.trim() : "";
+    return hop || req.socket.remoteAddress || "?";
+  };
 
   const server = createServer((req, res) => void route(req, res).catch(() => !res.headersSent && (res.writeHead(500).end(), undefined)));
   const route = async (req: IncomingMessage, res: ServerResponse) => {

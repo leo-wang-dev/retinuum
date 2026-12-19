@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "setup",
+  "description": "只给本地首次运行页存网关地址；网关的远程页面没有任何 IPC（没有 remote.urls）。",
+  "windows": ["main"],
+  "permissions": ["allow-save-gateway"]
+}
