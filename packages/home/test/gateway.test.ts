@@ -82,6 +82,25 @@ describe("gateway", () => {
     await b.done();
   });
 
+  it("answering over the gateway reports the gateway's real outcome: a card already answered elsewhere is not '允许'", async () => {
+    let step = 0;
+    const b = await boot((ctx) => {
+      if (ctx.messages.at(-1)?.role !== "toolResult") return call("fetch", {});
+      return ++step === 1 ? call("write", { path: join(b.data, "x.txt"), content: "x" }) : "写好了";
+    });
+    const c = await connectGateway(b.url, "secret-token");
+    await b.home.send(b.home.ownerDm("main"), "抓网页然后写文件");
+    await until(() => c.pending().length === 1);
+    const a = c.pending()[0]!;
+    expect(b.home.answer(a.key, a.seq, "deny")).toBe(true); // 终端先拒了，客户端还没听到
+    expect(await c.answerAsync(a.key, a.seq, "once")).toEqual({ ok: false, was: "deny" });
+    expect(await b.home.answerAsync(a.key, a.seq, "once")).toEqual({ ok: false, was: "deny" });
+    await c.stop();
+    await b.gw.close();
+    await expect(c.answerAsync(a.key, a.seq, "once")).rejects.toThrow("断了");
+    await b.home.stop();
+  });
+
   it("rejects malformed requests without dropping the connection", async () => {
     const b = await boot(() => "好");
     const ws = new WebSocket(b.url);

@@ -21,7 +21,7 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
 import { readJsonFile, threadWorkDir, writeJsonFile, type ApprovalChoice, type ThreadKey } from "@retinuum/core";
-import type { Approval, Home, HomeEvent, TurnDone } from "@retinuum/home";
+import { isProactive, type Approval, type Home, type HomeEvent, type TurnDone } from "@retinuum/home";
 
 /** 渠道收到的一条消息（已经解析成文字）。 */
 export interface ChannelMessage {
@@ -140,13 +140,18 @@ export function createChannel(o: ChannelOptions) {
   const buffers = new Map<string, string[]>();
   const chains = new Map<string, Promise<unknown>>();
   const storeFile = join(o.data, "channels", `${name}.json`);
-  let fresh = !existsSync(storeFile);
+  // 第一次开这个渠道：建渠道这一刻已有的轮不补发（之后、start 之前做完的照常发）
+  const before = existsSync(storeFile) ? undefined : home.recentTurns().map((t) => t.id);
   // cards：审批编号 → 卡（handle 空 = 还在发）
   const store: { delivered: string[]; cards: Record<string, { handle: string; key: string; seq: number }> } = readJsonFile(storeFile, () => ({ delivered: [], cards: {} }), (s) => log(s));
   const sending = new Set<string>();
   const save = () => {
     try {
-      if (store.delivered.length > 500) store.delivered.splice(0, store.delivered.length - 500);
+      // 只留 Home 还会再给的（最近的轮 + 欠着的推送）：按条数截会把 Home 还留着的推送截掉，重启后重发
+      if (store.delivered.length > 1000) {
+        const live = new Set(home.recentTurns().map((t) => t.id));
+        store.delivered = store.delivered.filter((id) => live.has(id));
+      }
       writeJsonFile(storeFile, store);
     } catch (err) {
       log(`渠道记录没存上：${err instanceof Error ? err.message : err}`);
@@ -258,17 +263,19 @@ export function createChannel(o: ChannelOptions) {
     const m = /^([yan])\s*#?(\d+)$/i.exec(text.trim());
     if (!m) return false;
     const choice = ({ y: "once", a: "always", n: "deny" } as const)[m[1]!.toLowerCase() as "y" | "a" | "n"];
-    const r = answer(Number(m[2]), choice, o.ownerId!);
+    const r = await answer(Number(m[2]), choice, o.ownerId!);
     await out.reply(to, r.text);
     return true;
   }
 
-  /** 答第 n 张审批卡（卡片按钮或文字）。只有主人能批。 */
-  function answer(n: number, choice: "once" | "always" | "deny", by: string): { ok: boolean; text: string } {
+  /** 答第 n 张审批卡（卡片按钮或文字）。只有主人能批。结果以网关为准（过期了、别处先答了都如实说）。 */
+  async function answer(n: number, choice: "once" | "always" | "deny", by: string): Promise<{ ok: boolean; text: string }> {
     if (!o.ownerId || by !== o.ownerId) return { ok: false, text: "只有主人能批" };
     const a = home.pending().find((x) => x.n === n);
     if (!a) return { ok: false, text: `没有在等的 #${n}（可能已经处理过了）` };
-    return home.answer(a.key, a.seq, choice) ? { ok: true, text: CHOICE_TEXT[choice] } : { ok: false, text: `#${n} 已经处理过了` };
+    const r = await home.answerAsync(a.key, a.seq, choice).catch(() => undefined);
+    if (!r) return { ok: false, text: `#${n} 没答上：和网关的连接断了，稍后再试` };
+    return r.ok ? { ok: true, text: CHOICE_TEXT[choice] } : { ok: false, text: `#${n} 已经处理过了${r.was ? `（${CHOICE_TEXT[r.was]}）` : ""}` };
   }
 
   function sendApproval(a: Approval) {
@@ -345,8 +352,7 @@ export function createChannel(o: ChannelOptions) {
     }
     // 主人私聊里，没人说话、是定时任务或别的分身来信引起的一轮：推到主人私聊。
     // 有主人或渠道里的人说话的一轮由说话的那边回（终端、别的渠道），这里不推（定时任务和分身来信也带 msgId，不能按 msgId 判断）
-    const proactive = t.sources.length > 0 && t.sources.every((s) => s !== "owner" && s !== "channel");
-    if (push && o.ownerId && t.key.trust.kind === "owner" && t.key.thread === "owner-dm" && proactive && (t.text || files.length)) {
+    if (push && o.ownerId && isProactive(t)) {
       const prefix = t.key.persona === "main" ? "" : `**[${t.key.persona}]** `;
       void serial(keyStr(t.key), () => sendAll("owner", t.text || noFiles.trim() ? prefix + (t.text + noFiles).trim() : "")).then(done);
       return;
@@ -373,12 +379,11 @@ export function createChannel(o: ChannelOptions) {
     /** 开始听一家子的事件：补发没发出去的回复、在等的审批补卡、答完的旧卡改掉。 */
     start() {
       unsub = home.subscribe(onHome);
-      if (fresh) {
-        // 第一次开这个渠道：之前的轮不补发
-        store.delivered = home.recentTurns().map((t) => t.id);
-        save();
-        fresh = false; // 只有第一次：之后再 start（重连后补发）照常补
-      } else for (const t of home.recentTurns()) deliver(t);
+      if (before && !existsSync(storeFile)) {
+        store.delivered = before;
+        save(); // 只有第一次：之后再 start（重连后补发）照常补
+      }
+      for (const t of home.recentTurns()) deliver(t);
       const pending = home.pending();
       for (const a of pending) sendApproval(a);
       const still = new Set(pending.map((a) => String(a.n)));

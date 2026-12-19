@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
 import type { LlmClient } from "@retinuum/core";
-import { startHome, type Home } from "@retinuum/home";
+import { connectGateway, serveGateway, startHome, type Home, type HomeEvent, type TurnDone } from "@retinuum/home";
 import { describe, expect, it } from "vitest";
 import { createChannel, type ChannelMessage, type ChannelOptions } from "../src/index.ts";
 
@@ -158,12 +158,87 @@ describe("channel", () => {
     await home.stop();
   });
 
+  it("over the gateway, a card answered elsewhere first is reported as already handled with the real result, not '已允许'", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const home = await homeOf(data, (ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "好" : call("bash", { command: `echo > ${join(data, "z.txt")}` })));
+    const gw = await serveGateway(home, { token: "t" });
+    const client = await connectGateway(`ws://127.0.0.1:${gw.port}`, "t");
+    const { ch, sent } = channelOf(client, data);
+    await ch.receive(grp("写", "u_zs"));
+    await until(() => client.pending().length === 1);
+    const a = client.pending()[0]!;
+    home.answer(a.key, a.seq, "deny"); // 终端先拒了，渠道这边还没听到
+    expect(await ch.answer(a.n, "once", "u_owner")).toEqual({ ok: false, text: `#${a.n} 已经处理过了（已拒绝）` });
+    await ch.receive(dm(`y ${a.n}`));
+    await until(() => sent.some((s) => s.op === "reply" && s.text.startsWith(`#${a.n}`)));
+    expect(sent.some((s) => s.text === "已允许这一次")).toBe(false);
+    await ch.stop();
+    await client.stop();
+    await gw.close();
+    await home.stop();
+  });
+
+  it("a scheduled result that finished while no channel was up is pushed later, even after 200 group turns; also on a channel's very first start", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const home = await homeOf(data, () => "到点了");
+    const a = channelOf(home, data);
+    await a.ch.stop(); // 渠道断了
+    let turns = 0;
+    home.subscribe((e) => void (e.type === "turn-done" && turns++));
+    await home.send(home.ownerDm("main"), "提醒喝水", { source: "schedule", msgId: "job:1" });
+    await until(() => turns === 1);
+    const group = { persona: "main", thread: "busy", trust: { kind: "group" as const, id: "busy" } };
+    for (let i = 0; i < 201; i++) {
+      await home.send(group, `第 ${i} 条`, { source: "channel", external: true, msgId: `x:busy:${i}` });
+      await until(() => turns === i + 2);
+    }
+    const b = channelOf(home, data);
+    await until(() => b.sent.some((s) => s.op === "owner" && s.text === "到点了"));
+    await b.ch.stop();
+    // 另一个渠道第一次开：建好了、还没 start 时做完的推送也要推（之前的不补）
+    const { out, sent } = fakeOut();
+    const fresh = createChannel({ home, data, name: "fresh", out, ownerId: "u_owner" });
+    await home.send(home.ownerDm("main"), "提醒吃药", { source: "schedule", msgId: "job:2" });
+    await until(() => turns === 203);
+    fresh.start();
+    await until(() => sent.length === 1);
+    await sleep(200);
+    expect(sent).toEqual([{ op: "owner", text: "到点了" }]);
+    await fresh.stop();
+    await home.stop();
+  }, 60_000);
+
+  it("the sent-record is trimmed to what the home still offers: a delivered push kept by the home is not resent after 1000 busier turns", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const owner = { kind: "owner" as const, id: "leo" };
+    const turn = (id: string, extra: Partial<TurnDone>): TurnDone => ({ id, key: { persona: "main", thread: "owner-dm", trust: owner }, msgIds: [], sources: ["schedule"], text: "到点了", files: [], stop: "done", ...extra });
+    const push = turn("p#1", {});
+    let recent: TurnDone[] = [];
+    let fn: (e: HomeEvent) => void = () => {};
+    const home = { recentTurns: () => [...recent], pending: () => [], subscribe: (f: (e: HomeEvent) => void) => ((fn = f), () => {}) } as unknown as Home;
+    const a = channelOf(home, data);
+    recent = [push];
+    fn({ type: "turn-done", turn: push });
+    await until(() => a.sent.length === 1);
+    for (let i = 0; i < 1001; i++) {
+      const t = turn(`g#${i}`, { key: { persona: "main", thread: "g", trust: { kind: "group", id: "g" } }, msgIds: [`test:g:m${i}`], sources: ["channel"] });
+      recent = [push, ...recent.slice(1), t].filter((x, j, all) => x === push || j > all.length - 201);
+      fn({ type: "turn-done", turn: t });
+    }
+    await until(() => a.sent.length === 1002);
+    await a.ch.stop();
+    const b = channelOf(home, data);
+    await sleep(100);
+    expect(b.sent).toEqual([]);
+    await b.ch.stop();
+  });
+
   it("only the owner can answer; an unknown number says so", async () => {
     const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
     const home = await homeOf(data, () => "好");
     const { ch } = channelOf(home, data);
-    expect(ch.answer(1, "once", "u_zs")).toEqual({ ok: false, text: "只有主人能批" });
-    expect(ch.answer(99, "once", "u_owner").ok).toBe(false);
+    expect(await ch.answer(1, "once", "u_zs")).toEqual({ ok: false, text: "只有主人能批" });
+    expect((await ch.answer(99, "once", "u_owner")).ok).toBe(false);
     await ch.stop();
     await home.stop();
   });

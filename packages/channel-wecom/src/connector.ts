@@ -242,7 +242,7 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     const task = String(ev.task_id ?? ev.template_card_event?.task_id ?? "");
     const m = /^rt_approve:(\d+):(once|always|deny)$/.exec(key);
     if (!m) return;
-    const r = channel.answer(Number(m[1]), m[2] as "once" | "always" | "deny", String(f.body?.from?.userid ?? ""));
+    const r = await channel.answer(Number(m[1]), m[2] as "once" | "always" | "deny", String(f.body?.from?.userid ?? ""));
     if (r.text === "只有主人能批") return;
     await socket.request(
       "aibot_respond_update_msg",
