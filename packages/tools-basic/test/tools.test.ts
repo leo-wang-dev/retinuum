@@ -1,10 +1,11 @@
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { renameSync, rmSync, symlinkSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadKey } from "@retinuum/core";
 import type { ToolContext } from "@retinuum/loop";
 import { beforeEach, describe, expect, it } from "vitest";
-import { basicTools, bash, edit, read, write } from "../src/index.ts";
+import { basicTools, bash, edit, read, SENT_FILE_PREFIX, write, type Confine } from "../src/index.ts";
 import { HeadTail, clipMiddle } from "../src/util.ts";
 
 const key: ThreadKey = { persona: "main", thread: "t", trust: { kind: "owner", id: "leo" } };
@@ -166,5 +167,67 @@ describe("send_file", () => {
     await truncate(join(ctx.cwd, "big"), MAX_SEND_BYTES + 1);
     expect(text(await sendFile.execute({ path: "big" }, ctx))).toContain("超过");
     expect(sendFile.outbound).toBe(true);
+  });
+});
+
+describe("confined file tools: the path can't be swapped between confine and the open (TOCTOU)", () => {
+  const group: ThreadKey = { persona: "main", thread: "g", trust: { kind: "group", id: "g1" } };
+  let work: string;
+  let outside: string;
+  let g: ToolContext;
+  const byName = (confine: Confine) => Object.fromEntries(basicTools({ confine }).map((t) => [t.tool.name, t]));
+
+  beforeEach(async () => {
+    const root = await realpath(ctx.cwd);
+    work = join(root, "work");
+    outside = join(root, "outside");
+    await mkdir(join(work, "sub"), { recursive: true });
+    await mkdir(outside);
+    await writeFile(join(outside, "secret.txt"), "SECRET");
+    await writeFile(join(work, "sub", "secret.txt"), "mine");
+    await writeFile(join(work, "f.txt"), "mine");
+    g = { ...ctx, key: group };
+  });
+
+  /** 像 confine 一样给出工作目录里的路径（检查时确实在里面）；返回之前，群的命令（模拟）把 victim 换成指向 target 的符号链接。 */
+  const swapping = (victim: string, target: string): Confine => (_k, _c, path) => {
+    renameSync(join(work, victim), join(work, `${victim}.real`));
+    symlinkSync(target, join(work, victim));
+    return join(work, path);
+  };
+  const restore = (victim: string) => {
+    rmSync(join(work, victim));
+    renameSync(join(work, `${victim}.real`), join(work, victim));
+  };
+  const calls = [["read", {}], ["write", { content: "PWNED" }], ["edit", { old_text: "SECRET", new_text: "PWNED" }], ["send_file", {}]] as const;
+
+  it("a directory swapped for a symlink: read / write / edit / send_file all refuse, the outside file is untouched", async () => {
+    for (const [name, args] of calls) {
+      const r = await byName(swapping("sub", outside))[name]!.execute({ path: "sub/secret.txt", ...args }, g);
+      restore("sub");
+      expect(r.isError, name).toBe(true);
+      expect(text(r)).not.toContain("SECRET");
+    }
+    expect(await readFile(join(outside, "secret.txt"), "utf8")).toBe("SECRET");
+  });
+
+  it("the file itself swapped for a symlink: refused too", async () => {
+    for (const [name, args] of calls) {
+      const r = await byName(swapping("f.txt", join(outside, "secret.txt")))[name]!.execute({ path: "f.txt", ...args }, g);
+      restore("f.txt");
+      expect(r.isError, name).toBe(true);
+      expect(text(r)).not.toContain("SECRET");
+    }
+    expect(await readFile(join(outside, "secret.txt"), "utf8")).toBe("SECRET");
+  });
+
+  it("without a swap the confined tools work as usual (new nested dirs, overwrite, edit, send_file)", async () => {
+    const tools = byName((_k, _c, p) => join(work, p));
+    expect((await tools.write!.execute({ path: "new/deep/a.txt", content: "abc def" }, g)).isError).toBeFalsy();
+    expect((await tools.edit!.execute({ path: "new/deep/a.txt", old_text: "abc", new_text: "x" }, g)).isError).toBeFalsy();
+    expect(text(await tools.read!.execute({ path: "new/deep/a.txt" }, g))).toBe("x def");
+    expect((await tools.write!.execute({ path: "sub/secret.txt", content: "短" }, g)).isError).toBeFalsy();
+    expect(await readFile(join(work, "sub", "secret.txt"), "utf8")).toBe("短");
+    expect(text(await tools.send_file!.execute({ path: "f.txt" }, g))).toBe(SENT_FILE_PREFIX + join(work, "f.txt"));
   });
 });
