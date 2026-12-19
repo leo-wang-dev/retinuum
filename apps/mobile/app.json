@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "Retinuum",
+    "slug": "retinuum",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "bundleIdentifier": "dev.retinuum.app",
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "分身要你的位置时（你在设置里打开了「定位」）才读一次。",
+        "NSCameraUsageDescription": "扫配对二维码。"
+      }
+    },
+    "plugins": [
+      "expo-secure-store",
+      ["expo-notifications", { "mode": "development" }],
+      ["expo-location", { "locationWhenInUsePermission": "分身要你的位置时（你在设置里打开了「定位」）才读一次。" }],
+      ["expo-camera", { "cameraPermission": "扫配对二维码。", "recordAudioAndroid": false }]
+    ]
+  }
+}

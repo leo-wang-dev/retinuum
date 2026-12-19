@@ -16,6 +16,7 @@ import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { join, resolve } from "node:path";
 import { gatewayToken } from "./boot.ts";
 import { openClients, type ClientRecord, type ClientRole, type ClientScope, type Clients } from "./clients.ts";
+import { parseCapabilities, type Devices, type NodeLink, type NodeResult } from "./devices.ts";
 import { keepTurn, type AnswerResult, type Approval, type Home, type HomeEvent, type TurnDone } from "./index.ts";
 
 export type ClientMsg =
@@ -27,12 +28,19 @@ export type ClientMsg =
   /** 主人才能读：有哪些线、某条线的日志（控制台用）。 */
   | { id: number; type: "threads" }
   | { id: number; type: "status" }
-  | { id: number; type: "history"; persona: string; thread: string; before?: number; limit?: number };
+  | { id: number; type: "history"; persona: string; thread: string; before?: number; limit?: number }
+  /** 主人给这台设备要一把 node 令牌（名字 <这把 owner 令牌的名字>-node，换掉旧的）：手机 App 开「设备节点」时用。 */
+  | { id: number; type: "node-token" }
+  /** node：报上能力（devices.ts）；回调用结果。 */
+  | { type: "node/advertise"; capabilities: unknown }
+  | NodeResult;
 
 export type ServerMsg =
   /** client：令牌的名字（网关给 adapter 的 msgId 加的前缀就是它）；scope：adapter 的范围（桥据此知道自己的线前缀）。 */
   | { type: "ready"; protocol: number; role: ClientRole; client: string; scope?: ClientScope; owner: ThreadKey["trust"]; personas: Persona[]; pending: Approval[]; recent: TurnDone[]; memory: boolean; sandbox: boolean; data?: string }
   | { type: "home"; event: HomeEvent }
+  /** 给 node：调它的一个能力，回 node/result。 */
+  | { type: "node/invoke"; id: string; capability: string; args: unknown }
   /** 每条回复都带上最新的分身列表：分身随时可能被模型写出来，客户端据此更新。 */
   | { type: "reply"; id: number; ok: true; value?: unknown; personas: Persona[] }
   | { type: "reply"; id: number; ok: false; error: string; personas: Persona[] };
@@ -98,7 +106,7 @@ function forAdapter(e: HomeEvent, mine: (k: ThreadKey) => boolean): HomeEvent | 
 
 export async function serveGateway(
   home: Home,
-  o: { token: string; port?: number; host?: string; clients?: Clients; routes?: Route[] },
+  o: { token: string; port?: number; host?: string; clients?: Clients; routes?: Route[]; devices?: Devices },
 ): Promise<{ port: number; close(): Promise<void> }> {
   const clients = o.clients ?? openClients(home.dataDir ?? "", o.token);
   const gate = failGate();
@@ -192,14 +200,18 @@ export async function serveGateway(
   wss.on("connection", (ws: WsSocket, req: IncomingMessage) => {
     let unsub: (() => void) | undefined;
     let client: ClientRecord | undefined;
+    let node: NodeLink | undefined;
     alive.set(ws, true);
     ws.on("pong", () => alive.set(ws, true));
+    // 帧超过 maxPayload（设备回的结果太大等）：ws 自己以 1009 关掉这条连接，再发 error；没人接 error 的话整个网关进程会崩
+    ws.on("error", () => {});
     // 连上来 5 秒内不报口令就断
     const timer = setTimeout(() => ws.close(4001, "hello timeout"), 5000);
     ws.on("close", () => {
       clearTimeout(timer);
       who.delete(ws);
       unsub?.();
+      node?.detach(); // 在等这台设备的调用立刻失败
     });
     ws.on("message", (raw) => void handle(raw).catch(() => ws.close(4000, "bad message"))); // 处理里任何错都只断这一个连接，不打崩网关
     const prefixOf = () => client?.scope?.threadPrefix ?? "";
@@ -242,10 +254,24 @@ export async function serveGateway(
         });
         return;
       }
-      if (m.type === "hello" || typeof m.id !== "number") return;
+      if (client.role === "node" && (m.type === "node/advertise" || m.type === "node/result")) {
+        if (!o.devices) return;
+        if (m.type === "node/result") return node?.result(m);
+        // 能力表不合格：断开这条连接（App 是自己的，格式错了是 bug）
+        let caps;
+        try {
+          caps = parseCapabilities(m.capabilities);
+        } catch {
+          return ws.close(4000, "bad capabilities");
+        }
+        node?.detach();
+        node = o.devices.attach(client.name, caps, (x) => send(ws, x));
+        return;
+      }
+      if (m.type === "hello" || m.type === "node/advertise" || m.type === "node/result" || typeof m.id !== "number") return;
       const reply = (r: { ok: true; value?: unknown } | { ok: false; error: string }) => send(ws, { type: "reply", id: m.id, ...r, personas: home.personas() } as ServerMsg);
       try {
-        if (client.role === "owner") reply({ ok: true, value: await ownerCall(m) });
+        if (client.role === "owner") reply({ ok: true, value: await ownerCall(m, client) });
         else if (client.role === "adapter") reply({ ok: true, value: await adapterCall(client, m) });
         else throw new Error("设备节点不能发这个");
       } catch (err) {
@@ -254,7 +280,7 @@ export async function serveGateway(
     };
   });
 
-  const ownerCall = async (m: Exclude<ClientMsg, { type: "hello" }>): Promise<unknown> => {
+  const ownerCall = async (m: Exclude<ClientMsg, { type: "hello" } | { type: "node/advertise" } | NodeResult>, c: ClientRecord): Promise<unknown> => {
     if (m.type === "send") {
       if (!isKey(m.key) || typeof m.text !== "string") throw new Error("send 要 key 和 text");
       return home.send(m.key, m.text, m.opts);
@@ -277,11 +303,15 @@ export async function serveGateway(
       if (!ID.test(m.persona) || !ID.test(m.thread)) throw new Error("history 要 persona 和 thread");
       return readHistory(home.dataDir, m.persona, m.thread, m.before, m.limit);
     }
+    if (m.type === "node-token") {
+      const name = `${c.name}-node`;
+      return { name, token: clients.add(name, "node") };
+    }
     throw new Error(`不认识的 type ${(m as { type: string }).type}`);
   };
 
   /** adapter：只能往自己前缀下的线投消息、叫停这些线；trust、来源、沾染由网关按它的范围定，不信它送来的。 */
-  const adapterCall = async (c: ClientRecord, m: Exclude<ClientMsg, { type: "hello" }>): Promise<unknown> => {
+  const adapterCall = async (c: ClientRecord, m: Exclude<ClientMsg, { type: "hello" } | { type: "node/advertise" } | NodeResult>): Promise<unknown> => {
     const k = m as { key?: Partial<ThreadKey> };
     if (m.type === "send") {
       if (typeof m.text !== "string") throw new Error("send 要 text");

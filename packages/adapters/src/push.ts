@@ -42,7 +42,7 @@ export interface PushOptions {
   fetch?: typeof fetch;
 }
 
-export function startPush(home: Home, o: PushOptions): { route: Route; stop(): void } {
+export function startPush(home: Home, o: PushOptions): { route: Route; stop(): void; sign(key: ThreadKey, seq: number): string } {
   const dir = join(o.data, "push");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const log = o.log ?? (() => {});
@@ -136,5 +136,6 @@ export function startPush(home: Home, o: PushOptions): { route: Route; stop(): v
     }
     return ctx.json(404, { error: "没有这个" }), true;
   };
-  return { route, stop: unsub };
+  // sign 给 APNs（apns.ts）用：同一个签名，手机锁屏按钮也走 /push/answer
+  return { route, stop: unsub, sign };
 }
