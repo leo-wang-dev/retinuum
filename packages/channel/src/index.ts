@@ -18,10 +18,10 @@
  * 审批（push 的渠道）：发到主人私聊，带编号；有卡片按钮的渠道用按钮，都能回 `y 3` / `a 3` / `n 3`（编号必须带：
  * 单回一个 y 可能是在回答模型的「要继续吗」）。编号由 Home 统一编、存盘，终端和各渠道是同一个号。
  */
-import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { readJsonFile, threadWorkDir, writeJsonFile, type ApprovalChoice, type ThreadKey } from "@retinuum/core";
-import type { Approval, Home, HomeEvent, TurnDone } from "@retinuum/home";
+import { isProactive, type Approval, type Home, type HomeEvent, type TurnDone } from "@retinuum/home";
 
 /** 渠道收到的一条消息（已经解析成文字）。 */
 export interface ChannelMessage {
@@ -31,19 +31,24 @@ export interface ChannelMessage {
   sender: string;
   senderName?: string;
   group: boolean;
+  /** 群名（平台给了才有）。群成员可以改，按外部内容：只放进别人的话和前情里，不放进主人的话。 */
+  groupName?: string;
   /** 群里是否 @ 了机器人。 */
   mentioned?: boolean;
   text: string;
   /** 被引用的那条消息的文字。 */
   quote?: string;
-  /** 附件：渠道给出下载办法，这里决定存哪（这条线的工作目录下的 files/）。 */
-  files?: { name: string; kind: "图片" | "文件" | "语音" | "视频"; save(dest: string): Promise<void> }[];
+  /** 附件：渠道给出下载办法，这里决定存哪（这条线的工作目录下的 files/）。
+   *  下载完才知道真实文件名的（企微）：save 返回它，文件改用这个名字。 */
+  files?: { name: string; kind: "图片" | "文件" | "语音" | "视频"; save(dest: string): Promise<void | string> }[];
 }
 
 /** 回到哪：会话 +（可选）回复哪条消息。 */
 export interface Target {
   conversation: string;
   messageId?: string;
+  /** 群里提问的人（渠道给的 sender）：钉钉回复时 @ 他。记在消息编号里，重启后补发也有。 */
+  sender?: string;
 }
 
 /** 各渠道要提供的：怎么发。 */
@@ -62,6 +67,8 @@ export interface ChannelOutbound {
   sendFile?(to: Target | "owner", path: string): Promise<void>;
   /** 收到要处理的消息时给个「在处理」的提示（飞书点表情、钉钉/企微的输入中……）。 */
   working?(to: Target): Promise<void>;
+  /** 这一轮结束了、没有文字也没有文件要发（企微据此收掉「正在处理」的气泡）。 */
+  noReply?(to: Target): Promise<void>;
 }
 
 export interface ChannelOptions {
@@ -125,9 +132,18 @@ export function approvalText(a: Approval): string {
   return `**${a.name}**（${where}）\n\`\`\`\n${shown}\n\`\`\`\n原因：${a.reason}`;
 }
 
+const readText = (p: string) => {
+  try {
+    return readFileSync(p, "utf8");
+  } catch {
+    return undefined;
+  }
+};
 const safeName = (s: string) => s.replace(/[^\w.\u4e00-\u9fff-]/g, "_").replace(/^\.+/, "_").slice(0, 80) || "file";
 // 别人的名字和话里冒充主人的标记去掉（主人说的话单独投、不包外部标记）
 const unOwner = (s: string) => s.replace(/[\u200b-\u200f\u2060\ufeff]/g, "").replace(/[（(【\[]\s*主\s*人\s*[）)】\]]/g, "");
+// 群名：一行、不带方括号、不冒充主人、不超过 40 字
+const cleanGroupName = (s: string) => unOwner(s).replace(/[\s\[\]]+/g, " ").trim().slice(0, 40);
 
 export function createChannel(o: ChannelOptions) {
   const { home, out, name } = o;
@@ -140,13 +156,18 @@ export function createChannel(o: ChannelOptions) {
   const buffers = new Map<string, string[]>();
   const chains = new Map<string, Promise<unknown>>();
   const storeFile = join(o.data, "channels", `${name}.json`);
-  let fresh = !existsSync(storeFile);
+  // 第一次开这个渠道：建渠道这一刻已有的轮不补发（之后、start 之前做完的照常发）
+  const before = existsSync(storeFile) ? undefined : home.recentTurns().map((t) => t.id);
   // cards：审批编号 → 卡（handle 空 = 还在发）
   const store: { delivered: string[]; cards: Record<string, { handle: string; key: string; seq: number }> } = readJsonFile(storeFile, () => ({ delivered: [], cards: {} }), (s) => log(s));
   const sending = new Set<string>();
   const save = () => {
     try {
-      if (store.delivered.length > 500) store.delivered.splice(0, store.delivered.length - 500);
+      // 只留 Home 还会再给的（最近的轮 + 欠着的推送）：按条数截会把 Home 还留着的推送截掉，重启后重发
+      if (store.delivered.length > 1000) {
+        const live = new Set(home.recentTurns().map((t) => t.id));
+        store.delivered = store.delivered.filter((id) => live.has(id));
+      }
       writeJsonFile(storeFile, store);
     } catch (err) {
       log(`渠道记录没存上：${err instanceof Error ? err.message : err}`);
@@ -169,21 +190,37 @@ export function createChannel(o: ChannelOptions) {
   const ownerAll = async (text: string) => {
     for (const p of chunks(text, max)) await out.toOwner(p);
   };
-  const msgIdOf = (m: Pick<ChannelMessage, "conversation" | "messageId">) => `${name}:${m.conversation}:${m.messageId}`;
+  // 群消息的编号带上提问的人：回复（含重启后补发）知道该 @ 谁
+  const msgIdOf = (m: Pick<ChannelMessage, "conversation" | "messageId" | "group" | "sender">) => `${name}:${m.conversation}:${m.messageId}${m.group && ID.test(m.sender) ? `:${m.sender}` : ""}`;
 
   async function saveFiles(key: ThreadKey, m: ChannelMessage): Promise<string[]> {
     const lines: string[] = [];
     for (const [i, f] of (m.files ?? []).entries()) {
       const base = threadWorkDir(join(o.data, "work"), key);
       const dir = join(base, "files");
-      const dest = join(dir, `${safeName(m.messageId)}-${i}-${safeName(f.name)}`);
+      const prefix = `${safeName(m.messageId)}-${i}-`;
+      let dest = join(dir, prefix + safeName(f.name));
+      let shown = f.name;
       try {
         mkdirSync(dir, { recursive: true });
         // files/ 在这条线能写的地方：被换成指向别处的链接时不写（否则附件能写到工作目录外面）
         if (realpathSync(dir) !== join(realpathSync(base), "files")) throw new Error("附件目录不对");
-        // 同一条消息又推了一次：文件已经在了，不再下
-        if (!existsSync(dest)) await f.save(dest);
-        lines.push(`[${f.kind} ${f.name}，已存到 ${dest}]`);
+        // 同一条消息又推了一次：文件已经在了，不再下。改过名的看记下的真实文件名（重启后重放时下载链接多半已过期）
+        const mark = join(dir, `.${prefix}name`);
+        const renamed = existsSync(dest) ? undefined : readText(mark);
+        const real = existsSync(dest) ? undefined : renamed && existsSync(join(dir, prefix + safeName(renamed))) ? renamed : await f.save(dest);
+        if (typeof real === "string" && real && safeName(real) !== safeName(f.name)) {
+          // 下载完才知道的真实文件名：改名（同一条又推了一次、已经有改好名的，就用它）
+          const named = join(dir, prefix + safeName(real));
+          if (existsSync(named)) rmSync(dest, { force: true });
+          else renameSync(dest, named);
+          dest = named;
+          shown = real;
+          try {
+            writeFileSync(mark, real);
+          } catch {} // 没记上：重放时再下一次
+        }
+        lines.push(`[${f.kind} ${shown}，已存到 ${dest}]`);
       } catch (err) {
         log(`附件没下载下来：${err instanceof Error ? err.message : err}`);
         lines.push(`[${f.kind} ${f.name}（没下载下来）]`);
@@ -234,13 +271,14 @@ export function createChannel(o: ChannelOptions) {
 
     if (o.listedGroupsOnly && !o.groups?.[m.conversation]) return;
     const persona = o.groups?.[m.conversation] ?? "main";
+    const where = m.groupName && cleanGroupName(m.groupName) ? ` · ${cleanGroupName(m.groupName)}` : "";
     if (requireMention && !m.mentioned) {
       const b = buffers.get(m.conversation) ?? [];
       buffers.delete(m.conversation); // 重新放到最后：最久没动静的群先被挤掉
       if (buffers.size >= 500) buffers.delete(buffers.keys().next().value!);
       const files = (m.files ?? []).map((f) => `[${f.kind} ${f.name}]`).join(" "); // 没 @ 的不下载附件，只记有过
       const line = `${isOwner ? m.text : unOwner(m.text)}${files ? " " + files : ""}`;
-      b.push(`[${who}${isOwner ? "（主人）" : ""}] ${line.length > 1000 ? line.slice(0, 1000) + "…" : line}`);
+      b.push(`[${who}${isOwner ? "（主人）" : where}] ${line.length > 1000 ? line.slice(0, 1000) + "…" : line}`);
       if (b.length > BUFFER_LINES) b.shift();
       buffers.set(m.conversation, b);
       return;
@@ -250,7 +288,7 @@ export function createChannel(o: ChannelOptions) {
     buffers.delete(m.conversation);
     // 前情单独投一件（按外部内容），不和主人的话混在一起：压缩时主人原话只认 owner 来源
     if (before.length) await home.send(key, `群里之前的消息：\n${before.join("\n")}`, { source: "channel", external: true, msgId: `${msgIdOf(m)}#before` });
-    await deliverTo(key, m, isOwner ? `[${who}（主人）] ${m.text}` : `[${who}] ${unOwner(m.text)}`, { owner: isOwner, withBacklog: before.length > 0 });
+    await deliverTo(key, m, isOwner ? `[${who}（主人）] ${m.text}` : `[${who}${where}] ${unOwner(m.text)}`, { owner: isOwner, withBacklog: before.length > 0 });
   }
 
   /** 主人私聊里回 y 3 / a 3 / n 3：批第 3 张卡。是的话返回 true（这句不再当成对 main 说的话）。 */
@@ -258,17 +296,19 @@ export function createChannel(o: ChannelOptions) {
     const m = /^([yan])\s*#?(\d+)$/i.exec(text.trim());
     if (!m) return false;
     const choice = ({ y: "once", a: "always", n: "deny" } as const)[m[1]!.toLowerCase() as "y" | "a" | "n"];
-    const r = answer(Number(m[2]), choice, o.ownerId!);
+    const r = await answer(Number(m[2]), choice, o.ownerId!);
     await out.reply(to, r.text);
     return true;
   }
 
-  /** 答第 n 张审批卡（卡片按钮或文字）。只有主人能批。 */
-  function answer(n: number, choice: "once" | "always" | "deny", by: string): { ok: boolean; text: string } {
+  /** 答第 n 张审批卡（卡片按钮或文字）。只有主人能批。结果以网关为准（过期了、别处先答了都如实说）。 */
+  async function answer(n: number, choice: "once" | "always" | "deny", by: string): Promise<{ ok: boolean; text: string }> {
     if (!o.ownerId || by !== o.ownerId) return { ok: false, text: "只有主人能批" };
     const a = home.pending().find((x) => x.n === n);
     if (!a) return { ok: false, text: `没有在等的 #${n}（可能已经处理过了）` };
-    return home.answer(a.key, a.seq, choice) ? { ok: true, text: CHOICE_TEXT[choice] } : { ok: false, text: `#${n} 已经处理过了` };
+    const r = await home.answerAsync(a.key, a.seq, choice).catch(() => undefined);
+    if (!r) return { ok: false, text: `#${n} 没答上：和网关的连接断了，稍后再试` };
+    return r.ok ? { ok: true, text: CHOICE_TEXT[choice] } : { ok: false, text: `#${n} 已经处理过了${r.was ? `（${CHOICE_TEXT[r.was]}）` : ""}` };
   }
 
   function sendApproval(a: Approval) {
@@ -338,15 +378,15 @@ export function createChannel(o: ChannelOptions) {
     const ours = t.msgIds.filter((id) => id.startsWith(`${name}:`));
     const last = ours.at(-1);
     if (last) {
-      const [, conversation, mid] = last.split(":");
-      const to = { conversation: conversation!, messageId: mid!.replace(/#.*/, "") };
-      void serial(keyStr(t.key), () => sendAll(to, text.trim())).then(done);
+      const [, conversation, mid, sender] = last.replace(/#.*/, "").split(":");
+      const to: Target = { conversation: conversation!, messageId: mid!, ...(sender ? { sender } : {}) };
+      // 没有文字也没有文件：告诉渠道这一轮结束了（企微收气泡）
+      void serial(keyStr(t.key), () => (text.trim() || files.length ? sendAll(to, text.trim()) : out.noReply?.(to) ?? Promise.resolve())).then(done);
       return;
     }
     // 主人私聊里，没人说话、是定时任务或别的分身来信引起的一轮：推到主人私聊。
     // 有主人或渠道里的人说话的一轮由说话的那边回（终端、别的渠道），这里不推（定时任务和分身来信也带 msgId，不能按 msgId 判断）
-    const proactive = t.sources.length > 0 && t.sources.every((s) => s !== "owner" && s !== "channel");
-    if (push && o.ownerId && t.key.trust.kind === "owner" && t.key.thread === "owner-dm" && proactive && (t.text || files.length)) {
+    if (push && o.ownerId && isProactive(t)) {
       const prefix = t.key.persona === "main" ? "" : `**[${t.key.persona}]** `;
       void serial(keyStr(t.key), () => sendAll("owner", t.text || noFiles.trim() ? prefix + (t.text + noFiles).trim() : "")).then(done);
       return;
@@ -373,12 +413,11 @@ export function createChannel(o: ChannelOptions) {
     /** 开始听一家子的事件：补发没发出去的回复、在等的审批补卡、答完的旧卡改掉。 */
     start() {
       unsub = home.subscribe(onHome);
-      if (fresh) {
-        // 第一次开这个渠道：之前的轮不补发
-        store.delivered = home.recentTurns().map((t) => t.id);
-        save();
-        fresh = false; // 只有第一次：之后再 start（重连后补发）照常补
-      } else for (const t of home.recentTurns()) deliver(t);
+      if (before && !existsSync(storeFile)) {
+        store.delivered = before;
+        save(); // 只有第一次：之后再 start（重连后补发）照常补
+      }
+      for (const t of home.recentTurns()) deliver(t);
       const pending = home.pending();
       for (const a of pending) sendApproval(a);
       const still = new Set(pending.map((a) => String(a.n)));
@@ -393,3 +432,93 @@ export function createChannel(o: ChannelOptions) {
 }
 
 export type Channel = ReturnType<typeof createChannel>;
+
+/**
+ * 推送式渠道（飞书长连接、钉钉 Stream、企微长连接）收到的消息：先落盘，再回平台「收到」，再交给网关。
+ * 交接时网关正好断了（渠道随后退出、被守护进程拉起），下次 replay 再投；投过了的（交上去了、还没来得及记）
+ * 由收件箱按消息编号去重，不会再跑一遍。存在 <data>/channels/<name>-inbound.json。
+ * accept 在返回之前就写好了盘（同步写）：调用方先调它，再回平台。
+ */
+export function createInboundQueue<T>(o: { data: string; name: string; handle(raw: T): Promise<void>; log?: (s: string) => void; maxTries?: number; max?: number }) {
+  const file = join(o.data, "channels", `${o.name}-inbound.json`);
+  const log = o.log ?? (() => {});
+  const store: { items: { id: string; raw: T; tries: number }[] } = readJsonFile(file, () => ({ items: [] }), log);
+  const running = new Map<string, Promise<void>>();
+  let replaying: Promise<void> | undefined;
+  const save = () => {
+    try {
+      writeJsonFile(file, store);
+    } catch (err) {
+      log(`收到的消息没落上盘：${err instanceof Error ? err.message : err}`);
+    }
+  };
+  const run = (id: string, raw: T): Promise<void> => {
+    const p = Promise.resolve()
+      .then(() => o.handle(raw))
+      .then(() => {
+        store.items = store.items.filter((x) => x.id !== id);
+        save();
+      })
+      .finally(() => running.delete(id));
+    running.set(id, p);
+    return p;
+  };
+  /** 按收到的顺序再投一遍；见 replay。 */
+  const replayAll = async () => {
+    for (const x of [...store.items]) {
+      // 放到这条时它可能已经被平台重推、现场做完了（不在队里了），或正在做
+      if (!store.items.includes(x) || running.has(x.id)) continue;
+      if (++x.tries > (o.maxTries ?? 3)) {
+        log(`这条消息重放 ${x.tries - 1} 次都没交上去，丢掉：${x.id}`);
+        store.items = store.items.filter((y) => y !== x);
+        save();
+        continue;
+      }
+      save();
+      await run(x.id, x.raw).catch((err) => log(`重放的消息没交上去：${err instanceof Error ? err.message : err}`));
+    }
+  };
+  return {
+    accept(id: string, raw: T): Promise<void> {
+      const busy = running.get(id);
+      if (busy) return busy; // 平台重推的同一条，还在交接
+      if (!store.items.some((x) => x.id === id)) {
+        store.items.push({ id, raw, tries: 0 });
+        if (store.items.length > (o.max ?? 200)) log(`收到的消息积压太多，丢掉最早的：${store.items.shift()!.id}`);
+        save();
+      }
+      return run(id, raw);
+    },
+    /**
+     * 渠道启动时：上次没交上去的再投一遍（按收到的顺序）。总是投不进去的，重放几次后丢掉。
+     * 企微每次重连都会 replay：上一遍还没放完就用上一遍的，不并着放（并着放会乱序、同一条跑两遍）。
+     */
+    replay(): Promise<void> {
+      return (replaying ??= replayAll().finally(() => (replaying = undefined)));
+    },
+  };
+}
+
+/** 卡片按钮回调要在几秒内回平台（飞书 3 秒、企微 5 秒）：网关这么久还没答，先回「处理中」。 */
+export const CARD_ANSWER_MS = 2500;
+/** p 在 ms 内有结果就给结果，否则给 undefined（p 照样在跑）。 */
+export function within<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([p, new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), ms)))]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * 平台限流（429 / 限流错误码）后等多久再试：有 Retry-After（秒数或时间）就照它，没有就 base、2×base、4×base；
+ * 最多 60 秒。第 tries 次已经是最后一次（试了 3 次）时返回 undefined：不再试。
+ * 只用在「被拒了、肯定没发出去」的错误上：超时、断线时可能已经发出去了，重试会发两遍。
+ */
+export function rateLimitWait(tries: number, retryAfter?: string | null, baseMs = 1000): number | undefined {
+  if (tries >= 3) return undefined;
+  let ms = baseMs * 2 ** tries;
+  if (retryAfter) {
+    const n = Number(retryAfter);
+    const at = Number.isFinite(n) ? n * 1000 : Date.parse(retryAfter) - Date.now();
+    if (Number.isFinite(at)) ms = Math.max(0, at);
+  }
+  return Math.min(ms, 60_000);
+}

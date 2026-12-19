@@ -1,11 +1,11 @@
 import type { ThreadKey } from "@retinuum/core";
 import type { ToolDefinition } from "@retinuum/loop";
 import { bash, bashTool, type BashWrap } from "./bash.ts";
-import { edit } from "./edit.ts";
-import { read } from "./read.ts";
-import { sendFile } from "./send-file.ts";
+import { edit, editTool } from "./edit.ts";
+import { read, readTool } from "./read.ts";
+import { sendFile, sendFileTool } from "./send-file.ts";
 import { fail } from "./util.ts";
-import { write } from "./write.ts";
+import { write, writeTool } from "./write.ts";
 
 export { bash, bashTool, edit, read, sendFile, write, type BashWrap };
 export { MAX_SEND_BYTES, SENT_FILE_PREFIX } from "./send-file.ts";
@@ -19,10 +19,12 @@ export type Confine = (key: ThreadKey, cwd: string, path: string) => string;
  */
 export function basicTools(o: { wrap?: BashWrap; confine?: Confine } = {}): ToolDefinition[] {
   const files = [read, write, edit, sendFile] as ToolDefinition<{ path: string }>[];
-  return [...(o.confine ? files.map((t) => confined(t, o.confine!)) : files), o.wrap ? bashTool({ wrap: o.wrap }) : bash] as ToolDefinition[];
+  // 非主人的线用 pinned 版：打开时路径里不许有符号链接，打开的就是 confine 检查过的那个（见 util.ts 的 openFile）
+  const pinned = [readTool, writeTool, editTool, sendFileTool].map((make) => make({ pinned: true })) as ToolDefinition<{ path: string }>[];
+  return [...(o.confine ? files.map((t, i) => confined(t, pinned[i]!, o.confine!)) : files), o.wrap ? bashTool({ wrap: o.wrap }) : bash] as ToolDefinition[];
 }
 
-function confined<A extends { path: string }>(t: ToolDefinition<A>, confine: Confine): ToolDefinition<A> {
+function confined<A extends { path: string }>(t: ToolDefinition<A>, strict: ToolDefinition<A>, confine: Confine): ToolDefinition<A> {
   return {
     ...t,
     async execute(args, ctx) {
@@ -32,7 +34,7 @@ function confined<A extends { path: string }>(t: ToolDefinition<A>, confine: Con
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }
-      return t.execute({ ...args, path }, ctx);
+      return (ctx.key.trust.kind === "owner" ? t : strict).execute({ ...args, path }, ctx);
     },
   };
 }

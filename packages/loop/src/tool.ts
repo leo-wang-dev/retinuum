@@ -27,6 +27,8 @@ export interface ToolDefinition<A = any> {
   outbound?: boolean;
   /** 不可逆（付款、删除）：默认每次都问，主人选"以后都允许"后不再问。 */
   irreversible?: boolean;
+  /** 这次调用要先问主人吗：返回理由就问（"以后都允许"不算数），不返回按通常规则。只看参数，不能有副作用。 */
+  ask?(args: A, cwd: string): string | undefined;
   /** 结果是外部内容（网页、搜索结果）：用标记包起来，并让本轮"沾了外部内容"。 */
   external?: boolean;
   /** 执行超时，缺省 10 分钟。 */

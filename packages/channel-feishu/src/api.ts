@@ -7,6 +7,7 @@ import { readFile, rm, stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { rateLimitWait } from "@retinuum/channel";
 import type { FeishuMessage } from "./parse.ts";
 
 /** 发出去的一条：先发卡片（能渲染 markdown），卡片被拒就退回纯文字。 */
@@ -45,8 +46,10 @@ export class FeishuError extends Error {
 }
 
 const TOKEN_INVALID = new Set([99991663, 99991661, 99991668]);
+/** 限流（应用调用频率 99991400、消息发送频率 230020，或 HTTP 429）：被拒了、肯定没发出去，等一会再试。 */
+const RATE_LIMITED = new Set([99991400, 230020]);
 
-export function createFeishuApi(o: { appId: string; appSecret: string; domain?: string; fetch?: typeof fetch; timeoutMs?: number }): FeishuApi {
+export function createFeishuApi(o: { appId: string; appSecret: string; domain?: string; fetch?: typeof fetch; timeoutMs?: number; retryBaseMs?: number }): FeishuApi {
   const timeout = () => AbortSignal.timeout(o.timeoutMs ?? 20_000); // 卡住的请求不能把这条线后面的发送全堵住
   const base = (o.domain ?? "https://open.feishu.cn") + "/open-apis";
   const f = o.fetch ?? fetch;
@@ -67,7 +70,7 @@ export function createFeishuApi(o: { appId: string; appSecret: string; domain?: 
     return token.value;
   }
 
-  async function call(method: string, path: string, body?: unknown, retried = false): Promise<any> {
+  async function call(method: string, path: string, body?: unknown, retried = false, tries = 0): Promise<any> {
     const r = await f(base + path, {
       method,
       headers: { authorization: `Bearer ${await tenantToken(retried)}`, "content-type": "application/json; charset=utf-8" },
@@ -76,8 +79,15 @@ export function createFeishuApi(o: { appId: string; appSecret: string; domain?: 
     });
     // 读不出结果（5xx 网关页等）：不知道发没发出去，按网络错误处理（不退回文字重发）
     const j = (await r.json().catch(() => undefined)) as { code: number; msg?: string; data?: any; bot?: any } | undefined;
+    if (r.status === 429 || (j && RATE_LIMITED.has(j.code))) {
+      const wait = rateLimitWait(tries, r.headers.get("retry-after") ?? r.headers.get("x-ogw-ratelimit-reset"), o.retryBaseMs);
+      // 试够了还限流：普通错误（不退回文字、不新发——那也一样被限流），这一轮算没发出去，渠道重启时再发
+      if (wait === undefined) throw new Error(`飞书 ${method} ${path.split("?")[0]} 一直被限流：${j?.code ?? r.status} ${j?.msg ?? ""}`);
+      await new Promise((ok) => setTimeout(ok, wait));
+      return call(method, path, body, retried, tries + 1);
+    }
     if (!j || typeof j.code !== "number") throw new Error(`飞书 ${method} ${path.split("?")[0]}：HTTP ${r.status}，结果读不出来`);
-    if (TOKEN_INVALID.has(j.code) && !retried) return call(method, path, body, true);
+    if (TOKEN_INVALID.has(j.code) && !retried) return call(method, path, body, true, tries);
     if (j.code !== 0) throw new FeishuError(`飞书 ${method} ${path.split("?")[0]} 出错：${j.code} ${j.msg ?? ""}`, j.code);
     return j;
   }

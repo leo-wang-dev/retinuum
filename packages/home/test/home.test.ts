@@ -84,6 +84,59 @@ describe("home", () => {
     expect(home.personas().map((p) => p.id)).toContain("travel");
     await home.stop();
   });
+
+  it("the startup spending scan skips thread logs it can't stat or read (dangling link, a dir, a pipe) instead of failing to start", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-home-"));
+    const { mkdir, symlink } = await import("node:fs/promises");
+    await mkdir(join(data, "threads", "main", "d.jsonl"), { recursive: true });
+    await symlink(join(data, "nowhere"), join(data, "threads", "main", "gone.jsonl"));
+    if (process.platform !== "win32") (await import("node:child_process")).execFileSync("mkfifo", [join(data, "threads", "main", "p.jsonl")]);
+    const home = await startHome({ data, llm: llmOf(() => "好"), ownerId: "leo", inbox: { debounceMs: 0 } });
+    await home.stop();
+  });
+
+  it("today's spending of threads not reopened after a restart still counts toward the daily budget", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-home-"));
+    // 重启前一个群线花了 $6（今天），重启后没人再开它
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    await mkdir(join(data, "threads", "main"), { recursive: true });
+    const key = { persona: "main", thread: "feishu-g-oc_1", trust: { kind: "group", id: "feishu:oc_1" } };
+    const charged = { type: "budget/charged", usd: 6, inputTokens: 1, outputTokens: 1, model: "m", ...key, seq: 1, ts: new Date().toISOString() };
+    const old = { ...charged, usd: 100, seq: 2, ts: new Date(Date.now() - 3 * 86_400_000).toISOString() }; // 前几天的不算
+    await writeFile(join(data, "threads", "main", "feishu-g-oc_1.jsonl"), JSON.stringify(old) + "\n" + JSON.stringify(charged) + "\n");
+    const over = await startHome({ data, llm: llmOf(() => "好"), ownerId: "leo", dailyUsd: 5, inbox: { debounceMs: 0 } });
+    const seen: HomeEvent[] = [];
+    over.subscribe((e) => seen.push(e));
+    await over.send(over.ownerDm("main"), "在吗");
+    await until(() => seen.some((e) => e.type === "turn-done"));
+    expect(seen.find((e) => e.type === "turn-done")).toMatchObject({ turn: { stop: "budget" } });
+    await over.stop();
+    const under = await startHome({ data, llm: llmOf(() => "好"), ownerId: "leo", dailyUsd: 7, inbox: { debounceMs: 0 } });
+    const seen2: HomeEvent[] = [];
+    under.subscribe((e) => seen2.push(e));
+    await under.send(under.ownerDm("main"), "在吗");
+    await until(() => seen2.some((e) => e.type === "turn-done"));
+    expect(seen2.find((e) => e.type === "turn-done")).toMatchObject({ turn: { stop: "done" } });
+    await under.send(key as ThreadKey, "群里又有人说话", { source: "channel", external: true }); // 再打开这条线：它的花费不算两遍
+    await until(() => seen2.filter((e) => e.type === "turn-done").length === 2);
+    expect(seen2.filter((e) => e.type === "turn-done")[1]).toMatchObject({ turn: { stop: "done" } });
+    await under.stop();
+  });
+
+  it("a scheduled result for the owner is kept for redelivery even after 200 busier turns elsewhere", async () => {
+    const { home, seen } = await boot(() => "好");
+    await home.send(home.ownerDm("main"), "提醒喝水", { source: "schedule", msgId: "job:1" });
+    await until(() => seen.filter((e) => e.type === "turn-done").length === 1);
+    const pushed = home.recentTurns()[0]!.id;
+    const group: ThreadKey = { persona: "main", thread: "busy", trust: { kind: "group", id: "busy" } };
+    for (let i = 0; i < 201; i++) {
+      await home.send(group, `第 ${i} 条`, { source: "channel", external: true, msgId: `x:busy:${i}` });
+      await until(() => seen.filter((e) => e.type === "turn-done").length === i + 2);
+    }
+    expect(home.recentTurns().map((t) => t.id)).toContain(pushed);
+    expect(home.recentTurns().filter((t) => t.key.thread === "busy")).toHaveLength(200);
+    await home.stop();
+  }, 60_000);
 });
 
 describe("threadFacts", () => {

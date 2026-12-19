@@ -69,7 +69,7 @@ const fs = createFeishuConnector({
   allowVisitors: process.env.FEISHU_ALLOW_VISITORS === "1",
   log: (s) => console.log(`[飞书] ${s}`),
 });
-fs.start();
+void fs.start(); // 上次没交给网关的消息先再投一遍
 
 const dispatcher = new lark.EventDispatcher({}).register({
   // 3 秒内要回应，否则飞书重推：不等处理完（重推的同一条按 message_id 去重）

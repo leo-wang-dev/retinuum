@@ -117,8 +117,8 @@ describe("dingtalk connector", () => {
       ["channel", true],
       ["channel", true],
     ]);
-    expect(g[0]!.text).toContain("[张三] 周六去爬山吗");
-    expect(g[1]!.text).toContain("[张三] 你觉得呢");
+    expect(g[0]!.text).toContain("[张三 · 家庭群] 周六去爬山吗");
+    expect(g[1]!.text).toContain("[张三 · 家庭群] 你觉得呢");
     expect(b.sent[0]).toEqual({ op: "hook", to: HOOK, text: "周六见", at: ["zhangsan"] });
     await b.done();
   });
@@ -327,6 +327,48 @@ describe("dingtalk connector", () => {
     await b.dt.onMessage(msg({ from: "zhangsan", group: true, isInAtList: true, text: "去哪" }));
     await until(() => b.sent.length === 1);
     expect(b.events.map((e) => e.key.split("/")[0])).toEqual(["travel"]);
+    await b.done();
+  });
+
+  it("a group reply resent after the connector restarts still @s the asker; the group name is in the member's line", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const b = await boot(async () => (await gate, "周六见"));
+    await b.dt.onMessage(msg({ from: "zhangsan", group: true, isInAtList: true, text: "去吗", hook: null }));
+    await until(() => b.events.length === 1);
+    expect(b.events[0]!.text).toContain("[张三 · 家庭群] 去吗");
+    await b.dt.stop(); // 连接器停了，这一轮还在跑
+    release();
+    await until(() => b.home.recentTurns().length === 1);
+    const { api, sent } = fakeApi();
+    const again = createDingTalkConnector({ home: b.home, data: b.data, api, ownerStaffId: OWNER });
+    again.start();
+    await until(() => sent.length === 1);
+    expect(sent[0]).toEqual({ op: "group", to: FAMILY, text: "周六见", at: ["zhangsan"] });
+    await again.stop();
+    await b.home.stop();
+  });
+
+  it("a member without a staff id (outside contact) is not @-ed by their DingTalk id", async () => {
+    const b = await boot(() => "好");
+    await b.dt.onMessage({ ...msg({ from: "guest", group: true, isInAtList: true, text: "在吗", hook: null }), senderStaffId: undefined });
+    await until(() => b.sent.length === 1);
+    expect(b.sent[0]).toMatchObject({ op: "group", at: [] });
+    await b.done();
+  });
+
+  it("a message whose hand-over to the gateway failed is on disk and handed over when the connector starts again", async () => {
+    const b = await boot(() => "收到");
+    const down = new Proxy(b.home, { get: (t, k) => (k === "send" ? async () => Promise.reject(new Error("和网关断开了")) : Reflect.get(t, k)) });
+    const { api, sent } = fakeApi();
+    const a = createDingTalkConnector({ home: down, data: b.data, api, ownerStaffId: OWNER });
+    a.start();
+    await expect(a.onMessage(msg({ text: "记一下车牌" }))).rejects.toThrow("断开");
+    await a.stop();
+    const again = createDingTalkConnector({ home: b.home, data: b.data, api, ownerStaffId: OWNER });
+    await again.start();
+    await until(() => b.events.some((e) => e.text === "记一下车牌") && sent.length === 1);
+    await again.stop();
     await b.done();
   });
 });

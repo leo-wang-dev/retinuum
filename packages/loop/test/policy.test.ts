@@ -52,6 +52,12 @@ describe("decide", () => {
     expect(decide(all, { ...pay, alwaysAllowed: true }).kind).toBe("allow");
   });
 
+  it("a tool's own ask() makes that call ask, even if always-allowed; no reason means the usual rules", () => {
+    const guarded = def("write", { ask: (args: { path?: string }) => (args.path === "/p/SKILL.md" ? "主人手改过" : undefined) });
+    expect(decide(all, call("write", { path: "/p/SKILL.md" }, { def: guarded, alwaysAllowed: true }))).toEqual({ kind: "ask", reason: "主人手改过" });
+    expect(decide(all, call("write", { path: "/p/other.md" }, { def: guarded })).kind).toBe("allow");
+  });
+
   it("a tainted turn makes outbound tools ask, even if always-allowed", () => {
     const send = call("send_mail", {}, { def: def("send_mail", { outbound: true }), tainted: true, alwaysAllowed: true });
     expect(decide(all, send)).toMatchObject({ kind: "ask", reason: expect.stringContaining("外部内容") });

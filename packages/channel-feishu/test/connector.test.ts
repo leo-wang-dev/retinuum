@@ -263,6 +263,29 @@ describe("feishu connector", () => {
     await b.done();
   });
 
+  it("a card click the gateway is slow to answer gets 处理中 within Feishu's 3 s; a late failure is told to the owner", async () => {
+    let step = 0;
+    let data = "";
+    const b = await boot((ctx) => {
+      if (ctx.messages.at(-1)?.role !== "toolResult") return call("history_read", { from: "1" });
+      return ++step === 1 ? call("bash", { command: `echo hi > ${join(data, "z.txt")}` }) : "好了";
+    });
+    data = b.data;
+    await b.fs.onMessage(ev({ from: "ou_zs", type: "group", text: "跑个命令", mention: true }));
+    await until(() => b.home.pending().length === 1);
+    const n = b.home.pending()[0]!.n;
+    const real = b.home.answerAsync;
+    b.home.answerAsync = () => new Promise((_, fail) => setTimeout(() => fail(new Error("网关断开了")), 3500)); // 网关卡住，最后断了
+    const t0 = Date.now();
+    expect(await b.fs.onCardAction({ operator: { open_id: OWNER }, action: { value: { n, choice: "once" } } })).toMatchObject({ toast: { type: "info", content: expect.stringContaining("处理中") } });
+    expect(Date.now() - t0).toBeLessThan(2900);
+    await until(() => b.sent.some((s) => s.op === "dm" && s.text.includes("没答上")));
+    b.home.answerAsync = real; // 网关好了，再点一次
+    expect(await b.fs.onCardAction({ operator: { open_id: OWNER }, action: { value: { n, choice: "once" } } })).toMatchObject({ toast: { type: "success" } });
+    await until(() => b.sent.some((s) => s.op === "reply" && s.text === "好了"));
+    await b.done();
+  }, 10_000);
+
   it("when card clicks don't arrive, the owner can answer by text in the DM (y 1)", async () => {
     let step = 0;
     let data = "";
@@ -327,4 +350,49 @@ describe("chunks", () => {
     expect(parts[0]!.endsWith("a")).toBe(true);
     expect(parts.join("")).toBe(emoji);
   });
+
+  it("a message received while the gateway drops is on disk before the SDK acks it, and is handed over after the restart (once, even if it had got through)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-feishu-"));
+    const home = await startHome({ data, llm: llmOf(() => "收到"), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 0 } });
+    const received: string[] = [];
+    // 按进收件箱（inbox/queued）数：排队的几条可能合成一轮，inbox/received 的文字会连在一起
+    home.subscribe((e) => e.type === "event" && e.event.type === "inbox/queued" && received.push(e.event.text));
+    const { api, sent } = fakeApi();
+    // 网关断了：交接失败（a），交上去了但还没来得及记（b）
+    let mode: "down" | "lost-ack" | "up" = "down";
+    const flaky = new Proxy(home, {
+      get(t, k) {
+        if (k !== "send") return Reflect.get(t, k);
+        return async (...args: Parameters<typeof home.send>) => {
+          if (mode === "down") throw new Error("和网关断开了");
+          const r = await t.send(...args);
+          if (mode === "lost-ack") throw new Error("和网关断开了");
+          return r;
+        };
+      },
+    });
+    const mk = (h: typeof home) => createFeishuConnector({ home: h, data, api, appId: "cli_app", botOpenId: BOT, ownerOpenId: OWNER });
+    const a = mk(flaky);
+    a.start();
+    const e1 = ev({ from: OWNER, text: "第一条" });
+    const p1 = expect(a.onMessage(e1)).rejects.toThrow("断开"); // SDK 在 handler 返回后就回执：这时必须已经落盘
+    expect(await readFile(join(data, "channels", "feishu-inbound.json"), "utf8")).toContain(e1.message.message_id);
+    await p1;
+    mode = "lost-ack";
+    const e2 = ev({ from: OWNER, text: "第二条" });
+    await expect(a.onMessage(e2)).rejects.toThrow("断开");
+    await until(() => received.includes("第二条"), 15000);
+    await a.stop();
+    const b = mk(home); // 渠道重启
+    await b.start();
+    await until(() => received.includes("第一条"), 15000);
+    // 重放的「第一条」可能和还在跑的「第二条」合成一轮（回一次），也可能各一轮：等含它的那一轮做完、回复发出去
+    const e1Turn = () => home.recentTurns().find((t) => t.msgIds.some((id) => id.includes(e1.message.message_id)));
+    await until(() => !!e1Turn() && sent.some((x) => x.op === "reply"), 15000);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(received.filter((t) => t === "第二条")).toHaveLength(1);
+    expect(received.filter((t) => t === "第一条")).toHaveLength(1);
+    await b.stop();
+    await home.stop();
+  }, 20000);
 });

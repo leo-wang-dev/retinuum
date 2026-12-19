@@ -2,7 +2,7 @@
  * 钉钉 Stream 模式（不要公网 IP）：POST gateway/connections/open 拿 endpoint + ticket，再连 WebSocket。
  * 没用官方 dingtalk-stream SDK：它带 axios、debug，而且 YOS 用它时得关掉它的自动重连、自己包一层重试和看门狗
  * （lib/dingtalk/dingtalk-stream-client.mjs）。协议本身很小，这里直接写，带上 YOS 的教训：
- * - 机器人消息收到就先回执，再处理：模型干活时间长，不回执钉钉会重推。
+ * - 机器人消息回执不等处理完：模型干活时间长，不回执钉钉会重推。回执前先交给 onMessage（连接器在那里落盘）。
  * - 拿 endpoint 失败（503、endpoint 是空的、网络错）一直退避重试，不放弃。
  * - 给的 endpoint 是内网地址时再要一次，实在只有内网的才用它。
  * - 连接可能静默断掉：定时 ping，太久没动静就断开重连。
@@ -24,6 +24,7 @@ export interface StreamSocket {
 export interface StreamOptions {
   clientId: string;
   clientSecret: string;
+  /** 收到一条机器人消息。在回执之前调：要在返回前把消息存好（返回的 Promise 是处理的结果，不等它）。 */
   onMessage(m: DingTalkRobotMessage): unknown;
   fetch?: typeof fetch;
   socket?: (url: string) => StreamSocket;
@@ -126,19 +127,26 @@ export function startStream(o: StreamOptions): { stop(): void } {
         else if (h.topic === "disconnect") s.terminate();
         return;
       }
-      // 先回执再处理（处理要等模型，不回执钉钉会重推）；看不懂的也回执，免得一直重推
+      // 回执不等处理完（处理要等模型，不回执钉钉会重推）；看不懂的也回执，免得一直重推。
+      // 但 onMessage 先调：它在返回前把消息落盘（连接器的收件队列），回执之后进程退出也不丢
       const isCallback = frame.type === "CALLBACK";
-      send({ code: 200, headers: { contentType: "application/json", messageId: h.messageId }, message: "OK", data: JSON.stringify(isCallback ? { response: null } : { status: "SUCCESS", message: "success" }) });
-      if (!isCallback || h.topic !== ROBOT_TOPIC) return;
+      const ack = () => send({ code: 200, headers: { contentType: "application/json", messageId: h.messageId }, message: "OK", data: JSON.stringify(isCallback ? { response: null } : { status: "SUCCESS", message: "success" }) });
+      if (!isCallback || h.topic !== ROBOT_TOPIC) return ack();
       let m: DingTalkRobotMessage;
       try {
         m = JSON.parse(frame.data ?? "");
       } catch {
+        ack();
         return log("钉钉消息读不出来，跳过");
       }
-      Promise.resolve()
-        .then(() => o.onMessage(m))
-        .catch((err) => log(`处理消息出错：${err instanceof Error ? err.message : err}`));
+      let handled: Promise<unknown>;
+      try {
+        handled = Promise.resolve(o.onMessage(m));
+      } catch (err) {
+        handled = Promise.reject(err);
+      }
+      ack();
+      handled.catch((err) => log(`处理消息出错：${err instanceof Error ? err.message : err}`));
     });
   }
 

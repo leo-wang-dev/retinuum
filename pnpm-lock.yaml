@@ -503,6 +503,9 @@ importers:
       turndown:
         specifier: 7.2.5
         version: 7.2.5
+      undici:
+        specifier: 7.30.5
+        version: 7.30.5
     devDependencies:
       '@types/turndown':
         specifier: 5.0.6

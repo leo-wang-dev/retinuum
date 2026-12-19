@@ -101,4 +101,26 @@ describe("feishu api", () => {
     expect(calls[2]).toMatchObject({ url: "/im/v1/files", body: { file_type: "pdf", file_name: "报告.pdf" } });
     expect(calls[3]).toMatchObject({ url: "/im/v1/messages?receive_id_type=open_id", body: { receive_id: "ou_1", msg_type: "file" } });
   });
+
+  it("rate limited (429 / 99991400 / 230020): waits (Retry-After when given) and tries again; gives up after 3 retries without falling back to text or a new message", async () => {
+    const reqs: { path: string; type?: string }[] = [];
+    let limited = 2;
+    const mk = (always: boolean) =>
+      (async (url: string, init: RequestInit) => {
+        const path = url.replace("https://open.feishu.cn/open-apis", "");
+        if (path.startsWith("/auth/")) return new Response(JSON.stringify({ code: 0, tenant_access_token: "t", expire: 7200 }));
+        reqs.push({ path, type: init.body ? JSON.parse(String(init.body)).msg_type : undefined });
+        if (always) return new Response(JSON.stringify({ code: 230020, msg: "frequency limit" }));
+        if (limited-- > 0) return new Response(JSON.stringify({ code: 99991400, msg: "request trigger frequency limit" }), { status: 429, headers: { "retry-after": "0" } });
+        return new Response(JSON.stringify({ code: 0, data: { message_id: "om_ok" } }));
+      }) as unknown as typeof fetch;
+    const api = createFeishuApi({ appId: "a", appSecret: "s", fetch: mk(false), retryBaseMs: 1 });
+    expect(await api.reply({ messageId: "om_1", chatId: "oc_1" }, { card: { x: 1 }, text: "hi" })).toBe("om_ok");
+    expect(reqs.map((r) => r.type)).toEqual(["interactive", "interactive", "interactive"]);
+    reqs.length = 0;
+    const stuck = createFeishuApi({ appId: "a", appSecret: "s", fetch: mk(true), retryBaseMs: 1 });
+    await expect(stuck.reply({ messageId: "om_1", chatId: "oc_1" }, { card: { x: 1 }, text: "hi" })).rejects.toThrow("限流");
+    expect(reqs).toHaveLength(4);
+    expect(reqs.every((r) => r.type === "interactive" && r.path.includes("/reply"))).toBe(true);
+  });
 });

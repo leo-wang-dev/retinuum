@@ -2,7 +2,7 @@
  * 飞书渠道：飞书事件 → 公共渠道（@retinuum/channel），公共渠道要发的 → 飞书接口。
  * 往哪条线、回复给谁、推送、审批都在公共渠道里；这里只管飞书的收发和解析。
  */
-import { approvalText, createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
+import { approvalText, CARD_ANSWER_MS, createChannel, createInboundQueue, within, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
 import type { FeishuApi, Outgoing } from "./api.ts";
 import { parseMessage, type FeishuMessage } from "./parse.ts";
 
@@ -76,7 +76,7 @@ export function createFeishuConnector(o: FeishuConnectorOptions) {
     },
   });
 
-  async function onMessage(ev: FeishuReceiveEvent): Promise<void> {
+  async function handle(ev: FeishuReceiveEvent): Promise<void> {
     const m = ev.message;
     const from = ev.sender.sender_id?.open_id ?? "";
     // 自己发的不处理（YOS :1075）
@@ -110,9 +110,29 @@ export function createFeishuConnector(o: FeishuConnectorOptions) {
     const v = ev.action?.value ?? {};
     const choice = v.choice as "once" | "always" | "deny";
     if (!["once", "always", "deny"].includes(choice) || typeof v.n !== "number") return { toast: { type: "error", content: "这张卡片看不懂" } };
-    const r = channel.answer(v.n, choice, ev.operator?.open_id ?? "");
+    const answering = channel.answer(v.n, choice, ev.operator?.open_id ?? "");
+    const r = await within(answering, CARD_ANSWER_MS);
+    if (!r) {
+      // 网关慢：先回「处理中」。答成了卡片照常由审批事件改成结果；没答成的私聊告诉主人（toast 已经回过了）
+      void answering.then((late) => (late.ok ? undefined : api.sendToUser(o.ownerOpenId!, out(late.text)))).catch(() => {});
+      return { toast: { type: "info", content: "处理中…" } };
+    }
     return { toast: { type: r.ok ? "success" : r.text === "只有主人能批" ? "error" : "info", content: r.text } };
   }
 
-  return { onMessage, onCardAction, start: channel.start, stop: channel.stop };
+  // SDK 在 handler 返回后就回飞书「收到」：先落盘（accept 返回前就写好了），交给网关失败的下次启动再投
+  const queue = createInboundQueue<FeishuReceiveEvent>({ data: o.data, name: "feishu", handle, log: o.log });
+  /** 长连接推来的一条消息。返回前已经落盘；返回的 Promise 是交给网关的结果。 */
+  const onMessage = (ev: FeishuReceiveEvent): Promise<void> => (ev.message?.message_id ? queue.accept(ev.message.message_id, ev) : handle(ev));
+
+  return {
+    onMessage,
+    onCardAction,
+    /** 开始听一家子的事件；上次没交给网关的消息再投一遍。 */
+    start(): Promise<void> {
+      channel.start();
+      return queue.replay();
+    },
+    stop: channel.stop,
+  };
 }

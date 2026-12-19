@@ -76,6 +76,20 @@ describe("wecom socket", () => {
     ws.close();
   });
 
+  it("a rate-limit errcode (45009) is retried after a short wait, a bounded number of times; other refusals are not", async () => {
+    let limited = 2;
+    const s = fakeServer((f) => (f.cmd === "aibot_subscribe" ? { errcode: 0 } : f.cmd === "busy" && limited-- > 0 ? { errcode: 45009, errmsg: "api freq out of limit" } : f.cmd === "always" ? { errcode: 45009 } : f.cmd === "bad" ? { errcode: 93000 } : { errcode: 0 }));
+    const ws = createWecomSocket({ botId: "b", secret: "s", WebSocket: s.WebSocket, onFrame: () => {}, rateLimitBaseMs: 1 });
+    await ws.connect();
+    expect((await ws.request("busy", {})).errcode).toBe(0);
+    expect(s.sent.filter((f) => f.cmd === "busy")).toHaveLength(3);
+    await expect(ws.request("always", {})).rejects.toThrow("45009");
+    expect(s.sent.filter((f) => f.cmd === "always")).toHaveLength(4);
+    await expect(ws.request("bad", {})).rejects.toThrow("93000");
+    expect(s.sent.filter((f) => f.cmd === "bad")).toHaveLength(1);
+    ws.close();
+  });
+
   it("requests sharing a req_id go one after another (acks only carry the req_id)", async () => {
     const order: string[] = [];
     const s = fakeServer((f) => {

@@ -6,7 +6,7 @@ import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context
 import type { LlmClient } from "@retinuum/core";
 import { startHome, type Home } from "@retinuum/home";
 import { describe, expect, it } from "vitest";
-import { CLOSED_NOTE, createWecomConnector, FILES_NOTE, MERGED_NOTE, WecomError, WORKING_TEXT, type WecomFrame } from "../src/index.ts";
+import { CLOSED_NOTE, createWecomConnector, FILES_NOTE, MERGED_NOTE, NO_REPLY_NOTE, WecomError, WORKING_TEXT, type WecomFrame } from "../src/index.ts";
 
 const OWNER = "leo";
 const BOT = "aibot_x";
@@ -261,6 +261,33 @@ describe("wecom connector", () => {
     await b.done();
   });
 
+  it("a card click the gateway is slow to answer turns the card to 处理中 within WeCom's 5 s; the late result is sent to the owner", async () => {
+    let step = 0;
+    let data = "";
+    const b = await boot((ctx) => {
+      if (ctx.messages.at(-1)?.role !== "toolResult") return call("history_read", { from: "1" });
+      return ++step === 1 ? call("bash", { command: `echo hi > ${join(data, "z.txt")}` }) : "好了";
+    });
+    data = b.data;
+    await b.wc.onFrame(msg({ from: "zs", group: "wrFam", text: "@助理 跑个命令" }));
+    await until(() => pushes(b.reqs).some((r) => r.body.msgtype === "template_card"));
+    const card = pushes(b.reqs).find((r) => r.body.msgtype === "template_card")!.body.template_card;
+    const once = card.button_list.find((x: any) => x.text === "允许这次").key;
+    const click = (req: string) => b.wc.onFrame({ cmd: "aibot_event_callback", headers: { req_id: req }, body: { msgtype: "event", from: { userid: OWNER }, event: { eventtype: "template_card_event", template_card_event: { event_key: once, task_id: card.task_id } } } });
+    const real = b.home.answerAsync;
+    b.home.answerAsync = () => new Promise((_, fail) => setTimeout(() => fail(new Error("网关断开了")), 3500)); // 网关卡住，最后断了
+    const t0 = Date.now();
+    void click("ev1");
+    await until(() => b.reqs.some((r) => r.cmd === "aibot_respond_update_msg"));
+    expect(Date.now() - t0).toBeLessThan(2900);
+    expect(b.reqs.find((r) => r.cmd === "aibot_respond_update_msg")).toMatchObject({ reqId: "ev1", body: { template_card: { main_title: { desc: expect.stringContaining("处理中") } } } });
+    await until(() => pushes(b.reqs).some((r) => r.body.msgtype === "markdown" && r.body.markdown.content.includes("没答上")));
+    b.home.answerAsync = real; // 网关好了，再点一次
+    await click("ev2");
+    await until(() => streams(b.reqs).some((s) => s.content === "好了"));
+    await b.done();
+  }, 10_000);
+
   it("attachments are downloaded, decrypted and saved into the thread's work dir; a failed one says so; quotes go in separately", async () => {
     const key = randomBytes(32);
     const enc = (s: string) => {
@@ -359,7 +386,7 @@ describe("wecom connector", () => {
     await until(() => pushes(b.reqs).some((r) => r.body.chatid === OWNER));
     expect(pushes(b.reqs).find((r) => r.body.chatid === OWNER)!.body.chat_type).toBe(1);
     await b.done();
-  });
+  }, 30000); // 1000 条消息，每条都先落盘（收件队列）
 
   /** 模型依次 send_file 这几个文件，再回 text。 */
   const sender = (paths: string[], text: string) => (ctx: Context) => {
@@ -454,5 +481,30 @@ describe("wecom connector", () => {
     expect(pushes(timingOut.reqs).filter((p) => p.body.msgtype === "file")).toHaveLength(1);
     expect(uploads(timingOut.reqs).filter((r) => r.cmd === "aibot_upload_media_init")).toHaveLength(1);
     await timingOut.done();
+  });
+
+  it("a turn that ends with nothing to say closes the bubble right away (not after 9 minutes)", async () => {
+    const b = await boot(() => "");
+    const f = msg({ from: "zs", group: "wrG", text: "@助理 大家好" });
+    await b.wc.onFrame(f);
+    await until(() => streams(b.reqs).some((s) => s.finish));
+    expect(streams(b.reqs).at(-1)).toMatchObject({ req: f.headers.req_id, finish: true, content: NO_REPLY_NOTE });
+    expect(pushes(b.reqs)).toHaveLength(0);
+    await b.done();
+  });
+
+  it("a message whose hand-over to the gateway failed is on disk and handed over when the connector starts again (with its original arrival time)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-wecom-"));
+    const home = await startHome({ data, llm: llmOf(() => "收到"), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 0 } });
+    const down = new Proxy(home, { get: (t, k) => (k === "send" ? async () => Promise.reject(new Error("和网关断开了")) : Reflect.get(t, k)) });
+    const a = await boot(() => "", { data, home: down, windowMs: 100 });
+    await expect(a.wc.onFrame(msg({ from: OWNER, text: "记一下车牌" }))).rejects.toThrow("断开");
+    await a.wc.stop();
+    await sleep(150); // 过了回复窗口：重放后不再用那条消息的 req_id，主动发
+    const b = await boot(() => "", { data, home, windowMs: 100 });
+    await b.wc.start();
+    await until(() => b.events.some((e) => e.text === "记一下车牌") && pushes(b.reqs).length === 1);
+    expect(streams(b.reqs)).toHaveLength(0);
+    await b.done();
   });
 });
