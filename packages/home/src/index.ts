@@ -240,7 +240,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     }
   }
   const mem = worker && createClaudeMem({ baseUrl: worker.baseUrl });
-  const vault = createVault(o.vault ?? openVault(o.data), { data: o.data });
+  const vault = createVault(o.vault ?? openVault(o.data), { data: o.data, timezone: tz, log: notice });
   const box = o.sandbox ? await createSandbox({ dataDir: o.data, workRoot: join(o.data, "work"), vault: o.sandbox.vault }) : undefined;
 
   // 只写事实：工具怎么用写在各自的说明里，怎么做交给模型

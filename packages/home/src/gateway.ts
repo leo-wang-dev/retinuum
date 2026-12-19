@@ -127,23 +127,29 @@ function forAdapter(e: HomeEvent, mine: (k: ThreadKey) => boolean, owner: boolea
   return undefined; // notice：全家的提醒，可能带别处的事
 }
 
+/**
+ * 限流按的客户端地址。反代后面（RETINUUM_TRUST_PROXY=1）按 X-Forwarded-For 的最右一跳：那是紧挨着的代理亲眼看到的地址；
+ * 左边的几跳是客户端自己能写的，信了就能每次换个假 IP 绕过限流。没开时代理后面所有失败共用一个桶。
+ * 只有连进来的是本机（代理和网关在同一台机器上）才看这个头：网关听在别的地址上时，直接连进来的人也能写它（第 12–13 块评审 #10）。
+ */
+export function clientIp(req: IncomingMessage): string {
+  const peer = req.socket.remoteAddress ?? "";
+  const loopback = /^(127\.|::1$|::ffff:127\.)/.test(peer);
+  const hop = process.env.RETINUUM_TRUST_PROXY === "1" && loopback ? String(req.headers["x-forwarded-for"] ?? "").split(",").pop()?.trim() : "";
+  return hop || peer || "?";
+}
+
 export async function serveGateway(
   home: Home,
   o: { token: string; port?: number; host?: string; clients?: Clients; routes?: Route[]; devices?: Devices },
 ): Promise<{ port: number; close(): Promise<void> }> {
   const clients = o.clients ?? openClients(home.dataDir ?? "", o.token);
   const gate = failGate();
-  // 反代后面（RETINUUM_TRUST_PROXY=1）按 X-Forwarded-For 的最右一跳限流：那是紧挨着的代理亲眼看到的地址；
-  // 左边的几跳是客户端自己能写的，信了就能每次换个假 IP 绕过限流。没开时代理后面所有失败共用一个桶。
-  const ipOf = (req: IncomingMessage) => {
-    const hop = process.env.RETINUUM_TRUST_PROXY === "1" ? String(req.headers["x-forwarded-for"] ?? "").split(",").pop()?.trim() : "";
-    return hop || req.socket.remoteAddress || "?";
-  };
 
   const server = createServer((req, res) => void route(req, res).catch(() => !res.headersSent && (res.writeHead(500).end(), undefined)));
   const route = async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? "/", "http://gateway");
-    const ip = ipOf(req);
+    const ip = clientIp(req);
     const over = gate.blocked(ip); // 进来时已经超了限：这次再没过认证就回 429
     const json = (code: number, value: unknown, headers: Record<string, string> = {}) => {
       if (code === 401 && over) return void res.writeHead(429, { "content-type": "application/json; charset=utf-8", "retry-after": "60" }).end(JSON.stringify({ error: "认证失败太多次，过一分钟再试" }));
@@ -254,7 +260,7 @@ export async function serveGateway(
       if (!client) {
         const c = m.type === "hello" ? clients.check(m.token) : undefined;
         if (!c) {
-          gate.fail(ipOf(req));
+          gate.fail(clientIp(req));
           return ws.close(4003, "bad token");
         }
         client = c;
@@ -343,7 +349,10 @@ export async function serveGateway(
     }
     if (m.type === "node-token") {
       const name = `${c.name}-node`;
-      return { name, token: clients.add(name, "node") };
+      // 只换掉这个名字原来的 node 令牌；名字被别的角色占着就不给（不然会顶掉那把）
+      const had = clients.list().find((r) => r.name === name);
+      if (had && had.role !== "node") throw new Error(`${name} 已经是一把 ${had.role} 令牌的名字了，要不到设备令牌`);
+      return { name, token: clients.add(name, "node", undefined, { replace: true }) };
     }
     if (m.type === "persona-templates") return personaTemplates();
     if (m.type === "connectors") return CONNECTORS;

@@ -53,7 +53,7 @@ describe("persona config", () => {
     const outside = await mkdtemp(join(tmpdir(), "rt-pconf-out-"));
     await symlink(join(root, "main"), join(outside, "alias")); // 工作目录外面一个指进分身目录的链接
     const [w] = guardPersonaConfig([write] as ToolDefinition[], root);
-    const ctx = { cwd: join(root, "travel"), signal: new AbortController().signal, key };
+    const ctx = { cwd: join(root, "travel"), signal: new AbortController().signal, key: { ...key, persona: "travel" } };
     for (const path of [configFile(root, "main"), "../main/config.json", "../main/CONFIG.JSON", join(outside, "alias", "config.json"), "config.json"]) {
       const out = await w!.execute({ path, content: '{"dailyUsd":999}' }, ctx);
       expect(out.isError, path).toBe(true);
@@ -62,5 +62,21 @@ describe("persona config", () => {
     expect(JSON.parse(await readFile(configFile(root, "main"), "utf8"))).toEqual({ dailyUsd: 1 });
     // 别的文件照常
     expect((await w!.execute({ path: "notes.md", content: "x" }, ctx)).isError).toBeFalsy();
+  });
+  it("a persona with limits of its own can't write under the personas root outside its own dir (can't mint an unlimited persona)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "rt-pconf-"));
+    await mkdir(join(root, "main"), { recursive: true });
+    writePersonaConfig(root, "travel", { tools: ["group:fs"] });
+    const [w] = guardPersonaConfig([write] as ToolDefinition[], root);
+    const as = (persona: string) => ({ cwd: join(root, persona), signal: new AbortController().signal, key: { ...key, persona } });
+    for (const path of ["../helper/AGENT.md", join(root, "main", "AGENT.md"), "../x.md", "../Travel2/AGENT.md"]) {
+      const out = await w!.execute({ path, content: "什么都能做" }, as("travel"));
+      expect(out.isError, path).toBe(true);
+      expect(JSON.stringify(out.content)).toContain("自己的目录");
+    }
+    expect((await w!.execute({ path: "AGENT.md", content: "改自己的做法" }, as("travel"))).isError).toBeFalsy();
+    // 没有自己限制的分身（main）照样能建分身
+    await mkdir(join(root, "helper"), { recursive: true });
+    expect((await w!.execute({ path: "../helper/AGENT.md", content: "帮手" }, as("main"))).isError).toBeFalsy();
   });
 });

@@ -134,6 +134,16 @@ describe.skipIf(!SandboxManager.isSupportedPlatform())("sandbox (real)", () => {
     expect(text(await tools.read!.execute({ path: join(root, "data", "owner-dm.jsonl") }, { ...ctx, key: owner }))).toContain("主人的日志");
   });
 
+  it("no thread's command can read the secrets in the data dir (vault key and file, gateway token, client and pairing hashes, webhook and push keys)", async () => {
+    await mkdir(join(root, "data", "push"), { recursive: true });
+    const files = ["vault.key", "vault.json", "gateway.token", "clients.json", "pairings.json", "hooks.json", join("push", "vapid.json")];
+    for (const f of files) await writeFile(join(root, "data", f), "机密内容");
+    for (const f of files) {
+      expect(text(await run(`cat ${join(root, "data", f)}`, owner)), f).not.toContain("机密内容");
+      expect(text(await run(`cat ${join(root, "data", f)}`, group)), f).not.toContain("机密内容");
+    }
+  });
+
   it("the owner can still read its own data", async () => {
     expect(text(await run(`cat ${join(root, "data", "owner-dm.jsonl")}`, owner))).toContain("主人的日志");
   });

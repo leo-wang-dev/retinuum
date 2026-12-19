@@ -1,5 +1,6 @@
 import type { HarnessEvent, ThreadKey } from "@retinuum/core";
 import type { ThreadRunner } from "@retinuum/loop";
+import { hasLimits } from "./config.ts";
 import { loadPersonas, type Persona } from "./profile.ts";
 
 export interface HouseholdOptions {
@@ -84,8 +85,9 @@ export function createHousehold(o: HouseholdOptions): Household {
         warnedFor = lastOwner;
         throw new Error(`分身之间已经连续发了 ${max} 条消息，先停下，已经告诉主人；等主人说话再继续。`);
       }
-      // 群线、访客线里发出的消息，内容受外人影响；和本轮沾染一样按外部内容对待
-      const external = tainted || from.trust.kind !== "owner";
+      // 群线、访客线里发出的消息，内容受外人影响；和本轮沾染一样按外部内容对待。
+      // 主人给发信的分身定了限制（工具清单、预算）的也是：不然它托别的分身办事就绕过了限制（第 12–13 块评审 #3）
+      const external = tainted || from.trust.kind !== "owner" || hasLimits(o.root, from.persona);
       const head = `[${from.persona} 发来的消息。你在这里的回复主人看得到、${from.persona} 看不到；要回它用 send]`;
       sent++;
       const p = t.send(`${head}\n${text}`, { source: "persona", mode: "followUp", external, ...(msgId ? { msgId } : {}) });

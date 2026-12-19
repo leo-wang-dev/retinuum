@@ -41,6 +41,9 @@ export function readPersonaConfig(root: string, id: string): PersonaConfig {
   }
 }
 
+/** 主人给这个分身定了自己的限制（工具清单或预算；文件坏了也算）。 */
+export const hasLimits = (root: string, id: string) => Object.keys(readPersonaConfig(root, id)).length > 0;
+
 /** 主人改设置：给了的字段覆盖，null 去掉。返回改完的。 */
 export function writePersonaConfig(root: string, id: string, patch: { tools?: string[] | null; dailyUsd?: number | null }): PersonaConfig {
   const given = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)); // 没给的字段不动
@@ -67,18 +70,30 @@ function realish(p: string): string {
  * 分身不能用 write/edit 改任何分身的 config.json（安全和预算是代码的事，只有主人在控制台改）。直接拒绝，不走审批。
  * 大小写不同也算（macOS 的文件系统不分大小写）；经符号链接的目录也认得出。bash 改文件管不到（和技能保护一样）；
  * 开了沙箱时主人的命令写不了数据目录，非主人的命令看不到它。
+ * 有自己限制的分身（主人给了工具清单或预算）在分身目录下只能写自己的目录：不然它写个 personas/<新 id>/AGENT.md
+ * 就建出一个没有限制的分身，再用 send 托它办事（第 12–13 块评审 #3）。
  */
 export function guardPersonaConfig(tools: ToolDefinition[], root: string): ToolDefinition[] {
-  const isConfig = (cwd: string, path: unknown) => {
-    if (typeof path !== "string") return false;
+  /** 分身目录下的哪一段（[分身 id, …]）；不在分身目录下返回 undefined。 */
+  const under = (cwd: string, path: unknown) => {
+    if (typeof path !== "string") return undefined;
     const rel = relative(realish(resolve(root)), realish(resolve(cwd, path)));
     const parts = rel.split(sep);
-    return !isAbsolute(rel) && parts[0] !== ".." && parts.length === 2 && parts[1]!.toLowerCase() === "config.json";
+    return !isAbsolute(rel) && parts[0] !== ".." ? parts : undefined;
   };
   const refuse: ToolOutput = { content: [{ type: "text", text: "没有执行：分身的设置（config.json）只有主人能在控制台改" }], isError: true };
+  const outside: ToolOutput = { content: [{ type: "text", text: "没有执行：主人给你定了工具或预算的限制，分身目录下只能写你自己的目录（不能建新分身、不能改别的分身）" }], isError: true };
   return tools.map((t) =>
     t.tool.name !== "write" && t.tool.name !== "edit"
       ? t
-      : { ...t, execute: async (args: { path?: unknown }, ctx) => (isConfig(ctx.cwd, args.path) ? refuse : t.execute(args, ctx)) },
+      : {
+          ...t,
+          execute: async (args: { path?: unknown }, ctx) => {
+            const parts = under(ctx.cwd, args.path);
+            if (parts?.length === 2 && parts[1]!.toLowerCase() === "config.json") return refuse;
+            if (parts && parts[0]!.toLowerCase() !== ctx.key.persona && hasLimits(root, ctx.key.persona)) return outside;
+            return t.execute(args, ctx);
+          },
+        },
   );
 }

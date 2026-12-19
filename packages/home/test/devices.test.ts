@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type Context } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
-import { createDevices, openClients, serveGateway, startHome, type HomeEvent } from "../src/index.ts";
+import { createDevices, openClients, parseCapabilities, serveGateway, startHome, type HomeEvent } from "../src/index.ts";
 
 const until = async (cond: () => boolean, ms = 5000) => {
   const end = Date.now() + ms;
@@ -89,6 +89,7 @@ describe("device nodes", () => {
     await until(() => results.length === 1);
     expect(results[0]).toContain("iphone-node");
     expect(results[0]).toContain("location.get");
+    expect(results[0]).toContain("EXTERNAL_CONTENT"); // 能力的名字和说明是设备自报的：包成外部内容
     await b.home.send(b.home.ownerDm("main"), "我在哪（这次真调）");
     await until(() => results.length === 2);
     expect(results[1]).toContain("31.2");
@@ -103,6 +104,32 @@ describe("device nodes", () => {
     expect(seen.group).not.toContain("device");
     expect(seen.visitor).not.toContain("device");
 
+    // 再要一把：换掉原来的 node 令牌；名字被别的角色占了就不给（第 12–13 块评审 #9）
+    owner.send({ id: 2, type: "node-token" });
+    await until(() => owner.got.some((m) => m.type === "reply" && m.id === 2));
+    expect(owner.got.find((m) => m.id === 2)).toMatchObject({ ok: true, value: { name: "iphone-node" } });
+    b.clients.add("ipad", "owner");
+    b.clients.add("ipad-node", "adapter", { threadPrefix: "ipadn-", trust: "owner" });
+    const ipad = await socket(b.url, b.clients.add("ipad", "owner", undefined, { replace: true }));
+    ipad.send({ id: 1, type: "node-token" });
+    await until(() => ipad.got.some((m) => m.type === "reply" && m.id === 1));
+    expect(ipad.got.find((m) => m.id === 1)).toMatchObject({ ok: false });
+    expect(b.clients.list().find((c) => c.name === "ipad-node")?.role).toBe("adapter");
+    ipad.ws.close();
+    await node.closed; // 换了令牌：旧的 node 连接被断开
+    await until(() => b.devices.list().length === 0);
+    owner.ws.close();
+    await b.done();
+  });
+
+  it("revoking a node token disconnects it and drops the device", async () => {
+    const b = await boot(() => fauxAssistantMessage("好"));
+    const owner = await socket(b.url, b.clients.add("iphone", "owner"));
+    owner.send({ id: 1, type: "node-token" });
+    await until(() => owner.got.some((m) => m.type === "reply" && m.id === 1));
+    const node = await socket(b.url, owner.got.find((m) => m.id === 1).value.token);
+    node.send({ type: "node/advertise", capabilities: CAPS });
+    await until(() => b.devices.list().length === 1);
     // 吊销 node 令牌：连接被断开，设备从列表里消失
     b.clients.revoke("iphone-node");
     await node.closed;
@@ -141,6 +168,17 @@ describe("device nodes", () => {
     expect(await bad.closed).toMatchObject({ code: 4000, reason: "bad capabilities" });
     expect(b.devices.list()).toEqual([]);
     await b.done();
+  });
+
+  it("capabilities a device reports are capped: count, name and description length, params size", () => {
+    const cap = (i: number, extra: object = {}) => ({ name: `c${i}`, description: "d", ...extra });
+    expect(parseCapabilities(Array.from({ length: 32 }, (_, i) => cap(i)))).toHaveLength(32);
+    expect(() => parseCapabilities(Array.from({ length: 33 }, (_, i) => cap(i)))).toThrow("32");
+    expect(() => parseCapabilities([cap(0, { name: `a${"b".repeat(64)}` })])).toThrow("能力名");
+    expect(parseCapabilities([cap(0, { description: "说".repeat(300) })])).toHaveLength(1);
+    expect(() => parseCapabilities([cap(0, { description: "说".repeat(301) })])).toThrow("300");
+    expect(parseCapabilities([cap(0, { params: { type: "object", description: "x".repeat(4000) } })])).toHaveLength(1);
+    expect(() => parseCapabilities([cap(0, { params: { type: "object", description: "x".repeat(4100) } })])).toThrow("4KB");
   });
 
   it("the device tool is outbound: after external content in the turn, invoking asks the owner first", async () => {

@@ -46,9 +46,9 @@ const same = (a: string, b: string) => {
 export const revoked = (all: ClientRecord[], c: ClientRecord) => c.name !== "owner" && !all.some((r) => r.name === c.name && r.hash === c.hash);
 
 export interface Clients {
-  /** 建一把令牌（同名的会被换掉），返回明文令牌：只这一次。 */
-  add(name: string, role: ClientRole, scope?: ClientScope): string;
-  /** 吊销；返回有没有这个名字。正连着的由网关断开（它盯着这个文件）。 */
+  /** 建一把令牌，返回明文令牌：只这一次。名字已经有了就报错，除非 replace（换掉它原来的令牌，角色以这次的为准）。 */
+  add(name: string, role: ClientRole, scope?: ClientScope, o?: { replace?: boolean }): string;
+  /** 吊销；返回有没有这个名字。吊销设备的 owner 令牌时连带它的 <名字>-node。正连着的由网关断开（它盯着这个文件）。 */
   revoke(name: string): boolean;
   list(): ClientRecord[];
   /** 令牌对应的客户端；不认识返回 undefined。 */
@@ -75,11 +75,14 @@ export function openClients(data: string, ownerToken?: string): Clients {
   load();
   const owner: ClientRecord | undefined = ownerToken ? { name: "owner", hash: hashOf(ownerToken), role: "owner", created: "" } : undefined;
   return {
-    add(name, role, scope) {
+    add(name, role, scope, o) {
       if (!NAME.test(name) || name === "owner") throw new Error(`名字只能是字母开头的字母、数字、. _ -（owner 留给 gateway.token）：${name}`);
       if (role === "adapter" && !scope) throw new Error("adapter 要给范围（threadPrefix、trust）");
       if (scope && !/^[a-z][\w.-]{0,40}-$/i.test(scope.threadPrefix)) throw new Error(`线的前缀要以字母开头、以 - 结尾：${scope.threadPrefix}`);
       load();
+      // 同名会顶掉原来那把（不管什么角色）：要换得明说
+      const had = records.find((r) => r.name === name);
+      if (had && !o?.replace) throw new Error(`已经有 ${name}（${had.role}）了：要换先 revoke，或者换个名字`);
       const clash = scope && [...RESERVED_PREFIXES, ...records.flatMap((r) => (r.name !== name && r.scope ? [r.scope.threadPrefix] : []))].find((p) => overlaps(p, scope.threadPrefix));
       if (clash) throw new Error(`线的前缀 ${scope!.threadPrefix} 和已经在用的 ${clash} 重叠（一个是另一个的开头）：换一个`);
       const token = randomBytes(24).toString("base64url");
@@ -91,7 +94,9 @@ export function openClients(data: string, ownerToken?: string): Clients {
     revoke(name) {
       load();
       const before = records.length;
-      records = records.filter((r) => r.name !== name);
+      const gone = records.find((r) => r.name === name);
+      // 设备的 owner 令牌没了，它现要的 node 令牌也不该还在
+      records = records.filter((r) => r.name !== name && !(gone?.role === "owner" && r.role === "node" && r.name === `${name}-node`));
       if (records.length === before) return false;
       save();
       return true;

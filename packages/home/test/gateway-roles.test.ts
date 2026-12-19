@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
 import type { LlmClient } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
-import { connectGateway, openClients, serveGateway, startHome, type HomeEvent, type Route } from "../src/index.ts";
+import type { IncomingMessage } from "node:http";
+import { clientIp, connectGateway, openClients, serveGateway, startHome, type HomeEvent, type Route } from "../src/index.ts";
 
 const call = (name: string, args: Record<string, string>) => fauxAssistantMessage(fauxToolCall(name, args, { id: `c${Math.random()}` }), { stopReason: "toolUse" });
 const llmOf = (brain: (ctx: Context) => string | AssistantMessage): LlmClient => ({
@@ -117,7 +118,7 @@ describe("gateway roles", () => {
     b.clients.add("shop", "adapter", { threadPrefix: "shop-", trust: "visitor" });
     for (const p of ["shop-", "shop-b-", "a2a-", "a2a-peer-", "openai-x-", "owner-", "feishu-", "wecom-dm-"]) expect(() => b.clients.add("x", "adapter", { threadPrefix: p, trust: "visitor" }), p).toThrow("前缀");
     b.clients.add("shopb", "adapter", { threadPrefix: "shopb-", trust: "visitor" });
-    b.clients.add("shop", "adapter", { threadPrefix: "shop-", trust: "owner" }); // 换掉自己那把不算撞
+    b.clients.add("shop", "adapter", { threadPrefix: "shop-", trust: "owner" }, { replace: true }); // 换掉自己那把不算撞
     await b.done();
   });
 
@@ -243,5 +244,19 @@ describe("gateway roles", () => {
       delete process.env.RETINUUM_TRUST_PROXY;
       await b.done();
     }
+  });
+  it("X-Forwarded-For counts only when the socket peer is loopback (the proxy on this machine); otherwise it's the socket address", () => {
+    const req = (remoteAddress: string, xff?: string) => ({ headers: xff ? { "x-forwarded-for": xff } : {}, socket: { remoteAddress } }) as unknown as IncomingMessage;
+    process.env.RETINUUM_TRUST_PROXY = "1";
+    try {
+      expect(clientIp(req("127.0.0.1", "1.2.3.4, 100.64.0.7"))).toBe("100.64.0.7");
+      expect(clientIp(req("::1", "100.64.0.7"))).toBe("100.64.0.7");
+      expect(clientIp(req("::ffff:127.0.0.1", "100.64.0.7"))).toBe("100.64.0.7");
+      expect(clientIp(req("192.168.1.20", "100.64.0.7"))).toBe("192.168.1.20"); // 直接连进来的（gateway --host 0.0.0.0）：头是它自己写的
+      expect(clientIp(req("127.0.0.1"))).toBe("127.0.0.1");
+    } finally {
+      delete process.env.RETINUUM_TRUST_PROXY;
+    }
+    expect(clientIp(req("127.0.0.1", "100.64.0.7"))).toBe("127.0.0.1");
   });
 });

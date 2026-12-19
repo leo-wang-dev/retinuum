@@ -4,7 +4,8 @@
  * - 调用：网关发 {type:"node/invoke", id, capability, args}，设备回 {type:"node/result", id, ok, value|error}；
  *   最多等 60 秒；设备断开时，在等的调用立刻失败。
  * - 每个能力第一次用时由设备自己向主人要系统权限 / App 内的同意（App 的事，网关不管）。
- * 框架只管：只给主人域的线、调用算对外动作（沾了外部内容要主人批）、结果算外部内容、结果大小有上限。
+ * 框架只管：只给主人域的线、调用算对外动作（沾了外部内容要主人批）、结果算外部内容、结果大小有上限；
+ * 能力表有上限（32 个、说明 300 字、参数 4KB），list 给模型看时包成外部内容（设备自报的）。
  */
 import { randomUUID } from "node:crypto";
 import { map, obj, oneOf, opt, str, unknown, type Static } from "@earendil-works/pi-schema";
@@ -33,9 +34,10 @@ export interface Devices {
 }
 
 const CAP_NAME = /^[a-z][\w.-]{0,63}$/i;
-/** 一台设备最多报这么多能力；说明最长这么多字。 */
-const MAX_CAPS = 64;
-const MAX_DESC = 1000;
+/** 一台设备最多报这么多能力；说明最长这么多字；参数的 JSON Schema 最大这么多字节。都会进模型的上下文：不能让一台设备撑爆它。 */
+const MAX_CAPS = 32;
+const MAX_DESC = 300;
+const MAX_PARAMS = 4096;
 
 /** 校验设备报的能力：不合格的整个拒绝（设备是主人的，报错了说清楚比悄悄丢掉好）。 */
 export function parseCapabilities(x: unknown): Capability[] {
@@ -44,6 +46,7 @@ export function parseCapabilities(x: unknown): Capability[] {
     if (!c || typeof c.name !== "string" || !CAP_NAME.test(c.name)) throw new Error(`能力名不对：${String(c?.name)}`);
     if (typeof c.description !== "string" || c.description.length > MAX_DESC) throw new Error(`${c.name} 要有 description（最多 ${MAX_DESC} 字）`);
     if (c.params !== undefined && (typeof c.params !== "object" || c.params === null || Array.isArray(c.params))) throw new Error(`${c.name} 的 params 要是 JSON Schema 对象`);
+    if (c.params !== undefined && Buffer.byteLength(JSON.stringify(c.params)) > MAX_PARAMS) throw new Error(`${c.name} 的 params 太大（最多 4KB）`);
     return { name: c.name, description: c.description, ...(c.params ? { params: c.params } : {}) };
   });
 }
@@ -134,7 +137,8 @@ export function deviceTool(devices: Devices): ToolDefinition<Static<typeof param
       if (a.action === "list") {
         const all = devices.list();
         if (!all.length) return ok("没有在线的设备。");
-        return ok(all.map((d) => [`${d.device}`, ...d.capabilities.map((c) => `  ${c.name}：${c.description}${c.params ? `\n    params: ${JSON.stringify(c.params)}` : ""}`)].join("\n")).join("\n"));
+        // 能力的名字、说明、参数是设备自报的（拿到 node 令牌就能报）：和调用结果一样包成外部内容，只是不让本轮沾染
+        return ok(wrapExternal(all.map((d) => [`${d.device}`, ...d.capabilities.map((c) => `  ${c.name}：${c.description}${c.params ? `\n    params: ${JSON.stringify(c.params)}` : ""}`)].join("\n")).join("\n"), "设备自报的能力表"));
       }
       if (!a.device || !a.capability) return fail("invoke 要给 device 和 capability");
       try {

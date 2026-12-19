@@ -5,7 +5,7 @@
  * 发的和 Web Push 一样：有审批等主人批（category APPROVAL，带对这一条审批的签名，和 push.ts 同一个签名：
  *   通知上的「这次可以 / 不行」直接调 /push/answer）；分身主动找主人的一轮（截断的文字）。
  * 注意：APNs 不是端到端加密，通知的标题和正文苹果看得到。
- * 设备的 APNs token：App POST /push/apns {token}（主人或设备节点的令牌），存 data/push/apns.json（0600）。
+ * 设备的 APNs token：App POST /push/apns {token}（只认主人的令牌），存 data/push/apns.json（0600）。
  * 苹果说 token 失效（410、BadDeviceToken、Unregistered）就删掉。
  */
 import { createPrivateKey, sign as cryptoSign, type KeyObject } from "node:crypto";
@@ -138,7 +138,8 @@ export function startApns(home: Home, o: ApnsOptions): { route: Route; stop(): v
   const route: Route = async (ctx) => {
     if (ctx.url.pathname !== "/push/apns") return false;
     const c = ctx.auth();
-    if (!c || (c.role !== "owner" && c.role !== "node")) return ctx.json(401, { error: "要主人或设备的令牌" }), true;
+    // 只认主人的令牌：登记了就收得到审批通知，里面带 /push/answer 的签名，等于能批（设备节点的令牌不行）
+    if (!c || c.role !== "owner") return ctx.json(401, { error: "要主人的令牌" }), true;
     if (ctx.req.method !== "POST") return ctx.json(405, { error: "用 POST" }), true;
     let token: unknown;
     try {

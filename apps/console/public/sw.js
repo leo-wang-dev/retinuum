@@ -2,7 +2,7 @@
 self.addEventListener("push", (e) => {
   const d = e.data ? e.data.json() : {};
   const actions = d.approval ? [{ action: "once", title: "这次可以" }, { action: "deny", title: "不行" }] : [];
-  e.waitUntil(self.registration.showNotification(d.title || "Retinuum", { body: d.body || "", data: d, actions, tag: d.approval ? `approval-${d.approval.seq}` : undefined, requireInteraction: !!d.approval }));
+  e.waitUntil(self.registration.showNotification(d.title || "Retinuum", { body: d.body || "", data: d, actions, tag: d.approval ? `approval-${d.approval.persona}/${d.approval.thread}#${d.approval.seq}` : undefined, requireInteraction: !!d.approval }));
 });
 
 self.addEventListener("notificationclick", (e) => {

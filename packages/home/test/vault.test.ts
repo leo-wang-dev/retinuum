@@ -51,6 +51,48 @@ describe("detectSecrets", () => {
     ];
     for (const t of fine) expect(detectSecrets(t), t).toEqual([]);
   });
+
+  // 第 12–13 块评审 #7：贴近真实的文字
+  const mixed = (n: number) => Array.from({ length: n }, (_, i) => rand(1, ["ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz", "0123456789"][i % 3])).join("");
+  it("realistic negatives: ids in paths and scheme-less URLs, key=<id>, channel message / chat ids", () => {
+    const fine = [
+      `看下 github.com/leo-wang-dev/retinuum/blob/${mixed(36)}/README.md`,
+      `文件在 drive.google.com/file/d/${mixed(33)}/view`,
+      `路径 ./build/${mixed(40)}/out.js`,
+      `example.com?doc=${mixed(34)}`,
+      `file_key=${mixed(40)}`,
+      `msgid=${mixed(40)}`,
+      `飞书消息 om_${mixed(32)} 回复一下`,
+      `群 oc_${mixed(32)}`,
+      `img_v3_02ab_${mixed(32)}`,
+      `企微群 wr${mixed(30)} 里`,
+      `外部联系人 wm${mixed(30)}`,
+      `msg_${mixed(40)}`,
+      `wxid_${mixed(32)}`,
+    ];
+    for (const t of fine) expect(detectSecrets(t), t).toEqual([]);
+  });
+
+  it("realistic positives: env lines, labelled secrets, Aliyun AccessKey ID and secret", () => {
+    const id = `LTAI${rand(20)}`;
+    const secret = rand(30);
+    const yes: [string, string[]][] = [
+      [`OPENAI_API_KEY=${mixed(48)}`, []],
+      [`api_key=${mixed(40)}`, []],
+      [`token: ${mixed(40)}`, []],
+      [`AccessKey ID: ${id}\nAccessKey Secret: ${secret}`, [id, secret]],
+      [`ALIBABA_CLOUD_ACCESS_KEY_ID=${id} ALIBABA_CLOUD_ACCESS_KEY_SECRET=${secret}`, [id, secret]],
+      [`阿里云的 ${id} ${secret}`, [id, secret]],
+      [`access_key_secret="${secret}"`, [secret]],
+    ];
+    for (const [t, want] of yes) {
+      const got = detectSecrets(t).map((h) => h.value);
+      if (want.length) expect(got, t).toEqual(want);
+      else expect(got, t).toHaveLength(1);
+    }
+    // 30 位的串旁边没有 AccessKey ID、也没写是 Secret：不认
+    expect(detectSecrets(`随便一个 ${secret}`)).toEqual([]);
+  });
 });
 
 function storeContract(make: () => VaultStore) {
@@ -144,12 +186,77 @@ describe("vault at work", () => {
     const key = `sk-${rand(40)}`;
     const t = v.inbound(owner, `我的 key 是 ${key}，帮我查余额`, "owner", false);
     expect(t).not.toContain(key);
-    const name = /\{\{vault:(pasted-20261220-[0-9a-f]{4})\}\}/.exec(t)![1]!;
+    const name = /\{\{vault:(pasted-20261220-[0-9a-f]{8})\}\}/.exec(t)![1]!;
     expect(t).toContain("已存进密钥仓库");
     expect(v.list().map((m) => m.name)).toEqual([name]);
     const again = v.inbound(owner, `再说一遍 ${key}`, "owner", false);
     expect(again).toContain(`{{vault:${name}}}`);
     expect(v.list()).toHaveLength(1);
+  });
+
+  it("pasted names use the owner's local date and never overwrite an existing name", () => {
+    const data = tmp();
+    const suffixes = ["aaaaaaaa", "aaaaaaaa", "bbbbbbbb"];
+    // 晚上 9 点（UTC 13:00）在上海已经是 21 号
+    const v = createVault(fileVault(data), { data, now: () => new Date("2026-12-20T16:30:00Z"), timezone: "Asia/Shanghai", random: () => suffixes.shift()! });
+    const [k1, k2] = [`sk-${rand(40)}`, `sk-${rand(40)}`];
+    expect(v.inbound(owner, k1, "owner", false)).toContain("{{vault:pasted-20261221-aaaaaaaa}}");
+    expect(v.inbound(owner, k2, "owner", false)).toContain("{{vault:pasted-20261221-bbbbbbbb}}"); // 撞名了就换一个
+    const store = fileVault(data);
+    expect(store.get("pasted-20261221-aaaaaaaa")!.value).toBe(k1);
+    expect(store.get("pasted-20261221-bbbbbbbb")!.value).toBe(k2);
+  });
+
+  it("refuses values shorter than 8 characters (scrubbing them would mangle ordinary text)", () => {
+    const { v } = setup();
+    expect(() => v.set("pin", { value: "1234567" })).toThrow("至少 8");
+    expect(v.list()).toEqual([]);
+    v.set("pin", { value: "12345678" });
+  });
+
+  it("an entry that can't be decrypted is skipped and marked broken; the rest keeps working; the log has only its name", async () => {
+    const data = tmp();
+    const good = "correct-horse-battery";
+    const bad = `sk-${rand(40)}`;
+    fileVault(data).set("good", { value: good });
+    fileVault(data, randomBytes(32).toString("hex")).set("bad", { value: bad }); // 另一把钥匙写的（比如后来设了 RETINUUM_VAULT_KEY）
+    const logs: string[] = [];
+    const v = createVault(fileVault(data), { data, log: (s) => logs.push(s) });
+    expect(v.inbound(group, `看 ${good}`, "channel", true)).toBe("看 {{vault:good}}");
+    expect(v.list()).toEqual([
+      { name: "bad", created: expect.any(String), revocable: false, broken: true },
+      { name: "good", created: expect.any(String), revocable: false },
+    ]);
+    expect(logs.join("\n")).toContain("bad");
+    expect(logs.join("\n")).not.toContain(bad);
+    const [bash] = v.wrapTools([echo("bash")]);
+    expect(JSON.stringify(await bash!.execute({ command: "x", env: { A: "{{vault:bad}}" } }, ctxOf(owner)))).toContain("读不出来");
+    expect(JSON.stringify(await bash!.execute({ command: "x", env: { A: "{{vault:good}}" } }, ctxOf(owner)))).toContain("got");
+    expect((await v.delete("bad")).deleted).toBe(true);
+    expect(v.list().map((m) => m.name)).toEqual(["good"]);
+  });
+
+  it("values stay in memory: messages and tool calls don't read the store again; set/delete update it in place", async () => {
+    const data = tmp();
+    const inner = fileVault(data);
+    inner.set("a", { value: "aaaaaaaa-1" });
+    inner.set("b", { value: "bbbbbbbb-2" });
+    let gets = 0;
+    const store: VaultStore = { ...inner, backend: "file", list: () => inner.list(), get: (n) => (gets++, inner.get(n)), set: (...a) => inner.set(...a), delete: (n) => inner.delete(n) };
+    const v = createVault(store, { data });
+    v.inbound(owner, "x aaaaaaaa-1", "owner", false);
+    expect(gets).toBe(2);
+    const [bash] = v.wrapTools([echo("bash")]);
+    for (let i = 0; i < 5; i++) {
+      v.inbound(group, `y ${rand(10)} bbbbbbbb-2`, "channel", true);
+      await bash!.execute({ command: "x", env: { A: "{{vault:a}}" } }, ctxOf(owner));
+    }
+    v.set("c", { value: "cccccccc-3" });
+    expect(v.inbound(group, "cccccccc-3", "channel", true)).toBe("{{vault:c}}");
+    v.inbound(owner, `新的 sk-${rand(40)}`, "owner", false);
+    await v.delete("a");
+    expect(v.inbound(group, "aaaaaaaa-1", "channel", true)).toBe("aaaaaaaa-1");
+    expect(gets).toBe(3); // 开头读了 a、b 两条；之后只有 delete 读了一次 a（看有没有吊销请求）
   });
 
   it("someone else's key-like text is just hidden, not stored; a known value is replaced by its ref everywhere", () => {
@@ -207,11 +314,11 @@ describe("vault at work", () => {
     expect(decide({ tools: ["*"] }, info({ command: "ls" })).kind).toBe("allow");
   });
 
-  it("the file tools cannot read or write the vault's own files", async () => {
+  it("the file tools cannot read or write the vault's own files, nor the other secrets in the data dir", async () => {
     const { v, data } = setup();
     v.set("k", { value: "vvvvvvvv" });
     const [read] = v.wrapTools([echo("read")]);
-    for (const p of [join(data, "vault.json"), join(data, "vault.key"), "vault.key", join(data, "VAULT.JSON")]) expect((await read!.execute({ path: p }, ctxOf(owner, data))).isError, p).toBe(true);
+    for (const p of [join(data, "vault.json"), join(data, "vault.key"), "vault.key", join(data, "VAULT.JSON"), join(data, "gateway.token"), join(data, "hooks.json"), join(data, "push", "vapid.json"), "push/../clients.json"]) expect((await read!.execute({ path: p }, ctxOf(owner, data))).isError, p).toBe(true);
     expect((await read!.execute({ path: join(data, "other.json") }, ctxOf(owner, data))).isError).toBeFalsy();
   });
 

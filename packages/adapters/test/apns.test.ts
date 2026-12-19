@@ -63,7 +63,8 @@ describe("apns", () => {
     const reg = (tok: string, token: string) => fetch(`http://127.0.0.1:${gw.port}/push/apns`, { method: "POST", body: JSON.stringify({ token }), headers: { authorization: `Bearer ${tok}` } });
     expect((await reg(adapterTok, GOOD)).status).toBe(401);
     expect((await reg("owner-token", "not hex")).status).toBe(400);
-    expect((await reg(nodeTok, GOOD)).status).toBe(200);
+    expect((await reg(nodeTok, GOOD)).status).toBe(401); // 设备节点的令牌不行：收到审批通知就拿到了 /push/answer 的签名
+    expect((await reg(clients.add("iphone", "owner"), GOOD)).status).toBe(200);
     expect((await reg("owner-token", GONE)).status).toBe(200);
     expect((await reg(clients.add("ipad", "owner"), BAD)).status).toBe(200);
     expect((await stat(join(data, "push", "apns.json"))).mode & 0o777).toBe(0o600);
@@ -85,7 +86,7 @@ describe("apns", () => {
     // 失效的两个被删
     const left = () => JSON.parse(readFileSync(join(data, "push", "apns.json"), "utf8")) as { token: string; device: string }[];
     await until(() => left().length === 1);
-    expect(left()).toEqual([{ token: GOOD, device: "iphone-node" }]);
+    expect(left()).toEqual([{ token: GOOD, device: "iphone" }]);
     // 锁屏按钮：通知里的签名 /push/answer 认
     const res = await fetch(`http://127.0.0.1:${gw.port}/push/answer`, { method: "POST", body: JSON.stringify({ ...ok.body.body.approval, choice: "once" }) });
     expect(res.status).toBe(200);

@@ -45,6 +45,12 @@ export function parseVault(spec: string | undefined): VaultEntry[] {
     });
 }
 
+/**
+ * 数据目录里存着密钥的文件（相对数据目录）：密钥仓库（文件版的钥匙和密文）、网关口令、令牌和配对码的哈希、
+ * webhook 的密钥、推送的私钥和审批签名的密钥。开了沙箱时所有线的命令都读不到（第 12–13 块评审 #5）。
+ */
+export const DATA_SECRETS = ["vault.key", "vault.json", "gateway.token", "clients.json", "pairings.json", "hooks.json", join("push", "vapid.json")];
+
 // 看着像密钥的环境变量：不在仓库里的，沙箱里拿不到
 const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASS|PAT|CREDENTIALS?)$/i;
 
@@ -78,13 +84,16 @@ export async function createSandbox(o: SandboxOptions): Promise<Sandbox> {
         .map((name) => ({ name, mode: "deny" as const })),
     ],
   });
+  // 数据目录里的密钥文件：每次包装时看哪些在（Linux 上 bwrap 给不存在的路径要在宿主上建占位文件，只列在的）
+  const secretFiles = () => DATA_SECRETS.map((f) => join(o.dataDir, f)).filter((f) => existsSync(f));
+  // 主人的线：读不限（除了上面的密钥文件）；写限在家目录和临时目录，但不能写 Retinuum 自己的数据（日志、记忆、分身）——
+  // 那些只走 write/edit 工具，联过网的命令不能绕过沾染规则去改
+  const ownerFs = () => ({ denyRead: secretFiles(), allowWrite: [homedir(), tmpdir()], denyWrite: [o.dataDir] });
   const config: SandboxRuntimeConfig = {
     // 不列任何放行的域名：每个连接都进下面的回调。
     // 有密钥要换才拆 TLS（拆了以后个别带证书固定的工具会连不上）
     network: { allowedDomains: [], deniedDomains: [], ...(vault.length ? { tlsTerminate: {} } : {}) },
-    // 主人的线：读不限；写限在家目录和临时目录，但不能写 Retinuum 自己的数据（日志、记忆、分身）——
-    // 那些只走 write/edit 工具，联过网的命令不能绕过沾染规则去改
-    filesystem: { denyRead: [], allowWrite: [homedir(), tmpdir()], denyWrite: [o.dataDir] },
+    filesystem: ownerFs(),
     credentials: credentials(),
   };
   // 能连到代理的只有主人的命令（非主人的命令拿到的是假口令，见 wrap）
@@ -106,7 +115,7 @@ export async function createSandbox(o: SandboxOptions): Promise<Sandbox> {
         const id = ++next;
         running.set(id, { networked: false });
         try {
-          const wrapped = await SandboxManager.wrapWithSandbox(command, "bash", { credentials: credentials() });
+          const wrapped = await SandboxManager.wrapWithSandbox(command, "bash", { filesystem: ownerFs(), credentials: credentials() });
           return {
             command: wrapped,
             finish: () => {
@@ -126,7 +135,7 @@ export async function createSandbox(o: SandboxOptions): Promise<Sandbox> {
       const inner = `export TMPDIR=${quote(join(dir, ".tmp"))}; mkdir -p "$TMPDIR"\n${command}`;
       const wrapped = await SandboxManager.wrapWithSandbox(inner, "bash", {
         // Linux 上 srt 在沙箱里要跑它自带的 seccomp 小程序，装在 node_modules 里（常在家目录下）：要读得到
-        filesystem: { denyRead: shared, allowRead: [dir, srtVendor], allowWrite: [dir], denyWrite: [] },
+        filesystem: { denyRead: [...shared, ...secretFiles()], allowRead: [dir, srtVendor], allowWrite: [dir], denyWrite: [] },
         credentials: credentials(),
       });
       // 也不能联网：把代理口令换成假的。这条命令和它留下的任何进程都过不了代理，

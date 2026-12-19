@@ -21,6 +21,30 @@ describe("device pairing", () => {
     expect(clients.check(r.token)).toBeUndefined();
   });
 
+  it("names are not silently taken over: add refuses an existing name unless replace; pairing refuses a name another role uses; revoking a device also revokes its -node token", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-pair-"));
+    const clients = openClients(data, "owner-token");
+    const mcp = clients.add("mcp", "adapter", { threadPrefix: "mcp-", trust: "owner" });
+    expect(() => clients.add("mcp", "owner")).toThrow("已经有");
+    expect(clients.check(mcp)).toMatchObject({ name: "mcp", role: "adapter" });
+    // 配对：别的角色在用的名字不行（生成时就拒；生成后才被占的，兑换时拒）
+    expect(() => createPairing(data, "mcp")).toThrow("mcp");
+    const code = createPairing(data, "phone");
+    clients.add("phone", "node");
+    expect(() => redeemPairing(data, clients, code)).toThrow("phone");
+    expect(clients.list().find((c) => c.name === "phone")?.role).toBe("node");
+    // 同一台设备重新配对：换掉它原来的 owner 令牌
+    const first = redeemPairing(data, clients, createPairing(data, "iphone"))!;
+    const second = redeemPairing(data, clients, createPairing(data, "iphone"))!;
+    expect(clients.check(first.token)).toBeUndefined();
+    expect(clients.check(second.token)).toMatchObject({ name: "iphone", role: "owner" });
+    // 吊销设备的 owner 令牌，连带它的 -node 令牌
+    const node = clients.add("iphone-node", "node");
+    expect(clients.add("iphone-node", "node", undefined, { replace: true })).not.toBe(node);
+    clients.revoke("iphone");
+    expect(clients.list().map((c) => c.name).sort()).toEqual(["mcp", "phone"]);
+  });
+
   it("POST /pair over the gateway: the token connects as owner; bad codes count toward the 429 limit", async () => {
     const data = await mkdtemp(join(tmpdir(), "rt-pair-"));
     const home = await startHome({ data, ownerId: "leo", llm: { modelId: "f", contextWindow: 1e5, maxOutput: 1000, call: async () => fauxAssistantMessage("好") } });

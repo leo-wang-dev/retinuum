@@ -9,10 +9,11 @@
  */
 import { execFileSync } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { readJsonFile, writeJsonFile, type InboxSource, type ThreadKey } from "@retinuum/core";
 import type { ToolDefinition, ToolOutput } from "@retinuum/loop";
+import { DATA_SECRETS } from "@retinuum/sandbox";
 
 /** 删密钥时发出去的吊销请求（主人给的；里面可以写 {{vault:这个名字}}，发之前换成真值）。 */
 export interface Revoke {
@@ -32,6 +33,8 @@ export interface VaultMeta {
   /** 只给这个分身用（不填一家子都能用）。 */
   persona?: string;
   revocable: boolean;
+  /** 读不出来（比如后来换了钥匙）：用不了，删掉重录。 */
+  broken?: boolean;
 }
 export interface VaultStore {
   readonly backend: "keychain" | "file";
@@ -159,7 +162,16 @@ const KNOWN: RegExp[] = [
   /\bAKIA[0-9A-Z]{16}\b/g, // AWS
   /\bAIza[0-9A-Za-z_-]{35}\b/g, // Google
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, // JWT
+  /\bLTAI[A-Za-z0-9]{12,28}\b/g, // 阿里云 AccessKey ID
+  /(?<=(?:access_?key_?secret|AccessKey\s*Secret)\W{0,4})[A-Za-z0-9]{30}(?![A-Za-z0-9])/gi, // 阿里云 AccessKey Secret（标明了的）
 ];
+/** 阿里云 AccessKey Secret：30 位字母数字，没标明时只在同一段话里有 AccessKey ID 时才认。 */
+const ALIYUN_ID = /\bLTAI[A-Za-z0-9]{12,28}\b/;
+const ALIYUN_SECRET = /(?<![A-Za-z0-9_-])[A-Za-z0-9]{30}(?![A-Za-z0-9_-])/g;
+/** 渠道的消息、会话、用户、文件 id（飞书 om_/oc_/ou_/on_、img_v3_/file_v3_，企微 wr/wm/wo 开头的 32 位，微信 wxid_，msg_）：不是密钥。 */
+const CHANNEL_ID = /^(?:(?:om|oc|ou|on|msg|wxid)_|(?:img|file)_v\d+_|w[rmo][A-Za-z0-9_-]{30}$)/;
+/** 「名字=值」里的名字像密钥（api_key、token、secret…）才认；别的（id=、file_key=、msgid=）是编号。 */
+const SECRET_LABEL = /api_?key|access_?key|secret|token|passw|pwd|auth|credential|private/i;
 
 /** 相邻字符在大写、小写、数字、符号之间换了几次（占比）：随机串约 0.6，驼峰命名的标识符约 0.2–0.4。 */
 const switches = (s: string) => {
@@ -174,7 +186,8 @@ const count = (s: string, re: RegExp) => s.match(re)?.length ?? 0;
  * 找出看着像密钥的片段（保守：宁可漏，不误伤正常的话）。
  * 没有前缀的：32 个字符以上、连成一串的字母数字（含 _ -），大写、小写、数字各至少 2 个，字符类别换得够勤（≥ 0.45，
  * 随机串 32 位时约 5% 认不出、64 位时约 0.5%；长的驼峰标识符、全大写常量名不会被认成密钥）。
- * 所以纯十六进制（git 提交号、sha256、UUID）不算；网址里的（文档 id、data: 图片）也不算。
+ * 所以纯十六进制（git 提交号、sha256、UUID）不算；网址和路径里的（文档 id、data: 图片，没写协议的也算）、
+ * 「名字=值」里名字不像密钥的（id=、file_key=）、渠道的消息和会话 id 也不算。阿里云 AccessKey 另有规则。
  */
 export function detectSecrets(text: string): { start: number; end: number; value: string }[] {
   const hits: { start: number; end: number; value: string }[] = [];
@@ -183,9 +196,15 @@ export function detectSecrets(text: string): { start: number; end: number; value
     const v = m[0];
     const word = text.slice(text.slice(0, m.index!).search(/\S*$/)).match(/^\S*/)![0]; // 它所在的那个「词」（前后到空白为止）
     if (/:\/\/|^data:|base64,/.test(word)) continue;
+    // 网址、路径里的（没写 https:// 的也算：带 / 的，或者「域名?…」「域名:端口」开头的）
+    if (word.includes("/") || /^[\w-]+(\.[\w-]+)*\.[a-z]{2,}[?#:]/i.test(word)) continue;
+    if (CHANNEL_ID.test(v)) continue;
+    const label = /([A-Za-z_][\w.-]*)\s*[=:]\s*["']?$/.exec(text.slice(Math.max(0, m.index! - 64), m.index!))?.[1];
+    if (label && !SECRET_LABEL.test(label)) continue;
     if (count(v, /[A-Z]/g) < 2 || count(v, /[a-z]/g) < 2 || count(v, /[0-9]/g) < 2 || switches(v) < 0.45) continue;
     hits.push({ start: m.index!, end: m.index! + v.length, value: v });
   }
+  if (ALIYUN_ID.test(text)) for (const m of text.matchAll(ALIYUN_SECRET)) hits.push({ start: m.index!, end: m.index! + m[0].length, value: m[0] });
   // 重叠的只留先开始、更长的那个
   hits.sort((a, b) => a.start - b.start || b.end - a.end);
   const out: typeof hits = [];
@@ -206,13 +225,14 @@ export interface Vault {
    * 仓库里已有的值不管谁说的都换成引用。
    */
   inbound(key: ThreadKey, text: string, source: InboxSource, external: boolean): string;
-  /** 给工具套上：参数里的引用执行时换成真值，输出里的真值换回引用；数据目录里仓库的文件文件工具碰不到。 */
+  /** 给工具套上：参数里的引用执行时换成真值，输出里的真值换回引用；数据目录里的密钥文件（仓库的、网关的）文件工具碰不到。 */
   wrapTools(tools: ToolDefinition[]): ToolDefinition[];
   /** 系统提示里的事实：这条线能用哪些密钥、怎么引用（只给主人的线；仓库空的时候不写）。 */
   facts(key: ThreadKey): string;
 }
 
-const MIN_SCRUB = 4; // 再短的值换掉会误伤正常文字
+/** 值至少这么长：再短的擦掉会误伤正常文字，而且擦了也护不住（猜得出来）。 */
+const MIN_VALUE = 8;
 const usable = (m: VaultMeta, persona: string) => !m.persona || m.persona === persona;
 const fail = (text: string): ToolOutput => ({ content: [{ type: "text", text }], isError: true });
 /** 每个工具哪些参数里的引用会换成真值。 */
@@ -230,15 +250,27 @@ const refsIn = (name: string, args: unknown): string[] => {
 };
 const FILE_TOOLS = new Set(["read", "write", "edit", "send_file"]);
 
-export function createVault(store: VaultStore, o: { data: string; now?: () => Date }): Vault {
-  // 真值缓存在内存里（钥匙串每读一次起一个进程）；增删时整个重来
+/**
+ * timezone：自动收的密钥名字里的日期按主人的时区；log：读不出来的条目记一笔（只有名字）；random：测试用，名字的后缀。
+ */
+export function createVault(store: VaultStore, o: { data: string; now?: () => Date; timezone?: string; log?: (s: string) => void; random?: () => string }): Vault {
+  // 真值放在内存里（钥匙串每读一次起一个进程）：第一次用时全读一遍，之后只跟着这个进程的增删改。
+  // 仓库只有这个进程在写；在钥匙串里手动改了要重启网关
   let cache: Map<string, string> | undefined;
+  const broken = new Set<string>(); // 读不出来的（钥匙换了、钥匙串里没了）：跳过，别的照常用
   const values = () => {
     if (!cache) {
       cache = new Map();
       for (const m of store.list()) {
-        const s = store.get(m.name);
-        if (s && s.value.length >= MIN_SCRUB) cache.set(m.name, s.value);
+        let s: Secret | undefined;
+        try {
+          s = store.get(m.name);
+        } catch {}
+        if (typeof s?.value === "string") cache.set(m.name, s.value);
+        else {
+          broken.add(m.name);
+          (o.log ?? console.error)(`密钥 ${m.name} 读不出来（钥匙换了？），先跳过；在控制台「密钥」里删掉重录`);
+        }
       }
     }
     return cache;
@@ -246,16 +278,21 @@ export function createVault(store: VaultStore, o: { data: string; now?: () => Da
   const scrub = (text: string) => {
     let t = text;
     // 长的先换：一个值是另一个的一部分时不留半截
-    for (const [name, v] of [...values()].sort((a, b) => b[1].length - a[1].length)) t = t.split(v).join(vaultRef(name));
+    for (const [name, v] of [...values()].filter(([, v]) => v.length >= MIN_VALUE).sort((a, b) => b[1].length - a[1].length)) t = t.split(v).join(vaultRef(name));
     return t;
   };
   const protectedFile = (cwd: string, p: unknown) => {
     if (typeof p !== "string") return false;
     const abs = resolve(cwd, p);
+    // 解开符号链接：从最近的已存在的上级算（push/ 这样的子目录可能还没建）
     let real = abs;
-    try {
-      real = join(realpathSync(dirname(abs)), basename(abs));
-    } catch {}
+    for (let cur = dirname(abs), tail = [basename(abs)]; ; tail.unshift(basename(cur)), cur = dirname(cur))
+      try {
+        real = join(realpathSync(cur), ...tail);
+        break;
+      } catch {
+        if (dirname(cur) === cur) break;
+      }
     const dir = (() => {
       try {
         return realpathSync(o.data);
@@ -263,21 +300,27 @@ export function createVault(store: VaultStore, o: { data: string; now?: () => Da
         return resolve(o.data);
       }
     })();
-    return dirname(real) === dir && /^vault(\.json|\.key|-index\.json)$/i.test(basename(real));
+    return [...DATA_SECRETS, "vault-index.json"].some((f) => relative(dir, real).toLowerCase() === f);
   };
   const set = (name: string, secret: Secret, persona?: string) => {
     if (typeof secret.value !== "string" || !secret.value) throw new Error("值不能是空的");
+    if (secret.value.length < MIN_VALUE) throw new Error(`值太短：至少 ${MIN_VALUE} 个字符（太短的没法从输出里擦掉）`);
+    const all = values();
     store.set(name, secret, persona);
-    cache = undefined;
+    all.set(name, secret.value);
+    broken.delete(name);
   };
-  const day = () => (o.now?.() ?? new Date()).toISOString().slice(0, 10).replaceAll("-", "");
+  const day = () => new Intl.DateTimeFormat("en-CA", { timeZone: o.timezone }).format(o.now?.() ?? new Date()).replaceAll("-", "");
 
   return {
     backend: store.backend,
-    list: () => store.list(),
+    list: () => (values(), store.list().map((m) => (broken.has(m.name) ? { ...m, broken: true } : m))),
     set,
     async delete(name) {
-      const s = store.get(name);
+      let s: Secret | undefined;
+      try {
+        s = store.get(name);
+      } catch {} // 读不出来的照样能删（吊销请求也读不出来了）
       let revoke: string | undefined;
       if (s?.revoke) {
         const sub = (x: string) => x.replaceAll(vaultRef(name), s.value);
@@ -295,7 +338,8 @@ export function createVault(store: VaultStore, o: { data: string; now?: () => Da
         }
       }
       const deleted = store.delete(name);
-      cache = undefined;
+      cache?.delete(name);
+      broken.delete(name);
       return { deleted, ...(revoke ? { revoke } : {}) };
     },
     inbound(key, text, source, external) {
@@ -308,7 +352,13 @@ export function createVault(store: VaultStore, o: { data: string; now?: () => Da
         if (owner) {
           const had = [...values()].find(([, v]) => v === h.value)?.[0];
           try {
-            const name = had ?? `pasted-${day()}-${randomBytes(2).toString("hex")}`;
+            // 后缀够长（8 位十六进制），撞上已有的名字就再换一个：自动收的不能顶掉已有的密钥
+            let name = had;
+            if (!name) {
+              const taken = new Set(store.list().map((m) => m.name));
+              do name = `pasted-${day()}-${o.random?.() ?? randomBytes(4).toString("hex")}`;
+              while (taken.has(name));
+            }
             if (!had) set(name, { value: h.value });
             put = vaultRef(name);
             refs.unshift(put);
@@ -327,7 +377,7 @@ export function createVault(store: VaultStore, o: { data: string; now?: () => Da
         ...t,
         outbound: (args: unknown) => refsIn(t.tool.name, args).length > 0 || (typeof t.outbound === "function" ? t.outbound(args) : !!t.outbound),
         async execute(args: unknown, ctx) {
-          if (FILE_TOOLS.has(t.tool.name) && protectedFile(ctx.cwd, (args as { path?: unknown })?.path)) return fail("没有执行：密钥仓库的文件工具碰不到");
+          if (FILE_TOOLS.has(t.tool.name) && protectedFile(ctx.cwd, (args as { path?: unknown })?.path)) return fail("没有执行：数据目录里的密钥文件（密钥仓库、网关口令、令牌等）文件工具碰不到");
           const names = refsIn(t.tool.name, args);
           let real = args;
           if (names.length) {
@@ -335,7 +385,9 @@ export function createVault(store: VaultStore, o: { data: string; now?: () => Da
             const mine = new Map(store.list().filter((m) => usable(m, ctx.key.persona)).map((m) => [m.name, m]));
             const missing = [...new Set(names)].filter((n) => !mine.has(n));
             if (missing.length) return fail(`没有执行：密钥仓库里没有 ${missing.join("、")}（能用的：${[...mine.keys()].join("、") || "无"}）`);
-            const got = new Map(names.map((n) => [n, store.get(n)?.value ?? ""]));
+            const unreadable = [...new Set(names)].filter((n) => !values().has(n));
+            if (unreadable.length) return fail(`没有执行：${unreadable.join("、")} 读不出来（钥匙换了？），请主人在控制台删掉重录`);
+            const got = new Map(names.map((n) => [n, values().get(n)!]));
             real = SLOTS[t.tool.name]!(args as Record<string, unknown>, (s) => s.replace(REF, (_, n: string) => got.get(n)!));
           }
           const out = await t.execute(real, ctx);

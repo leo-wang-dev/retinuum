@@ -3,9 +3,11 @@
 ## 配对
 
 - `pnpm gateway pair --name iphone [--url https://<主机>]` 打印一次性链接 `…/pair#<码>` 和二维码：10 分钟有效、只能用一次，同名设备再生成旧码作废。
+- 名字已经是别的角色（adapter、node）的令牌在用：生成码时就拒，生成后才被占的兑换时拒（409），不会顶掉那把令牌。同一台设备重新配对（同名 owner）= 换掉它原来的令牌。
 - 码放在 `#` 后面：浏览器不会把它发给服务器，不进代理和访问日志。页面读到后 POST /pair 换成**这台设备自己的** owner 令牌（clients.json 里单独一条），地址栏里的码马上抹掉。
 - 码和令牌都只存 sha256。错码和令牌错一起限流（每 IP 每分钟 20 次）。
-- 丢了手机：`pnpm gateway clients revoke iphone`，2 秒内断开它的连接，别的设备不受影响。
+- 丢了手机：`pnpm gateway clients revoke iphone`，2 秒内断开它的连接，别的设备不受影响；它现要的 `iphone-node` 令牌一起吊销。
+- `clients add` 遇到已有的名字报错（原来同名直接换掉，不管角色）；要换先 revoke。
 
 ## 控制台（PWA）
 
@@ -44,7 +46,7 @@
 - **网关不改监听**：永远 127.0.0.1，前面放 TLS。首选 `tailscale serve --bg --https=443 http://127.0.0.1:7421`（MagicDNS 名字 + 自动证书，只有 tailnet 能到）；自己的域名用 Caddy；Cloudflare Tunnel 也可以但要加 Access。不开 Funnel。
 - **HTTPS 是硬要求**：Service Worker、Web Push、iPhone 主屏 PWA 都要安全上下文。配对：`pnpm gateway pair --name iphone --url https://<机器名>.<tailnet>.ts.net`，推送链接用 `RETINUUM_CONSOLE_URL` 指到同一个地址。
 - **不信任代理带来的身份头**（Tailscale-User-Login 等），一律要设备令牌；也不加「本机来的免令牌」。
-- **代理后面的限流**：默认按 socket 地址，代理后面全是 127.0.0.1，所有失败共用一个桶（攻击者能顺带让主人也被 429 一分钟，但拿不到东西）。新增可选 `RETINUUM_TRUST_PROXY=1`：按 `X-Forwarded-For` **最右**一跳算（`packages/home/src/gateway.ts` 的 `ipOf`）。原计划取最左一跳，改成最右：最左是客户端自己能写的，取它等于让攻击者每次换个假 IP 绕过限流；最右是紧挨着网关的那个代理看到的地址（Caddy 默认改写成真实客户端，Cloudflare 追加在最右）。只在网关只能经代理访问时开。
+- **代理后面的限流**：默认按 socket 地址，代理后面全是 127.0.0.1，所有失败共用一个桶（攻击者能顺带让主人也被 429 一分钟，但拿不到东西）。新增可选 `RETINUUM_TRUST_PROXY=1`：按 `X-Forwarded-For` **最右**一跳算（`packages/home/src/gateway.ts` 的 `clientIp`）。原计划取最左一跳，改成最右：最左是客户端自己能写的，取它等于让攻击者每次换个假 IP 绕过限流；最右是紧挨着网关的那个代理看到的地址（Caddy 默认改写成真实客户端，Cloudflare 追加在最右）。只在网关只能经代理访问时开；**而且只有连进来的是本机（127.x、::1）才看这个头**，网关听在别的地址上时直接连进来的人写的头不算。
 
 调研见 `docs/research/protocols-clients.md` §6–§10、§12。
 
@@ -52,10 +54,10 @@
 
 代码：`packages/home/src/devices.ts`（登记表 + `device` 工具），网关里的 node 连接在 `gateway.ts`。
 
-- **令牌**：角色 node。两种来法：`pnpm gateway clients add phone --role node`；或主人的连接发 `{type:"node-token"}`，网关建一把叫 `<这把 owner 令牌的名字>-node` 的（同名的换掉）。手机 App 用后一种：开「设备节点」时用自己的 owner 连接现要一把，**不存**；吊销手机的 owner 令牌后，下次开节点就要不到了。node 令牌只能连、报能力、回结果，不能发消息、不能批、不能要令牌。
+- **令牌**：角色 node。两种来法：`pnpm gateway clients add phone --role node`；或主人的连接发 `{type:"node-token"}`，网关建一把叫 `<这把 owner 令牌的名字>-node` 的（只换掉同名的 node 令牌；这个名字是别的角色在用就不给）。手机 App 用后一种：开「设备节点」时用自己的 owner 连接现要一把，**不存**；吊销手机的 owner 令牌后，下次开节点就要不到了。node 令牌只能连、报能力、回结果，不能发消息、不能批、不能要令牌。
   - 没给配对加「node 标记」：App 已经有 owner 令牌，现要一把最简单；配对只出 owner 令牌，不变。
 - **协议**（不加 PROTOCOL 版本：只多了几种消息，旧客户端不受影响）：
-  - node 连上（hello → ready）后发 `{type:"node/advertise", capabilities:[{name, description, params}]}`，再发一次就整个换掉（主人在 App 里改了开关）。能力名 `字母开头的字母数字._-`、最多 64 个、说明 ≤1000 字；不合格就断开（4000 bad capabilities）。
+  - node 连上（hello → ready）后发 `{type:"node/advertise", capabilities:[{name, description, params}]}`，再发一次就整个换掉（主人在 App 里改了开关）。能力名 `字母开头的字母数字._-`（≤64）、最多 32 个、说明 ≤300 字、params 的 JSON ≤4KB（都进模型的上下文）；不合格就断开（4000 bad capabilities）。
   - 调用：网关发 `{type:"node/invoke", id, capability, args}`，设备回 `{type:"node/result", id, ok, value|error}`。最多等 60 秒。
   - 设备断开（或重连换了连接）：在等的调用**立刻失败**，不等 60 秒。
   - 结果帧上限 1MB（网关 WebSocket 本来的 maxPayload）：超了 ws 以 1009 断开这条连接，调用立刻失败；App 那边先自己量，超了回错误。图片按 `{image: <base64>, mimeType: "image/jpeg"|"image/png"}` 回，网关当图片给模型；其余转 JSON 文字，超过 5 万字截断。
@@ -63,7 +65,7 @@
 - **`device` 工具**（list / invoke{device, capability, args}）：
   - **只在主人域的线上有**（`startHome` 按线的 trust 决定给不给，和记忆、技能「群聊访客不提供」同一个口径）；执行时再查一次 trust。群聊、访客线看不到这个工具。分身之间来信落在对方的主人私聊，那是主人域，沾染规则照常管。
   - 标 `outbound`：在主人的设备上做事（弹通知、改剪贴板）。本轮沾了外部内容就要主人批；没沾染时直接执行。代价：沾染后连 list 也要批（outbound 是按工具标的，不按动作）。
-  - 结果**算外部内容**（包标记、让本轮沾染）：剪贴板、通讯录、短信这类都可能是外人写的。list 不算。
+  - 结果**算外部内容**（包标记、让本轮沾染）：剪贴板、通讯录、短信这类都可能是外人写的。list 的能力表是设备自报的，也包成外部内容（「设备自报的能力表」），但不让本轮沾染（不然调一次 list 后对外动作都要批）。
   - 工具说明只写事实（有哪些设备和能力以 list 为准、设备上会请主人允许、不在线调不到）。
 - **同意在设备上**：没做调研里「新能力要主人在网关批准」那一套。App 里每个能力单独开关，缺省全关，打开就是主人同意；要系统权限的（定位、通知）第一次被调时系统再问一次。理由：设备是主人自己的，开关就在主人手里，网关再批一次是重复。
 
@@ -78,7 +80,7 @@
   - `RETINUUM_APNS_TEAM_ID`：开发者账号的 Team ID
   - `RETINUUM_APNS_TOPIC`：App 的 bundle id（`apps/mobile/app.json` 里是 `dev.retinuum.app`，用自己的账号签名时改成自己的）
   - `RETINUUM_APNS_ENV`：`sandbox`（缺省，开发版 App）或 `production`（TestFlight / 上架）
-- **设备登记**：App `POST /push/apns {token}`（owner 或 node 令牌），存 `data/push/apns.json`（0600），一台设备（令牌名）一条。苹果回 410、`BadDeviceToken`、`Unregistered` 就删；`ExpiredProviderToken` 就换 JWT。
+- **设备登记**：App `POST /push/apns {token}`（**只认 owner 令牌**：登记了就收得到审批通知，里面带 `/push/answer` 的签名，等于能批；node 令牌原来也行，评审后去掉），存 `data/push/apns.json`（0600），一台设备（令牌名）一条。苹果回 410、`BadDeviceToken`、`Unregistered` 就删；`ExpiredProviderToken` 就换 JWT。
 - **发什么**：和 Web Push 一样两种。
   - 审批：`category: "APPROVAL"`，自定义数据放在 `body` 里（expo-notifications 在 iOS 上把 `body` 当通知的 data），带 `{persona, thread, seq, sig}`——**和 Web Push 同一个签名**（`startPush` 返回 `sign`），所以按钮直接调现成的 `/push/answer`，不用令牌、只能答这一条、只能「这次可以 / 不行」。
   - 分身主动找主人的一轮：标题是分身名，正文只写「有新消息」。

@@ -292,7 +292,7 @@ function Vault({ gw, personas }) {
     <table>
       <tr><th>名字</th><th>分身</th><th>录入</th><th></th></tr>
       ${(list?.items ?? []).map(
-        (v) => html`<tr key=${v.name}><td>${v.name}</td><td>${v.persona ?? "都能用"}</td><td class="mute">${new Date(v.created).toLocaleString()}${v.revocable ? " · 能吊销" : ""}</td><td><button onClick=${() => del(v.name)}>删</button></td></tr>`,
+        (v) => html`<tr key=${v.name}><td>${v.name}</td><td>${v.persona ?? "都能用"}</td><td class="mute">${new Date(v.created).toLocaleString()}${v.revocable ? " · 能吊销" : ""}${v.broken ? " · 读不出来（钥匙换了？），删掉重录" : ""}</td><td><button onClick=${() => del(v.name)}>删</button></td></tr>`,
       )}
     </table>
     <form onSubmit=${save} style="display:grid;gap:8px;margin-top:16px" autocomplete="off">
