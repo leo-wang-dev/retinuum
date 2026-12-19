@@ -1,7 +1,8 @@
 /**
  * 星云传输（企业微信 iPad 协议云设备，https://api.xingyapi.com）。
  * 收：控制台把事件签名转发到本机回调（X-Nebula-Signature = hex(HMAC-SHA256(回调密钥, 时间戳 + "." + 原始请求体))），
- * 验签不过回 401；启动时按落盘的 syncKey 补收一次停机期间落空的推送（不轮询）。
+ * 验签不过回 401；时间戳和本机差 5 分钟以上也 401（截下来的请求过后重放不进来；时间窗内的重放按消息 id 去重，
+ * 重启后 Home 收件箱也按消息 id 去重）。启动时按落盘的 syncKey 补收一次停机期间落空的推送（不轮询）。
  * 发：接口全是 POST JSON，头 X-Nebula-Key，体带 instance_guid；信封 { ok, code, message, data }。
  *
  * 实测的坑（YOS lib/worktool/xingyun.mjs 和各修复提交）：
@@ -14,6 +15,8 @@
  * - 停机期间积压的 @（超过 10 分钟）只当普通群消息，不在事后突然回话（YOS 9858377）。
  * - 会话 id 直接用 roomId（不按群名，改名、同名都不怕；YOS 按群名踩过改名、无名群、同名群一串坑）。
  * - 本号信息查询临时失败不丢消息：这条过一会儿再试，最多 3 次（YOS 4be4207）；昵称查不到就用 userId。
+ * - 各群并行处理、同群按顺序：一个群的语音转写（几十秒）、接口重试不堵别的群（堵久了别的群的 @ 会被当成积压的旧 @）。
+ * - syncKey 处理完才落盘，而且不越过还没处理完的事件（各群并行，后到的可能先处理完）：中途崩了，重启补收不漏。
  */
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -23,6 +26,7 @@ import type { GroupMessage, GroupSender } from "./connector.ts";
 
 export const XINGYUN_API = "https://api.xingyapi.com";
 const OFFLINE = ["-11002", "-11004", "-1008"]; // 掉线 / 顶号 / 手机退出：要人工重新扫码
+const MAX_SKEW_MS = 5 * 60_000;
 const MEDIA: Record<number, "image" | "file" | "voice" | "video"> = { 14: "image", 101: "image", 15: "file", 102: "file", 16: "voice", 23: "video" };
 
 /** 超出安全整数的数字按原文取成字符串（只看 JSON 数字本身，正文里的长数字不受影响）。 */
@@ -160,6 +164,10 @@ export function createXingyun(o: XingyunOptions) {
   let self: { id: string; name: string } | undefined;
   let stopped = false;
   const timers = new Set<NodeJS.Timeout>();
+  const queues = new Map<string, Promise<void>>();
+  // syncKey：还没处理完的（可能重复）、已处理完但前面还有没完的
+  const inflight: number[] = [];
+  const doneKeys: number[] = [];
 
   async function call(path: string, body: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<any> {
     const r = await f(`${base}${path}`, {
@@ -276,22 +284,62 @@ export function createXingyun(o: XingyunOptions) {
     o.onMessage({ conversation: roomId, messageId, sender: from, senderName, text, mentioned: mentioned && !stale, quote, files, at: from });
   }
 
-  // 事件串行处理（同群「先发图、紧接着 @」要按顺序）；失败的那条过 retryMs 再试，最多 3 次
-  let queue = Promise.resolve();
-  function enqueue(ev: any, attempt = 1) {
-    queue = queue.then(async () => {
-      if (stopped) return;
-      try {
-        await handle(ev);
-      } catch (err) {
-        log(`星云事件 ${String(ev?.id ?? "")} 处理失败（${attempt}/3）：${err instanceof Error ? err.message : err}`);
-        if (attempt < 3) {
-          const t = setTimeout(() => (timers.delete(t), enqueue(ev, attempt + 1)), retryMs);
-          timers.add(t);
-        }
-      }
-      saveSyncKey(ev?.syncKey);
+  /** 一个 syncKey 开始处理；返回处理完时调的。存盘只存到「比所有还没处理完的都小」的最大已处理 key。 */
+  function track(v: unknown): () => void {
+    const key = Number(v);
+    if (!key) return () => {};
+    inflight.push(key);
+    return () => {
+      inflight.splice(inflight.indexOf(key), 1);
+      doneKeys.push(key);
+      const floor = inflight.length ? Math.min(...inflight) : Infinity;
+      const safe = doneKeys.filter((k) => k < floor);
+      if (!safe.length) return;
+      saveSyncKey(Math.max(...safe));
+      doneKeys.splice(0, doneKeys.length, ...doneKeys.filter((k) => k >= floor));
+    };
+  }
+
+  /** 排进它那个群的队列（同群「先发图、紧接着 @」要按顺序，不同群并行）；失败的那条过 retryMs 再试，最多 3 次。处理完（或放弃）时兑现。 */
+  function enqueue(ev: any, key: unknown = ev?.syncKey): Promise<void> {
+    const room = String(ev?.roomId ?? "");
+    const done = track(key);
+    return new Promise<void>((resolve) => {
+      const run = (attempt: number) => {
+        const next = (queues.get(room) ?? Promise.resolve()).then(async () => {
+          if (stopped) return resolve(); // 停了：不记成处理过
+          try {
+            await handle(ev);
+          } catch (err) {
+            log(`星云事件 ${String(ev?.id ?? "")} 处理失败（${attempt}/3）：${err instanceof Error ? err.message : err}`);
+            if (attempt < 3) {
+              const t = setTimeout(() => (timers.delete(t), run(attempt + 1)), retryMs);
+              timers.add(t);
+              return;
+            }
+          }
+          done();
+          resolve();
+        });
+        queues.set(room, next);
+        void next.then(() => {
+          if (queues.get(room) === next) queues.delete(room);
+        });
+      };
+      run(1);
     });
+  }
+
+  /** 回调头：签名头都在、时间戳在 ±5 分钟内（不读请求体，先挡掉）。返回 200 或 401。 */
+  function checkHeaders(headers: Record<string, string | string[] | undefined>): number {
+    const h = (k: string) => {
+      const v = headers[k];
+      return Array.isArray(v) ? v[0] : v;
+    };
+    const ts = Number(h("x-nebula-timestamp"));
+    if (!h("x-nebula-signature") || !Number.isFinite(ts) || ts <= 0) return 401;
+    const ms = ts > 1e12 ? ts : ts * 1000; // 秒或毫秒
+    return Math.abs(Date.now() - ms) > MAX_SKEW_MS ? 401 : 200;
   }
 
   /** 回调请求：返回 HTTP 状态码（200 先应答，处理在后台排队）。 */
@@ -300,8 +348,8 @@ export function createXingyun(o: XingyunOptions) {
       const v = headers[k];
       return Array.isArray(v) ? v[0] : v;
     };
-    if (!verifySignature({ secret: o.callbackSecret, timestamp: h("x-nebula-timestamp"), signature: h("x-nebula-signature"), rawBody })) {
-      log("星云回调验签不过，拒收");
+    if (checkHeaders(headers) !== 200 || !verifySignature({ secret: o.callbackSecret, timestamp: h("x-nebula-timestamp"), signature: h("x-nebula-signature"), rawBody })) {
+      log("星云回调验签不过（或时间戳差太多），拒收");
       return 401;
     }
     let events: unknown;
@@ -317,20 +365,24 @@ export function createXingyun(o: XingyunOptions) {
         log(OFFLINE.some((c) => s.includes(c)) ? `星云账号掉线，要重新扫码：${s}` : `星云连接事件：${s}`);
         continue;
       }
-      enqueue(ev);
+      void enqueue(ev);
     }
     return 200;
   }
 
-  /** 启动：确认登录，按落盘游标补收停机期间的消息（第一次启动没有游标，不补）。 */
+  /** 启动：确认登录，按落盘游标补收停机期间的消息（第一次启动没有游标，不补）。一页处理完才存这页的 syncKey。 */
   async function start() {
     const me = await ensureSelf();
-    for (let page = 0; state.syncKey !== undefined && page < 100; page++) {
-      const d = await call("/api/message/sync", { limit: 50, syncKey: state.syncKey });
-      for (const ev of d?.list ?? []) enqueue(ev);
-      const before = state.syncKey;
-      saveSyncKey(d?.syncKey);
-      if (d?.isEnd !== false || state.syncKey === before) break;
+    let key = state.syncKey;
+    for (let page = 0; key !== undefined && page < 100; page++) {
+      const d = await call("/api/message/sync", { limit: 50, syncKey: key });
+      const next = Number(d?.syncKey);
+      const done = track(next > key ? next : undefined);
+      await Promise.all((d?.list ?? []).map((ev: any) => enqueue(ev, undefined)));
+      if (stopped) break;
+      done();
+      if (d?.isEnd !== false || !(next > key)) break;
+      key = next;
     }
     return me;
   }
@@ -346,10 +398,13 @@ export function createXingyun(o: XingyunOptions) {
 
   return {
     onCallback,
+    checkHeaders,
     start,
     sender,
     /** 处理完排着的事件（测试用）。 */
-    idle: () => queue,
+    async idle() {
+      while (queues.size) await Promise.all(queues.values());
+    },
     stop() {
       stopped = true;
       for (const t of timers) clearTimeout(t);

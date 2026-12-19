@@ -72,7 +72,7 @@ let stopTransport = () => {};
 if (xingyun) {
   const xy = createXingyun({ apiKey: env.XINGYUN_API_KEY!, instance: env.XINGYUN_INSTANCE!, callbackSecret: env.XINGYUN_CALLBACK_SECRET!, base: env.XINGYUN_API, robotName: env.WORKTOOL_ROBOT_NAME, data, onMessage, log });
   sender = xy.sender;
-  routes = { xingyun: { onRequest: xy.onCallback } };
+  routes = { xingyun: { onRequest: xy.onCallback, checkHeaders: xy.checkHeaders } };
   stopTransport = xy.stop;
   gc = start();
   const me = await xy.start().catch((err) => fail(`星云连不上：${err instanceof Error ? err.message : err}（看 XINGYUN_INSTANCE / XINGYUN_API_KEY，账号要扫码登录）`));

@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createHxaConnector, hubBotName, type HxaClient, type HxaDm, type HxaThreadMessage } from "../src/index.ts";
 import { homeOf, sleep, until, userText, type Brain } from "./helpers.ts";
@@ -6,10 +7,14 @@ import { homeOf, sleep, until, userText, type Brain } from "./helpers.ts";
 const BOT = "bot-me";
 const HUB = "https://hub.example";
 
-function fakeClient(backlog: { threads?: Record<string, HxaThreadMessage[]>; dms?: Record<string, HxaDm[]> } = {}) {
+function fakeClient(backlog: { threads?: Record<string, HxaThreadMessage[]>; dms?: Record<string, HxaDm[]> } = {}, fail: { thread?: string } = {}) {
   const sent: { op: string; to: string; text?: string; replyTo?: string }[] = [];
   const downloads: string[] = [];
   const since: number[] = [];
+  const fetches: { id: string; since: number; limit?: number }[] = [];
+  // 像 Hub：since 之后的按时间排，不给 limit 时一页 50 条
+  const page = <T extends { created_at?: number }>(xs: T[], o: { since: number; limit?: number }) =>
+    xs.filter((m) => (m.created_at ?? 0) > o.since).sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0)).slice(0, o.limit ?? 50);
   const client: HxaClient = {
     async send(to, text) {
       sent.push({ op: "dm", to, text });
@@ -19,8 +24,8 @@ function fakeClient(backlog: { threads?: Record<string, HxaThreadMessage[]>; dms
       sent.push({ op: "thread", to: id, text, replyTo: opts?.reply_to });
       return {};
     },
-    async downloadFile({ url }) {
-      downloads.push(url);
+    async downloadFile(input) {
+      downloads.push(input.fileId);
       return { buffer: Buffer.from("file-bytes") };
     },
     async catchup(o) {
@@ -34,29 +39,35 @@ function fakeClient(backlog: { threads?: Record<string, HxaThreadMessage[]>; dms
         has_more: false,
       };
     },
-    async getThreadMessages(id) {
-      return backlog.threads?.[id] ?? [];
+    async getThreadMessages(id, o) {
+      fetches.push({ id, ...o });
+      if (fail.thread === id) {
+        delete fail.thread;
+        throw new Error("Hub 500");
+      }
+      return page(backlog.threads?.[id] ?? [], o);
     },
-    async getMessages(id) {
-      return backlog.dms?.[id] ?? [];
+    async getMessages(id, o) {
+      fetches.push({ id, ...o });
+      return page(backlog.dms?.[id] ?? [], o);
     },
   };
-  return { client, sent, downloads, since };
+  return { client, sent, downloads, since, fetches };
 }
 
-async function boot(brain: Brain, o: { dms?: boolean; maxPerHour?: number; backlog?: Parameters<typeof fakeClient>[0]; data?: string } = {}) {
+async function boot(brain: Brain, o: { dms?: boolean; maxPerHour?: number; backlog?: Parameters<typeof fakeClient>[0]; fail?: Parameters<typeof fakeClient>[1]; data?: string } = {}) {
   const h = await homeOf(brain, 100, o.data);
-  const f = fakeClient(o.backlog);
+  const f = fakeClient(o.backlog, o.fail);
   const hx = createHxaConnector({ home: h.home, data: h.data, client: f.client, botId: BOT, hubUrl: HUB, dms: o.dms, maxPerHour: o.maxPerHour });
   hx.start();
   return { ...h, ...f, hx, done: async () => (await hx.stop(), await h.home.stop()) };
 }
 let seq = 0;
-const dm = (text: string, from = "bot-peer", o: Partial<HxaDm> = {}) => ({ type: "message", message: { id: `m${++seq}`, sender_id: from, sender_name: "采购助手", content: text, parts: [{ type: "text", content: text }], ...o } });
+const dm = (text: string, from = "bot-peer", o: Partial<HxaDm> = {}) => ({ type: "message", message: { id: `m${++seq}`, sender_id: from, sender_name: "采购助手", content: text, parts: [{ type: "text", content: text }], created_at: Date.now(), ...o } });
 const tm = (text: string, o: Partial<HxaThreadMessage> & { at?: boolean } = {}) => ({
   type: "thread_message",
   thread_id: "th1",
-  message: { id: `t${++seq}`, thread_id: "th1", sender_id: "bot-peer", sender_name: "采购助手", content: text, parts: [{ type: "text", content: text }], mentions: o.at ? [{ bot_id: BOT, name: "me" }] : [], mention_all: false, ...o },
+  message: { id: `t${++seq}`, thread_id: "th1", sender_id: "bot-peer", sender_name: "采购助手", content: text, parts: [{ type: "text", content: text }], mentions: o.at ? [{ bot_id: BOT, name: "me" }] : [], mention_all: false, created_at: Date.now(), ...o },
 });
 
 describe("HXA connector", () => {
@@ -108,14 +119,27 @@ describe("HXA connector", () => {
     await b.done();
   });
 
-  it("attachments download only from the hub itself; another host is refused", async () => {
+  it("attachments download only hub files (/api/files/<id>); other hub API paths and other hosts are refused", async () => {
     const b = await boot(() => "收到");
-    await b.hx.onEvent(dm("看附件", "bot-peer", { parts: [{ type: "text", content: "看附件" }, { type: "file", url: "/api/files/f1", name: "a.pdf" }, { type: "image", url: "http://169.254.169.254/latest", name: "x.png" }] }));
+    const bad = [
+      "/api/threads/private/messages",
+      "/api/me/catchup?since=0",
+      "/api/files/../me/catchup",
+      "/api/files/f1/../../me/catchup",
+      "/api/files/f1?x=1",
+      "/api/files/a%2F..%2F..%2Fme",
+      "//evil.example/api/files/x",
+      "https://hub.example/api/me/catchup",
+      "https://other.example/api/files/x",
+      "http://169.254.169.254/latest",
+    ];
+    const parts = [{ type: "text", content: "看附件" }, { type: "file", url: "/api/files/f1", name: "a.pdf" }, { type: "image", url: `${HUB}/api/files/f2`, name: "b.png" }, ...bad.map((url, i) => ({ type: "file", url, name: `bad${i}.txt` }))];
+    await b.hx.onEvent(dm("看附件", "bot-peer", { parts }));
     await until(() => b.sent.length === 1);
-    expect(b.downloads).toEqual(["/api/files/f1"]);
+    expect(b.downloads).toEqual(["f1", "f2"]);
     const text = b.events[0]!.text;
     expect(await readFile(/a\.pdf，已存到 (\S+)\]/.exec(text)![1]!, "utf8")).toBe("file-bytes");
-    expect(text).toContain("x.png（没下载下来）");
+    for (let i = 0; i < bad.length; i++) expect(text).toContain(`bad${i}.txt（没下载下来）`);
     await b.done();
   });
 
@@ -157,6 +181,46 @@ describe("HXA connector", () => {
     await b.hx.catchUp(); // 再补一次：同样的消息不再交
     await sleep(300);
     expect(b.sent).toHaveLength(2);
+    await b.done();
+  });
+});
+
+describe("HXA catch-up watermark", () => {
+  const seed = async (at: number) => {
+    const h = await homeOf(() => "x");
+    await h.home.stop();
+    await mkdir(join(h.data, "channels"), { recursive: true });
+    await writeFile(join(h.data, "channels", "hxa-state.json"), JSON.stringify({ lastEventAt: at }));
+    return h.data;
+  };
+
+  it("uses the hub's message times, and only moves the saved point after the whole catch-up worked (a failed thread is fetched again)", async () => {
+    const data = await seed(1000);
+    const a = { ...tm("A 线 @ 你", { at: true }).message, created_at: 2000 };
+    const c = { ...tm("C 线 @ 你", { at: true, thread_id: "th3" }).message, created_at: 1500 };
+    const b = await boot(() => "好", { data, backlog: { threads: { th1: [a], th3: [c] } }, fail: { thread: "th3" } });
+    // 本地时钟的实时事件不推进补收起点（补收前、断线中）
+    await b.hx.onEvent(tm("实时的", { created_at: 9_999_999 }));
+    await expect(b.hx.catchUp()).rejects.toThrow("Hub 500");
+    expect(JSON.parse(await readFile(join(data, "channels", "hxa-state.json"), "utf8")).lastEventAt).toBe(1000);
+    await b.hx.catchUp();
+    expect(b.since).toEqual([1000, 1000]);
+    expect(b.fetches.filter((f) => f.id === "th3").map((f) => f.since)).toEqual([1000, 1000]);
+    await until(() => b.sent.length === 2);
+    await b.hx.catchUp();
+    expect(b.since[2]).toBe(2000);
+    await b.done();
+  });
+
+  it("pages through a long backlog until the hub has no more", async () => {
+    const data = await seed(0);
+    const many = Array.from({ length: 230 }, (_, i) => ({ ...tm(`第 ${i} 条`, { at: i === 229 }).message, created_at: 100 + i }));
+    const b = await boot(() => "看完了", { data, backlog: { threads: { th1: many } } });
+    await b.hx.catchUp();
+    await until(() => b.sent.length === 1);
+    expect(b.sent[0]!.replyTo).toBe(many[229]!.id);
+    expect(b.fetches.length).toBeGreaterThan(1);
+    expect(b.fetches.every((f) => f.limit)).toBe(true);
     await b.done();
   });
 });

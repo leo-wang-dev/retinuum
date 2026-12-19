@@ -7,7 +7,8 @@
  *   同名的两个群分不开（WorkTool 自己也是按群名发），要求群名唯一。
  * - atMe 实际上恒为 false：按 rawSpoken 里有没有「@本号昵称」认。
  * - 回调常常不带 messageId，而且快速连发时会复用同一个：有 id 按「id+类型+内容」，没 id 只挡 15 秒内同群同人同内容的重投
- *   （YOS eca7d7a：只按内容去重会把同一个人后来再说的「好的」永久吞掉）。
+ *   （YOS eca7d7a：只按内容去重会把同一个人后来再说的「好的」永久吞掉）。15 秒按上次收下的时间往后算（滑动窗口），
+ *   不按固定 15 秒格子：隔 1 秒的重投跨过格子边界也挡得住。
  * - 语音先回调一条空转写、文字稍后另一条到：空的忽略。
  * - 手机状态事件（带 type、没有消息字段）不是聊天消息。
  */
@@ -52,6 +53,9 @@ export function createWorkTool(o: { api: string; robotId: string; robotName?: st
   const file = join(o.data, "worktool", "groups.json");
   const names: Record<string, string> = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
   const token = o.robotName ? `@${o.robotName}` : "";
+  // 没 messageId 的消息：同群同人同内容 → 上次收下的时间（只在内存里）
+  const recent = new Map<string, number>();
+  const WINDOW = 15_000;
 
   const conversationOf = (groupName: string) => {
     const id = `g${sha1(groupName).slice(0, 16)}`;
@@ -86,7 +90,16 @@ export function createWorkTool(o: { api: string; robotId: string; robotName?: st
     const conversation = conversationOf(groupName);
     const body = sha1(b64 || spoken || rawSpoken || textType);
     const mid = str(raw.messageId);
-    const key = mid ? `${mid}|${textType}|${body}` : `${conversation}|${sender}|${textType}|${body}|${Math.floor(now() / 15_000)}`;
+    let key = `${mid}|${textType}|${body}`;
+    if (!mid) {
+      const t = now();
+      const same = `${conversation}|${sender}|${textType}|${body}`;
+      const last = recent.get(same);
+      if (last !== undefined && t - last < WINDOW) return; // 15 秒内的重投
+      recent.set(same, t);
+      if (recent.size > 1000) for (const [k, v] of recent) if (t - v >= WINDOW) recent.delete(k);
+      key = `${same}|${t}`;
+    }
     return {
       conversation,
       messageId: `w${sha1(key).slice(0, 20)}`,

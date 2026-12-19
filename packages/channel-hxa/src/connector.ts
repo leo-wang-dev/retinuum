@@ -10,12 +10,15 @@
  *
  * YOS 踩过 / 这里补的：
  * - 自己的消息被 Hub 回投：sender_id 是本 bot 就不处理。
- * - 附件只从 Hub 同源地址下载（相对路径或同 host），不跟去别的域（防被诱导取内网地址、凭据外泄），最多 50MB。
+ * - 附件只认 Hub 的文件下载地址 /api/files/<id>（相对路径或同源绝对地址），取出 id 按 id 下载，最多 50MB。
+ *   别的 Hub 路径一律不下：SDK 拿本 bot 的令牌去取，别的 bot 发个 url「/api/threads/<私有>/messages」「/api/me/catchup」
+ *   就能把 Hub 接口的返回存进它的访客目录、再让分身读给它听；别的域也不跟（防取内网地址）。
  * - 两个 bot 互相客气、来回确认停不下来：每个对端每小时最多交 maxPerHour 条（默认 30），超了丢掉记日志；
  *   分身不想回时最终回复留空，什么都不会发出去。
  * - 断线期间的消息：重连时 YOS 只拉了 catchup，可 catchup 只给「某 thread / 某频道有 N 条新消息」的摘要，
- *   消息本身从没取回来。这里按摘要再去取消息（getThreadMessages / getMessages），按消息 id 去重。
- *   上次见到事件的时间记在 <data>/channels/hxa-state.json，重启后也能补。
+ *   消息本身从没取回来。这里按摘要再去取消息（getThreadMessages / getMessages，分页取到底），按消息 id 去重。
+ *   补收起点记在 <data>/channels/hxa-state.json，用 Hub 给的消息时间（不用本机时钟），重启后也能补：
+ *   断线（或刚启动）到补收成功之间，实时事件不推进起点；补收整轮成功才推进，中途失败下次从原起点再来。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -53,10 +56,10 @@ export type HxaEvent =
 export interface HxaClient {
   send(to: string, content?: string): Promise<unknown>;
   sendThreadMessage(threadId: string, content?: string, opts?: { reply_to?: string }): Promise<unknown>;
-  downloadFile(input: { url: string }, opts: { maxBytes: number }): Promise<{ buffer: Uint8Array }>;
+  downloadFile(input: { fileId: string }, opts: { maxBytes: number }): Promise<{ buffer: Uint8Array }>;
   catchup(opts: { since: number; cursor?: string; limit?: number }): Promise<{ events: { type: string; thread_id?: string; channel_id?: string }[]; has_more?: boolean; cursor?: string }>;
-  getThreadMessages(threadId: string, opts: { since: number }): Promise<HxaThreadMessage[]>;
-  getMessages(channelId: string, opts: { since: number }): Promise<HxaDm[]>;
+  getThreadMessages(threadId: string, opts: { since: number; limit?: number }): Promise<HxaThreadMessage[]>;
+  getMessages(channelId: string, opts: { since: number; limit?: number }): Promise<HxaDm[]>;
 }
 
 export interface HxaConnectorOptions extends Omit<ChannelOptions, "name" | "out" | "ownerId" | "ownerHint" | "push" | "allowVisitors" | "groups"> {
@@ -72,6 +75,8 @@ export interface HxaConnectorOptions extends Omit<ChannelOptions, "name" | "out"
 }
 
 const MAX_FILE = 50 * 1024 * 1024;
+const PAGE = 100;
+const FILE_ID = /^[\w-]{1,200}$/;
 const ID = /^[\w.-]{1,120}$/;
 // 不可能是任何 bot 的 id：公共渠道层要有主人才接访客私聊，HXA 没有主人
 const NO_OWNER = "\u0000";
@@ -91,16 +96,41 @@ const textOf = (parts: Part[] | undefined, content: string | undefined) =>
     .join("\n") || (content ?? "").trim();
 
 const byTime = <T extends { created_at?: number }>(xs: T[]) => [...xs].sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0));
+const timeOf = (m: { created_at?: number } | undefined) => (typeof m?.created_at === "number" && Number.isFinite(m.created_at) ? m.created_at : 0);
+
+/** 附件 url → Hub 文件 id：只认 /api/files/<id>（相对，或和 Hub 同源、同前缀的绝对地址），不带查询串；别的返回 undefined。 */
+export function hubFileId(url: string, hubUrl: string): string | undefined {
+  const hub = new URL(hubUrl);
+  const prefix = `${hub.pathname.replace(/\/+$/, "")}/api/files/`;
+  let path: string;
+  if (url.startsWith("/") && !url.startsWith("//")) {
+    if (!url.startsWith("/api/files/")) return;
+    path = prefix + url.slice("/api/files/".length);
+  } else {
+    let u: URL;
+    try {
+      u = new URL(url);
+    } catch {
+      return;
+    }
+    if (u.origin !== hub.origin || u.search || u.hash || u.username || u.password) return;
+    path = u.pathname;
+  }
+  if (!path.startsWith(prefix)) return;
+  const id = path.slice(prefix.length);
+  return FILE_ID.test(id) ? id : undefined;
+}
 
 export function createHxaConnector(o: HxaConnectorOptions) {
   const { client } = o;
   const log = o.log ?? (() => {});
   const now = o.now ?? Date.now;
   const maxPerHour = o.maxPerHour ?? 30;
-  const hubHost = new URL(o.hubUrl).host;
   const stateFile = join(o.data, "channels", "hxa-state.json");
   const state: { lastEventAt: number } = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { lastEventAt: now() };
   const seen = new Set<string>();
+  // 断线（刚启动也算）到补收成功之间：实时事件不推进补收起点，不然断线期间的消息会被跳过
+  let gap = true;
   const recent = new Map<string, number[]>();
 
   const channel = createChannel({
@@ -127,6 +157,7 @@ export function createHxaConnector(o: HxaConnectorOptions) {
     mkdirSync(join(o.data, "channels"), { recursive: true });
     writeFileSync(stateFile, JSON.stringify(state));
   };
+  if (!existsSync(stateFile)) saveState(); // 第一次启动：从现在起补
 
   /** 同一个对端交得太多：多半是两个 bot 停不下来了。 */
   function overLimit(peer: string): boolean {
@@ -148,20 +179,29 @@ export function createHxaConnector(o: HxaConnectorOptions) {
         name: p.name || (p.type === "image" ? "image" : "file"),
         kind: p.type === "image" ? ("图片" as const) : ("文件" as const),
         async save(dest: string) {
-          const url = p.url!;
-          if (!url.startsWith("/") && new URL(url).host !== hubHost) throw new Error(`附件不在 Hub 上：${new URL(url).host}`);
-          const { buffer } = await client.downloadFile({ url }, { maxBytes: MAX_FILE });
+          const fileId = hubFileId(p.url!, o.hubUrl);
+          if (!fileId) throw new Error(`附件不是 Hub 文件地址：${p.url!.slice(0, 200)}`);
+          const { buffer } = await client.downloadFile({ fileId }, { maxBytes: MAX_FILE });
           await writeFile(dest, buffer);
         },
       }));
 
-  /** SDK 推来的一个事件。 */
+  /** SDK 推来的一个事件（实时）。 */
   async function onEvent(e: HxaEvent): Promise<void> {
+    const at = await handle(e);
+    if (!gap && at > state.lastEventAt) {
+      state.lastEventAt = at;
+      saveState();
+    }
+  }
+
+  /** 交给公共渠道层；返回 Hub 给的消息时间（没有为 0）。 */
+  async function handle(e: HxaEvent): Promise<number> {
     let m: ChannelMessage;
     if (e.type === "thread_message") {
       const t = (e as { message: HxaThreadMessage }).message;
       const thread = t?.thread_id ?? (e as { thread_id?: string }).thread_id;
-      if (!t?.id || !thread || !ID.test(t.id) || !ID.test(thread)) return;
+      if (!t?.id || !thread || !ID.test(t.id) || !ID.test(thread)) return 0;
       m = {
         conversation: `t.${thread}`,
         messageId: t.id,
@@ -175,44 +215,80 @@ export function createHxaConnector(o: HxaConnectorOptions) {
       };
     } else if (e.type === "message") {
       const d = (e as { message: HxaDm }).message;
-      if (!d?.id || !ID.test(d.id) || !ID.test(d.sender_id ?? "")) return;
+      if (!d?.id || !ID.test(d.id) || !ID.test(d.sender_id ?? "")) return 0;
       if (o.dms === false) {
         if (d.sender_id !== o.botId) log(`没开 DM，丢掉 ${d.sender_id} 的消息`);
-        return;
+        return timeOf(d);
       }
       m = { conversation: `d.${d.sender_id}`, messageId: d.id, sender: d.sender_id, senderName: `${d.sender_name || (e as { sender_name?: string }).sender_name || d.sender_id}（AI agent）`, group: false, text: textOf(d.parts, d.content), files: filesOf(d.parts) };
-    } else return;
-    if (!m.sender || m.sender === o.botId) return; // 自己的消息被 Hub 回投
-    if (seen.has(m.messageId)) return;
+    } else return 0;
+    const at = timeOf((e as { message?: { created_at?: number } }).message);
+    if (!m.sender || m.sender === o.botId) return at; // 自己的消息被 Hub 回投
+    if (seen.has(m.messageId)) return at;
     seen.add(m.messageId);
     if (seen.size > 5000) seen.delete(seen.values().next().value!);
-    state.lastEventAt = Math.max(state.lastEventAt, now());
-    saveState();
-    if (!m.text && !m.files?.length) return;
+    if (!m.text && !m.files?.length) return at;
     if ((m.mentioned || !m.group) && overLimit(m.sender)) {
       log(`${m.sender} 这一小时发来的已经超过 ${maxPerHour} 条，不再交给分身（多半是两个 bot 停不下来了）`);
-      return;
+      return at;
     }
-    await channel.receive(m);
+    try {
+      await channel.receive(m);
+    } catch (err) {
+      seen.delete(m.messageId); // 没交进去：补收再来时还要交
+      throw err;
+    }
+    return at;
   }
 
-  /** 连上 / 重连后：把断线期间的消息取回来。 */
+  /** 一个 thread / 频道 since 之后的消息：按 Hub 时间一页页往后取，取到不满一页为止。 */
+  async function fetchAll<T extends { id: string; created_at?: number }>(get: (since: number) => Promise<T[]>, since: number): Promise<T[]> {
+    const out = new Map<string, T>();
+    let from = since;
+    for (let page = 0; page < 1000; page++) {
+      const got = await get(from);
+      for (const m of got) out.set(m.id, m);
+      // 下一页从这页最晚的时间往前 1ms 起（同一毫秒的不漏，重复的按 id 去掉）；没往前走就到头了
+      const next = Math.max(...got.map(timeOf), from + 1) - 1;
+      if (got.length < PAGE || next <= from) break;
+      from = next;
+    }
+    return byTime([...out.values()]);
+  }
+
+  /**
+   * 连上 / 重连后：把断线期间的消息取回来。整轮成功才把起点推到取回的最晚消息时间；
+   * 中途失败（某个 thread 取不到、交不进去）抛出去，起点不动，下次从原起点再补（重复的按消息 id 去重）。
+   */
   async function catchUp(): Promise<void> {
     const since = state.lastEventAt;
+    let latest = since;
     let cursor: string | undefined;
     for (let page = 0; page < 50; page++) {
       const r = await client.catchup({ since, cursor, limit: 200 });
       for (const ev of r.events ?? []) {
         if (ev.type === "thread_message_summary" && ev.thread_id) {
-          for (const message of byTime(await client.getThreadMessages(ev.thread_id, { since }))) await onEvent({ type: "thread_message", thread_id: ev.thread_id, message });
+          const thread = ev.thread_id;
+          for (const message of await fetchAll((s) => client.getThreadMessages(thread, { since: s, limit: PAGE }), since)) latest = Math.max(latest, await handle({ type: "thread_message", thread_id: thread, message }));
         } else if (ev.type === "channel_message_summary" && ev.channel_id) {
-          for (const message of byTime(await client.getMessages(ev.channel_id, { since }))) await onEvent({ type: "message", message });
+          const ch = ev.channel_id;
+          for (const message of await fetchAll((s) => client.getMessages(ch, { since: s, limit: PAGE }), since)) latest = Math.max(latest, await handle({ type: "message", message }));
         }
       }
       cursor = r.cursor;
       if (!r.has_more || !cursor) break;
     }
+    gap = false;
+    if (latest > state.lastEventAt) {
+      state.lastEventAt = latest;
+      saveState();
+    }
   }
 
-  return { onEvent, catchUp, start: channel.start, stop: channel.stop };
+  /** 和 Hub 断开了：重连补收成功之前，实时事件不推进补收起点。 */
+  const disconnected = () => {
+    gap = true;
+  };
+
+  return { onEvent, catchUp, disconnected, start: channel.start, stop: channel.stop };
 }

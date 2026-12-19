@@ -63,10 +63,11 @@ describe("WorkTool transport", () => {
     await b.done();
   });
 
-  it("no messageId: the same line again within 15 s is a redelivery, later it is a new message (YOS eca7d7a); a reused id with new content is new", async () => {
-    let t = 1_000_000;
+  it("no messageId: the same line again within 15 s is a redelivery (even 1 s apart across a 15 s boundary), later it is a new message (YOS eca7d7a); a reused id with new content is new", async () => {
+    let t = 1_004_500; // 再投一次在 1_005_500：跨过了固定 15 秒格子的边界
     const b = await boot(() => "收到", { now: () => t });
     await b.post(msg({ text: "@王旭 好的" }));
+    t += 1000;
     await b.post(msg({ text: "@王旭 好的" }));
     await until(() => b.sends().length === 1);
     await sleep(300);

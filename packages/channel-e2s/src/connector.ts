@@ -9,11 +9,15 @@
  *
  * YOS 踩过 / 这里改的：
  * - YOS 第一个私聊的人自动成了主人（飞书 302dfb6 修过同样的坑，e2s 没修）：这里主人只认 E2S_OWNER_UID。
- * - 回复发送一次网络抖动就整条丢（YOS 9ebf7c3，燕麦事故）：5xx（502/503/504）和连不上（请求没发出去）退避重试最多 3 次；
- *   超时不重试（不知道发没发出去，和飞书同一条规矩），4xx 是永久失败也不重试。
+ * - 回复发送一次网络抖动就整条丢（YOS 9ebf7c3，燕麦事故）：只在请求肯定没被收下时退避重试（最多 3 次）——
+ *   503（服务不可用，没收）和连不上（ECONNREFUSED / 域名解析不了，请求没发出去）。
+ *   502、504、连接被重置、超时都不重试：请求可能已经到了服务端、消息已经发出，重试会发两遍（和飞书同一条规矩）；4xx 是永久失败。
+ * - 没带 channel_type 的消息丢掉记日志：猜成私聊，群里的话会被当成私聊（回复也按私聊类型发）。
  * - 拿不到自己的 uid 时，群里「有人被 @」就算 @ 了自己（YOS 的取舍：宁可多答一句，不在群里装死），自己发的消息也认不出：
  *   启动时会说。用户 bot 一般拿得到；也可以用 E2S_BOT_UID 指定。
  * - 游标落盘、处理完再 ACK：交给 Home 之后才确认（Home 自己落盘、按消息 id 去重），重启后不丢也不重复回。
+ *   一条交不进去就停在它前面：游标只推到它之前、只 ACK 到它之前，下一轮从它重来（后面的排在它后面）；
+ *   同一条连着失败 3 次就记日志跳过，免得一条坏消息永远堵住队列。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -73,12 +77,14 @@ export function mentionsBot(payload: unknown, botUid: string): boolean {
   return botUid ? uids.includes(botUid) : uids.length > 0;
 }
 
-/** 值得重试：5xx 网关错误，或者请求根本没发出去（连不上、域名解析不了）。 */
+/** 值得重试：请求肯定没被收下——503，或者根本没发出去（连不上、域名解析不了）。502/504/重置/超时可能已经发出去了。 */
 function retryable(err: unknown): boolean {
-  if (err instanceof E2sError) return err.status === 502 || err.status === 503 || err.status === 504;
+  if (err instanceof E2sError) return err.status === 503;
   const code = (err as { cause?: { code?: string } })?.cause?.code;
   return code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EAI_AGAIN";
 }
+
+const MAX_ATTEMPTS = 3;
 
 const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((r) => {
@@ -92,6 +98,8 @@ export function createE2sConnector(o: E2sConnectorOptions) {
   const backoff = o.retryBackoffMs ?? 500;
   const cursorFile = join(o.data, "channels", "e2s-cursor.json");
   let cursor = existsSync(cursorFile) ? Number(JSON.parse(readFileSync(cursorFile, "utf8")).cursor) || 0 : 0;
+  // 交不进去的事件：事件 id → 失败了几次（到 MAX_ATTEMPTS 跳过）
+  const failures = new Map<number, number>();
 
   const route = (conversation: string) => {
     const dot = conversation.indexOf(".");
@@ -135,8 +143,12 @@ export function createE2sConnector(o: E2sConnectorOptions) {
     const messageId = String(m.message_id ?? "");
     const sender = String(m.from_uid ?? "");
     const channelId = String(m.channel_id ?? "");
-    const channelType = Number(m.channel_type) || 1;
+    const channelType = Number(m.channel_type);
     if (!messageId || !sender || !channelId) return;
+    if (!Number.isInteger(channelType) || channelType < 1) {
+      log(`消息 ${messageId} 没有有效的 channel_type（${String(m.channel_type)}），不知道是私聊还是群，丢掉`);
+      return;
+    }
     if (o.botUid && sender === o.botUid) return; // 自己发的
     const text = payloadText(m.payload).trim();
     if (!text) return;
@@ -156,13 +168,24 @@ export function createE2sConnector(o: E2sConnectorOptions) {
     let last = cursor;
     for (const e of events) {
       const id = Number(e.event_id) || 0;
-      if (id > last) last = id;
       try {
         if (e.message) await onMessage(e.message);
+        failures.delete(id);
       } catch (err) {
-        log(`事件 ${id} 处理失败：${err instanceof Error ? err.message : err}`);
+        const n = (failures.get(id) ?? 0) + 1;
+        const why = err instanceof Error ? err.message : err;
+        if (n < MAX_ATTEMPTS) {
+          // 停在这条前面：不推游标、不 ACK 过它，下一轮从它重来
+          failures.set(id, n);
+          log(`事件 ${id} 处理失败（${n}/${MAX_ATTEMPTS}），下一轮再试：${why}`);
+          break;
+        }
+        failures.delete(id);
+        log(`事件 ${id} 连着 ${MAX_ATTEMPTS} 次处理失败，跳过（这条消息丢了）：${why}`);
       }
+      if (id > last) last = id;
     }
+    if (failures.size > 100) failures.delete(failures.keys().next().value!);
     if (last !== cursor) {
       cursor = last;
       mkdirSync(join(o.data, "channels"), { recursive: true });
