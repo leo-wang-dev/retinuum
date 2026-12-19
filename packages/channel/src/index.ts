@@ -18,9 +18,9 @@
  * 审批（push 的渠道）：发到主人私聊，带编号；有卡片按钮的渠道用按钮，都能回 `y 3` / `a 3` / `n 3`（编号必须带：
  * 单回一个 y 可能是在回答模型的「要继续吗」）。编号由 Home 统一编、存盘，终端和各渠道是同一个号。
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
-import { threadWorkDir, type ApprovalChoice, type ThreadKey } from "@retinuum/core";
+import { readJsonFile, threadWorkDir, writeJsonFile, type ApprovalChoice, type ThreadKey } from "@retinuum/core";
 import type { Approval, Home, HomeEvent, TurnDone } from "@retinuum/home";
 
 /** 渠道收到的一条消息（已经解析成文字）。 */
@@ -133,7 +133,8 @@ export function createChannel(o: ChannelOptions) {
   const { home, out, name } = o;
   if (!/^[a-z0-9]+$/.test(name)) throw new Error(`渠道名只能是小写字母和数字：${name}`);
   const log = o.log ?? (() => {});
-  const push = o.push ?? true;
+  // RETINUUM_PUSH=<渠道名>：同时开几个渠道时只让这一个推（不设就都推）
+  const push = (o.push ?? true) && (!process.env.RETINUUM_PUSH || process.env.RETINUUM_PUSH === name);
   const requireMention = o.requireMention ?? true;
   const max = out.maxText ?? 4000;
   const buffers = new Map<string, string[]>();
@@ -141,13 +142,12 @@ export function createChannel(o: ChannelOptions) {
   const storeFile = join(o.data, "channels", `${name}.json`);
   let fresh = !existsSync(storeFile);
   // cards：审批编号 → 卡（handle 空 = 还在发）
-  const store: { delivered: string[]; cards: Record<string, { handle: string; key: string; seq: number }> } = fresh ? { delivered: [], cards: {} } : JSON.parse(readFileSync(storeFile, "utf8"));
+  const store: { delivered: string[]; cards: Record<string, { handle: string; key: string; seq: number }> } = readJsonFile(storeFile, () => ({ delivered: [], cards: {} }), (s) => log(s));
   const sending = new Set<string>();
   const save = () => {
     try {
-      mkdirSync(join(o.data, "channels"), { recursive: true });
       if (store.delivered.length > 500) store.delivered.splice(0, store.delivered.length - 500);
-      writeFileSync(storeFile, JSON.stringify(store));
+      writeJsonFile(storeFile, store);
     } catch (err) {
       log(`渠道记录没存上：${err instanceof Error ? err.message : err}`);
     }
@@ -321,7 +321,14 @@ export function createChannel(o: ChannelOptions) {
       // 文字已经发出去了：某个文件发不了（太大、平台拒、超时）只说一声，不算整轮没发出去（否则重启时连文字一起重发）
       const failed: string[] = [];
       for (const f of files)
-        await out.sendFile(to, f).catch((err) => {
+        await Promise.resolve()
+          .then(() => {
+            // send_file 记下的是当时的真实路径：发的时候（可能是重启后补发）再看一遍，被换成链接、换成目录的不发
+            // （否则同一轮里的命令能把它换成指向私钥的链接，渠道进程在沙箱外面照着发）
+            if (realpathSync(f) !== f || !lstatSync(f).isFile()) throw new Error("文件在 send_file 之后被换过");
+            return out.sendFile!(to, f);
+          })
+          .catch((err) => {
           log(`文件没发出去 ${f}：${err instanceof Error ? err.message : err}`);
           failed.push(basename(f));
         });

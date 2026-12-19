@@ -19,7 +19,8 @@
  *   一条交不进去就停在它前面：游标只推到它之前、只 ACK 到它之前，下一轮从它重来（后面的排在它后面）；
  *   同一条连着失败 3 次就记日志跳过，免得一条坏消息永远堵住队列。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readJsonFile, writeJsonFile } from "@retinuum/core";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createChannel, type ChannelOptions } from "@retinuum/channel";
 import { E2S_FILE, E2S_RICH_TEXT, E2S_TEXT, E2sError, type E2sApi, type E2sEvent } from "./api.ts";
@@ -97,7 +98,7 @@ export function createE2sConnector(o: E2sConnectorOptions) {
   const log = o.log ?? (() => {});
   const backoff = o.retryBackoffMs ?? 500;
   const cursorFile = join(o.data, "channels", "e2s-cursor.json");
-  let cursor = existsSync(cursorFile) ? Number(JSON.parse(readFileSync(cursorFile, "utf8")).cursor) || 0 : 0;
+  let cursor = Number(readJsonFile<{ cursor?: number }>(cursorFile, () => ({})).cursor) || 0;
   // 交不进去的事件：事件 id → 失败了几次（到 MAX_ATTEMPTS 跳过）
   const failures = new Map<number, number>();
 
@@ -194,7 +195,7 @@ export function createE2sConnector(o: E2sConnectorOptions) {
     if (last !== cursor) {
       cursor = last;
       mkdirSync(join(o.data, "channels"), { recursive: true });
-      writeFileSync(cursorFile, JSON.stringify({ cursor }));
+      writeJsonFile(cursorFile, { cursor });
       await api.ack(cursor).catch((err) => log(`ACK 失败（下一轮会再拿到没确认的，按消息 id 去重）：${err instanceof Error ? err.message : err}`));
     }
     return events.length;

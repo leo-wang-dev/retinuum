@@ -100,7 +100,12 @@ function show(k: ThreadKey, e: HarnessEvent) {
 // ---------- 一家子 ----------
 // --connect：连上正在跑的网关（分身在网关里跑，这里只管显示和输入）；否则在本进程里跑一家子
 const home = await (values.connect
-  ? connectGateway(values.connect, gatewayToken(data))
+  ? connectGateway(values.connect, gatewayToken(data, { create: false }), {
+      onClose: (why) => {
+        console.error(`\n和网关的连接断了（${why}），退出`);
+        process.exit(1);
+      },
+    })
   : startHome({
       data,
       llm: (() => {

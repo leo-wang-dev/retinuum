@@ -13,7 +13,8 @@
  * - 文件（send_file）和文字一样：一个文件算一条额度，跟在这一轮的文字后面、进同一个队；没发出去的记路径，补发时重新上传。
  *   本地文件已经读不了（删了、太大）时换成一句说明照常发，不堵住后面的。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readJsonFile, writeJsonFile } from "@retinuum/core";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { chunks, createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
 import { WechatError, WechatFileError, type WechatApi } from "./api.ts";
@@ -46,7 +47,7 @@ export function createWechatConnector(o: WechatConnectorOptions) {
   const quota = o.quota ?? 10;
   const dir = join(o.data, "channels", "wechat");
   const file = join(dir, "state.json");
-  const store: Store = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { tokens: {}, owed: {} };
+  const store: Store = readJsonFile(file, () => ({ tokens: {}, owed: {} }));
   // context_token 能拿来给这个人发消息：和登录凭证一样只给自己看
   const save = () => {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -219,7 +220,7 @@ export async function pollUpdates(o: { api: WechatApi; data: string; onMessage: 
   const sleep = o.sleep ?? ((ms, signal) => new Promise<void>((r) => (signal.addEventListener("abort", () => r(), { once: true }), setTimeout(r, ms).unref?.())));
   const dir = join(o.data, "channels", "wechat");
   const file = join(dir, "cursor.json");
-  let cursor: string = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).cursor ?? "" : "";
+  let cursor: string = readJsonFile<{ cursor?: string }>(file, () => ({})).cursor ?? "";
   let failures = 0;
   while (!o.signal.aborted) {
     try {
@@ -229,7 +230,7 @@ export async function pollUpdates(o: { api: WechatApi; data: string; onMessage: 
       if (r.cursor && r.cursor !== cursor) {
         cursor = r.cursor;
         mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(file, JSON.stringify({ cursor }), { mode: 0o600 });
+        writeJsonFile(file, { cursor }, 0o600);
       }
     } catch (err) {
       if (o.signal.aborted) break;

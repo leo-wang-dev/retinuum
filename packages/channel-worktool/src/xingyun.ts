@@ -21,8 +21,9 @@
  *   上传、发送都不重试：超时的时候可能已经发出去了。
  * - syncKey 处理完才落盘，而且不越过还没处理完的事件（各群并行，后到的可能先处理完）：中途崩了，重启补收不漏。
  */
+import { readJsonFile, writeJsonFile } from "@retinuum/core";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { GroupMessage, GroupSender } from "./connector.ts";
@@ -161,7 +162,7 @@ export function createXingyun(o: XingyunOptions) {
   const retryMs = o.retryMs ?? 5000;
   const staleMs = o.staleMs ?? 600_000;
   const stateFile = join(o.data, "worktool", "xingyun.json");
-  const state: { syncKey?: number } = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : {};
+  const state: { syncKey?: number } = readJsonFile(stateFile, () => ({}));
   const names = new Map<string, string>();
   const seen = new Set<string>();
   let self: { id: string; name: string } | undefined;
@@ -192,7 +193,7 @@ export function createXingyun(o: XingyunOptions) {
 
   const save = () => {
     mkdirSync(join(o.data, "worktool"), { recursive: true });
-    writeFileSync(stateFile, JSON.stringify(state));
+    writeJsonFile(stateFile, state);
   };
   const saveSyncKey = (v: unknown) => {
     const n = Number(v);

@@ -3,7 +3,10 @@
  *   pnpm gateway [--data ./data] [--port 7421] [--model …] [--sandbox] [--no-claude-mem]
  *   终端连上来：pnpm chat --connect ws://127.0.0.1:7421 --data ./data（口令从 data/gateway.token 读）
  * 口令：环境变量 RETINUUM_GATEWAY_TOKEN，没有就用 data/gateway.token（第一次生成）。默认只听本机。
+ * 同一个数据目录只能开一个（data/home.lock）。交给守护进程（pm2、systemd）时让它直接跑 node/tsx，
+ * 不要经过 pnpm/npx：只杀到外壳的话真正的网关还活着。
  */
+import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { createLlmClient, loadModels, resolveModel } from "@retinuum/core";
@@ -20,6 +23,15 @@ const { values } = parseArgs({
   },
 });
 const data = resolve(values.data);
+// 端口先试一下：占着的话现在就退，别等把各条线（定时任务、没跑完的轮）都拉起来、花了模型的钱再退
+await new Promise<void>((ok) => {
+  const probe = createServer()
+    .once("error", (err) => {
+      console.error(`起不来：端口 ${values.host}:${values.port} 用不了（${(err as NodeJS.ErrnoException).code}）`);
+      process.exit(1);
+    })
+    .listen(Number(values.port), values.host, () => probe.close(() => ok()));
+});
 const models = loadModels();
 const home = await startHome({ data, llm: createLlmClient(models, resolveModel(models, values.model)), ...bootOptions({ noClaudeMem: values["no-claude-mem"], sandbox: values.sandbox }) }).catch((err) => {
   console.error(`起不来：${err instanceof Error ? err.message : err}`);

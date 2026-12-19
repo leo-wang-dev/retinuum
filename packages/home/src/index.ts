@@ -3,10 +3,10 @@
  * 终端程序在进程里直接用它；网关常驻跑它，再让客户端（终端、渠道）经 WebSocket 连进来。
  * 对外只有事件流和几个动作，怎么显示、往哪送由用它的人决定。
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { linkSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { openJsonlEventLog, type HarnessEvent, type InboxSource, type LlmClient, type LlmDelta, type StopReason, type ThreadKey } from "@retinuum/core";
+import { openJsonlEventLog, readJsonFile, writeJsonFile, type HarnessEvent, type InboxSource, type LlmClient, type LlmDelta, type StopReason, type ThreadKey } from "@retinuum/core";
 import { createThread, planResume, type SendOptions, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
 import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
 import { createHousehold, createPersona, householdFacts, sendTool, skillsDirectory, type Persona } from "@retinuum/persona";
@@ -82,6 +82,8 @@ export interface Home {
   abort(key: ThreadKey): Promise<void>;
   /** 正在等主人回答的审批（后连上来的客户端用它补上卡片）。 */
   pending(): Approval[];
+  /** 数据目录（网关的；渠道据此核对 --data）。 */
+  dataDir?: string;
   /** 最近做完的轮（最多 200 个）：渠道重启后据此补发没发出去的回复。 */
   recentTurns(): TurnDone[];
   subscribe(fn: (e: HomeEvent) => void): () => void;
@@ -89,6 +91,52 @@ export interface Home {
   readonly sandbox: boolean;
   /** 分身之间的消息都送到、所有线停下，记忆整理完，再关掉后台进程。 */
   stop(): Promise<void>;
+}
+
+/**
+ * 一个数据目录同时只能有一家子在跑：两个进程写同一份日志，编号会撞、日志会坏
+ * （12-19 整体测试：硬杀的只是 npx 外壳，真正的网关还活着，重启的那个和它一起写）。
+ * 锁文件里是进程号；那个进程已经不在了（上次被硬杀）就接管。
+ */
+const heldLocks = new Set<string>();
+export function lockData(data: string): () => void {
+  const file = join(data, "home.lock");
+  for (let i = 0; i < 2; i++) {
+    try {
+      // 先写好临时文件再 link 过去：link 是原子的「不存在才建」，锁文件不会出现空的（写到一半掉电）
+      const tmp = `${file}.${process.pid}.${Date.now()}`;
+      writeFileSync(tmp, String(process.pid));
+      try {
+        linkSync(tmp, file);
+      } finally {
+        unlinkSync(tmp);
+      }
+      heldLocks.add(file);
+      return () => {
+        heldLocks.delete(file);
+        try {
+          if (readFileSync(file, "utf8") === String(process.pid)) unlinkSync(file);
+        } catch {
+          // 已经没了
+        }
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const pid = Number(readFileSync(file, "utf8"));
+      let alive = false;
+      // 记的是自己的进程号、但不是这个进程拿的锁：容器重启后进程号又排到了一样的，是上次留下的
+      if (Number.isInteger(pid) && pid > 0 && !(pid === process.pid && !heldLocks.has(file)))
+        try {
+          process.kill(pid, 0);
+          alive = true;
+        } catch (e) {
+          alive = (e as NodeJS.ErrnoException).code === "EPERM";
+        }
+      if (alive) throw new Error(`数据目录 ${data} 已经有一个在跑（进程 ${pid}）；同一个数据目录只能开一个`);
+      unlinkSync(file); // 上次的进程已经不在了
+    }
+  }
+  throw new Error(`数据目录 ${data} 的锁拿不到`);
 }
 
 const same = (a: ThreadKey, b: ThreadKey) => a.persona === b.persona && a.thread === b.thread;
@@ -105,6 +153,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
   const cwd = o.cwd ?? process.cwd();
   const personasRoot = join(o.data, "personas");
   await mkdir(o.data, { recursive: true });
+  const releaseLock = lockData(o.data);
   const listeners = new Set<(e: HomeEvent) => void>();
   const emit = (e: HomeEvent) => {
     // 一个订阅者出错（比如渠道写盘失败）不能连累发事件的那条线
@@ -146,14 +195,14 @@ export async function startHome(o: HomeOptions): Promise<Home> {
   const recentFile = join(o.data, "recent-turns.json");
   const recent: TurnDone[] = (() => {
     try {
-      return existsSync(recentFile) ? (JSON.parse(readFileSync(recentFile, "utf8")) as TurnDone[]) : [];
+      return readJsonFile<TurnDone[]>(recentFile, () => [], notice);
     } catch {
       return [];
     }
   })();
   // 审批编号存盘：重启后接着编，旧卡上的编号不会撞上新卡
   const counterFile = join(o.data, "approvals.json");
-  let nextApproval = existsSync(counterFile) ? (JSON.parse(readFileSync(counterFile, "utf8")).next ?? 1) : 1;
+  let nextApproval = readJsonFile<{ next?: number }>(counterFile, () => ({}), notice).next ?? 1;
   const schedulers = new Map<string, ReturnType<typeof createScheduler>>();
   const schedulerOf = (persona: string, dir: string) => {
     let s = schedulers.get(persona);
@@ -205,7 +254,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
           if (ev.type === "approval/requested") {
             approvals.push({ n: nextApproval++, key, seq: ev.seq, name: ev.name, args: ev.args, reason: ev.reason });
             try {
-              writeFileSync(counterFile, JSON.stringify({ next: nextApproval }));
+              writeJsonFile(counterFile, { next: nextApproval });
             } catch (err) {
               notice(`审批编号没存上：${err instanceof Error ? err.message : err}`);
             }
@@ -248,7 +297,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     recent.push(turn);
     if (recent.length > 200) recent.shift();
     try {
-      writeFileSync(recentFile, JSON.stringify(recent));
+      writeJsonFile(recentFile, recent);
     } catch {
       // 存不上只影响重启后补发
     }
@@ -277,6 +326,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     },
     pending: () => [...approvals],
     recentTurns: () => [...recent],
+    dataDir: o.data,
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -292,6 +342,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       }
       await worker?.stop();
       await box?.stop();
+      releaseLock();
     },
   };
 }

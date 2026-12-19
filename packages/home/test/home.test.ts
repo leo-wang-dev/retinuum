@@ -94,3 +94,41 @@ describe("threadFacts", () => {
     expect(threadFacts({ persona: "main", thread: "feishu-dm-ou_1", trust: { kind: "visitor", id: "ou_1" } })).toContain("访客");
   });
 });
+
+describe("lockData", () => {
+  it("a second home on the same data dir is refused; a lock left by a dead process is taken over", async () => {
+    const { lockData } = await import("../src/index.ts");
+    const { mkdtemp, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const d = await mkdtemp(join(tmpdir(), "rt-lock-"));
+    const release = lockData(d);
+    expect(() => lockData(d)).toThrow("已经有一个在跑");
+    release();
+    lockData(d)();
+    await writeFile(join(d, "home.lock"), "999999"); // 不存在的进程
+    lockData(d)();
+    await writeFile(join(d, "home.lock"), ""); // 写到一半掉电留下的空锁
+    lockData(d)();
+    await writeFile(join(d, "home.lock"), String(process.pid)); // 容器重启后进程号一样，但不是这个进程拿的
+    expect(() => lockData(d)).not.toThrow();
+  });
+});
+
+describe("state files cut short by a crash", () => {
+  it("an empty approvals.json / recent-turns.json does not stop the home from starting; the bad copy is kept", async () => {
+    const { mkdtemp, writeFile } = await import("node:fs/promises");
+    const { existsSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+    const { startHome } = await import("../src/index.ts");
+    const data = await mkdtemp(join(tmpdir(), "rt-trunc-"));
+    await writeFile(join(data, "approvals.json"), "");
+    await writeFile(join(data, "recent-turns.json"), "[{\"id\":");
+    const home = await startHome({ data, ownerId: "leo", llm: { modelId: "f", contextWindow: 1e5, maxOutput: 1000, call: async () => fauxAssistantMessage("好") } });
+    expect(home.recentTurns()).toEqual([]);
+    expect(existsSync(join(data, "approvals.json.bad"))).toBe(true);
+    await home.stop();
+  });
+});

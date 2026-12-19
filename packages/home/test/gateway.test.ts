@@ -97,4 +97,43 @@ describe("gateway", () => {
     ws.close();
     await b.done();
   });
+
+  it("junk before hello (null, non-ASCII token of the right length) only drops that connection, the gateway keeps serving", async () => {
+    const b = await boot(() => "好");
+    for (const frame of ["null", "42", JSON.stringify({ type: "hello", token: "é".repeat("secret-token".length) })]) {
+      const ws = new WebSocket(b.url);
+      await new Promise((r) => ws.addEventListener("open", r));
+      const closed = new Promise<number>((r) => ws.addEventListener("close", (e) => r(e.code)));
+      ws.send(frame);
+      expect(await closed).toBeGreaterThanOrEqual(4000);
+    }
+    const c = await connectGateway(b.url, "secret-token");
+    await c.stop();
+    await b.done();
+  });
+
+  it("a client whose gateway went away fails calls at once instead of waiting forever", async () => {
+    const b = await boot(() => "好");
+    const c = await connectGateway(b.url, "secret-token");
+    await b.gw.close();
+    await until(() => true, 50);
+    await new Promise((r) => setTimeout(r, 100));
+    await expect(c.send(c.ownerDm("main"), "在吗")).rejects.toThrow("断了");
+    await b.home.stop();
+  });
+
+  it("a channel must use the gateway's data dir: no token file → clear error; other dir → refused", async () => {
+    const { connectChannel } = await import("../src/gateway.ts");
+    const b = await boot(() => "好");
+    const other = await mkdtemp(join(tmpdir(), "rt-other-"));
+    await expect(connectChannel(b.url, other)).rejects.toThrow("gateway.token 不存在");
+    expect(existsSync(join(other, "gateway.token"))).toBe(false);
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(join(other, "gateway.token"), "secret-token");
+    await expect(connectChannel(b.url, other)).rejects.toThrow("不一样");
+    writeFileSync(join(b.data, "gateway.token"), "secret-token");
+    const ok = await connectChannel(b.url, b.data);
+    await ok.stop();
+    await b.done();
+  });
 });

@@ -1,0 +1,10 @@
+{
+  "name": "@retinuum/day-eval",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@retinuum/channel-feishu": "workspace:*",
+    "@retinuum/home": "workspace:*"
+  }
+}

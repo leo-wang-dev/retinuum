@@ -11,6 +11,8 @@ import type { ThreadKey } from "@retinuum/core";
 import type { SendOptions } from "@retinuum/loop";
 import type { Persona } from "@retinuum/persona";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
+import { resolve } from "node:path";
+import { gatewayToken } from "./boot.ts";
 import type { Approval, Home, HomeEvent, TurnDone } from "./index.ts";
 
 export type ClientMsg =
@@ -21,7 +23,7 @@ export type ClientMsg =
   | { id: number; type: "new-persona"; persona: string; instructions: string };
 
 export type ServerMsg =
-  | { type: "ready"; owner: ThreadKey["trust"]; personas: Persona[]; pending: Approval[]; recent: TurnDone[]; memory: boolean; sandbox: boolean }
+  | { type: "ready"; owner: ThreadKey["trust"]; personas: Persona[]; pending: Approval[]; recent: TurnDone[]; memory: boolean; sandbox: boolean; data?: string }
   | { type: "home"; event: HomeEvent }
   /** 每条回复都带上最新的分身列表：分身随时可能被模型写出来，客户端据此更新。 */
   | { type: "reply"; id: number; ok: true; value?: unknown; personas: Persona[] }
@@ -31,33 +33,63 @@ const isKey = (k: unknown): k is ThreadKey => {
   const x = k as ThreadKey;
   return !!x && typeof x.persona === "string" && typeof x.thread === "string" && !!x.trust && typeof x.trust.kind === "string" && typeof x.trust.id === "string";
 };
-const sameToken = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+// 按字节比：字符数一样、字节数不一样（非 ASCII）时 timingSafeEqual 会抛错（12-19 整体审查：一个连接就能把网关打崩）
+const sameToken = (a: string, b: string) => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+/** 客户端落后太多（不读、被挂起）：先不给它发流式片段，再多就断开它，网关的内存不跟着涨。 */
+const SKIP_DELTAS_BYTES = 1 << 20;
+const DROP_CLIENT_BYTES = 32 << 20;
 
 export async function serveGateway(home: Home, o: { token: string; port?: number; host?: string }): Promise<{ port: number; close(): Promise<void> }> {
   const wss = new WebSocketServer({ host: o.host ?? "127.0.0.1", port: o.port ?? 0, maxPayload: 1 << 20 });
   await new Promise<void>((ok, fail) => wss.once("listening", ok).once("error", fail));
-  const send = (ws: WsSocket, m: ServerMsg) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(m));
+  const send = (ws: WsSocket, m: ServerMsg) => {
+    if (ws.readyState !== ws.OPEN) return;
+    if (ws.bufferedAmount > DROP_CLIENT_BYTES) return ws.terminate();
+    if (ws.bufferedAmount > SKIP_DELTAS_BYTES && m.type === "home" && m.event.type === "delta") return;
+    ws.send(JSON.stringify(m));
+  };
+  // 心跳：30 秒没回 pong 的连接（对面死了、网络半开）断掉
+  const alive = new WeakMap<WsSocket, boolean>();
+  const beat = setInterval(() => {
+    for (const c of wss.clients) {
+      if (alive.get(c) === false) {
+        c.terminate();
+        continue;
+      }
+      alive.set(c, false);
+      c.ping();
+    }
+  }, 30_000);
+  beat.unref();
 
   wss.on("connection", (ws) => {
     let unsub: (() => void) | undefined;
+    alive.set(ws, true);
+    ws.on("pong", () => alive.set(ws, true));
     // 连上来 5 秒内不报口令就断
     const timer = setTimeout(() => ws.close(4001, "hello timeout"), 5000);
     ws.on("close", () => {
       clearTimeout(timer);
       unsub?.();
     });
-    ws.on("message", async (raw) => {
+    ws.on("message", (raw) => void handle(raw).catch(() => ws.close(4000, "bad message"))); // 处理里任何错都只断这一个连接，不打崩网关
+    const handle = async (raw: unknown) => {
       let m: ClientMsg;
       try {
         m = JSON.parse(String(raw));
       } catch {
         return ws.close(4000, "bad json");
       }
+      if (!m || typeof m !== "object") return ws.close(4000, "bad message");
       if (!unsub) {
         if (m.type !== "hello" || typeof m.token !== "string" || !sameToken(m.token, o.token)) return ws.close(4003, "bad token");
         clearTimeout(timer);
         unsub = home.subscribe((event) => send(ws, { type: "home", event }));
-        send(ws, { type: "ready", owner: home.ownerDm("main").trust, personas: home.personas(), pending: home.pending(), recent: home.recentTurns(), memory: home.memory, sandbox: home.sandbox });
+        send(ws, { type: "ready", owner: home.ownerDm("main").trust, personas: home.personas(), pending: home.pending(), recent: home.recentTurns(), data: home.dataDir, memory: home.memory, sandbox: home.sandbox });
         return;
       }
       if (m.type === "hello" || typeof m.id !== "number") return;
@@ -81,13 +113,14 @@ export async function serveGateway(home: Home, o: { token: string; port?: number
       } catch (err) {
         reply({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }
-    });
+    };
   });
 
   return {
     port: (wss.address() as { port: number }).port,
     close: () =>
       new Promise<void>((ok) => {
+        clearInterval(beat);
         for (const c of wss.clients) c.terminate();
         wss.close(() => ok());
       }),
@@ -95,6 +128,23 @@ export async function serveGateway(home: Home, o: { token: string; port?: number
 }
 
 /** 客户端：连上网关，拿到一个和本地 Home 一样用的对象（stop 只断开连接，不停网关）。 */
+/**
+ * 连网关；连不上时每 2 秒再试，最多等 waitMs（默认 0：不等）。渠道进程用：网关重启的那几十秒里别急着退出
+ * （退得太快，守护进程连续拉起几次失败后会放弃）。
+ */
+export async function connectGatewayWaiting(url: string, token: string, opts: { onClose?: (why: string) => void; waitMs?: number; log?: (s: string) => void } = {}): Promise<Home> {
+  const end = Date.now() + (opts.waitMs ?? 0);
+  for (let i = 0; ; i++) {
+    try {
+      return await connectGateway(url, token, opts);
+    } catch (err) {
+      if (Date.now() >= end || /4003|bad token/.test(String(err))) throw err;
+      if (i === 0) opts.log?.(`网关还没起来，等它（最多 ${Math.round((opts.waitMs ?? 0) / 1000)} 秒）…`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+}
+
 export async function connectGateway(url: string, token: string, opts: { onClose?: (why: string) => void } = {}): Promise<Home> {
   const ws = new WebSocket(url);
   const listeners = new Set<(e: HomeEvent) => void>();
@@ -146,6 +196,8 @@ export async function connectGateway(url: string, token: string, opts: { onClose
   await opened;
   const call = (m: Record<string, unknown>) =>
     new Promise<unknown>((ok, fail) => {
+      // 断了以后 send 会悄悄丢掉：直接报错，不让调用方永远等
+      if (ws.readyState !== ws.OPEN) return fail(new Error("和网关的连接断了"));
       const id = ++next;
       waiting.set(id, { ok, fail });
       ws.send(JSON.stringify({ ...m, id }));
@@ -156,8 +208,12 @@ export async function connectGateway(url: string, token: string, opts: { onClose
     newPersona: async (persona, instructions) => void (await call({ type: "new-persona", persona, instructions })),
     send: async (key, text, opts) => (await call({ type: "send", key, text, opts })) as boolean,
     answer(key, seq, choice) {
+      // 按本地的「在等」判断（接口是同步的）；答了就先从本地去掉，同一张卡再点会说已经处理过
+      const i = pending.findIndex((a) => a.key.persona === key.persona && a.key.thread === key.thread && a.seq === seq);
+      if (i < 0 || ws.readyState !== ws.OPEN) return false;
+      pending.splice(i, 1);
       void call({ type: "answer", key, seq, choice }).catch(() => {});
-      return pending.some((a) => a.key.persona === key.persona && a.key.thread === key.thread && a.seq === seq);
+      return true;
     },
     abort: async (key) => void (await call({ type: "abort", key })),
     pending: () => [...pending],
@@ -168,8 +224,22 @@ export async function connectGateway(url: string, token: string, opts: { onClose
     },
     memory: ready.memory,
     sandbox: ready.sandbox,
+    dataDir: ready.data,
     async stop() {
       ws.close();
     },
   };
+}
+
+/**
+ * 渠道进程连网关：口令从 --data 读（不生成），网关没起来就等它（默认 2 分钟），连上后核对 --data 和网关是同一个目录
+ * （不一致时附件和渠道记录会存到别处）。断开时调 onClose（渠道据此退出，交给守护进程重启）。
+ */
+export async function connectChannel(url: string, data: string, o: { onClose?: (why: string) => void; waitMs?: number; log?: (s: string) => void } = {}): Promise<Home> {
+  const home = await connectGatewayWaiting(url, gatewayToken(data, { create: false }), { waitMs: 120_000, ...o });
+  if (home.dataDir && resolve(home.dataDir) !== resolve(data)) {
+    await home.stop();
+    throw new Error(`--data ${resolve(data)} 和网关的数据目录 ${home.dataDir} 不一样：渠道要用网关的那个`);
+  }
+  return home;
 }
