@@ -41,6 +41,8 @@ export interface WecomSocketOptions {
   WebSocket?: new (url: string) => WsLike;
   /** 收到的消息和事件（aibot_msg_callback / aibot_event_callback）。 */
   onFrame(frame: WecomFrame): void;
+  /** 订阅成功了（第一次连上和每次重连上都调）：断线期间没发出去的可以补发了。 */
+  onReady?(): void;
   /** 被新连接挤下线了（不会再重连）。 */
   onReplaced?(): void;
   log?: (s: string) => void;
@@ -85,6 +87,23 @@ export function createWecomSocket(o: WecomSocketOptions): WecomSocket {
     }
   };
 
+  /** 这条连接没了（close 事件，或心跳判定死了）：等着的请求失败，排重连。同一条只处理一次。 */
+  function dropped(sock: WsLike) {
+    if (ws !== sock) return;
+    ws = undefined;
+    authed = false;
+    clearInterval(heartbeat);
+    failAll("连接断开");
+    if (stopped || retry) return;
+    log(`长连接断开，${Math.round(delay / 1000)} 秒后重连`);
+    retry = setTimeout(() => {
+      retry = undefined;
+      delay = Math.min(delay * 2, backoff.max);
+      open();
+    }, delay);
+    retry.unref?.();
+  }
+
   function open() {
     if (stopped) return;
     const sock = new Ws(url);
@@ -92,21 +111,9 @@ export function createWecomSocket(o: WecomSocketOptions): WecomSocket {
     const subId = `aibot_subscribe_${randomUUID()}`;
     sock.addEventListener("open", () => sock.send(JSON.stringify({ cmd: "aibot_subscribe", headers: { req_id: subId }, body: { bot_id: o.botId, secret: o.secret } })));
     sock.addEventListener("error", (ev) => log(`长连接出错：${ev?.message ?? ev?.error?.message ?? "未知"}`));
-    sock.addEventListener("close", () => {
-      if (ws !== sock) return;
-      authed = false;
-      clearInterval(heartbeat);
-      failAll("连接断开");
-      if (stopped || retry) return;
-      log(`长连接断开，${Math.round(delay / 1000)} 秒后重连`);
-      retry = setTimeout(() => {
-        retry = undefined;
-        delay = Math.min(delay * 2, backoff.max);
-        open();
-      }, delay);
-      retry.unref?.();
-    });
+    sock.addEventListener("close", () => dropped(sock));
     sock.addEventListener("message", (ev) => {
+      if (ws !== sock) return; // 已经判定死了、换了新连接的那条
       let f: WecomFrame;
       try {
         f = JSON.parse(typeof ev.data === "string" ? ev.data : Buffer.from(ev.data).toString("utf8"));
@@ -145,8 +152,12 @@ export function createWecomSocket(o: WecomSocketOptions): WecomSocket {
         missed = 0;
         clearInterval(heartbeat);
         heartbeat = setInterval(() => {
-          // 连着两次心跳没回执：连接已经死了，关掉走重连
-          if (missed >= 2) return sock.close();
+          // 连着两次心跳没回执：连接已经死了。半开的 TCP 上 close 事件可能很久才来，不等它，直接走重连
+          if (missed >= 2) {
+            log("连着两次心跳没回执，重连");
+            dropped(sock);
+            return sock.close();
+          }
           missed++;
           try {
             sock.send(JSON.stringify({ cmd: "ping", headers: { req_id: `ping_${randomUUID()}` } }));
@@ -155,6 +166,7 @@ export function createWecomSocket(o: WecomSocketOptions): WecomSocket {
         heartbeat.unref?.();
         first?.resolve();
         first = undefined;
+        o.onReady?.();
         return;
       }
       if (id.startsWith("ping_")) {

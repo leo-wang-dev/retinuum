@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createWecomSocket, WecomError, type WecomFrame, type WsLike } from "../src/index.ts";
 
 /** 假的企微服务端：记下收到的帧，按规则回执。 */
-function fakeServer(rule: (f: WecomFrame) => object | undefined = () => ({ errcode: 0, errmsg: "ok" })) {
+function fakeServer(rule: (f: WecomFrame) => object | undefined = () => ({ errcode: 0, errmsg: "ok" }), o: { halfOpen?: boolean } = {}) {
   const sockets: FakeWs[] = [];
   const sent: WecomFrame[] = [];
   class FakeWs implements WsLike {
@@ -33,7 +33,8 @@ function fakeServer(rule: (f: WecomFrame) => object | undefined = () => ({ errco
     close() {
       if (this.readyState === 3) return;
       this.readyState = 3;
-      setTimeout(() => this.emit("close", {}), 1);
+      // 半开的 TCP：close 帧没人回，close 事件要等很久（这里永远不来）
+      if (!o.halfOpen) setTimeout(() => this.emit("close", {}), 1);
     }
   }
   return { sockets, sent, WebSocket: FakeWs };
@@ -111,6 +112,31 @@ describe("wecom socket", () => {
     while (s.sockets.length < 2 && Date.now() < end) await sleep(10);
     expect(s.sent.some((f) => f.cmd === "ping")).toBe(true);
     expect(s.sockets.length).toBeGreaterThan(1);
+    ws.close();
+  });
+
+  it("missed heartbeats on a half-open connection (close event never comes): reconnects anyway, pending requests fail", async () => {
+    const s = fakeServer((f) => (f.cmd === "aibot_subscribe" ? { errcode: 0 } : undefined), { halfOpen: true });
+    const ws = createWecomSocket({ botId: "b", secret: "s", WebSocket: s.WebSocket, onFrame: () => {}, heartbeatMs: 10, timeoutMs: 5000, reconnectMs: { min: 5, max: 10 } });
+    await ws.connect();
+    const p = ws.request("aibot_send_msg", {}).catch((e) => e);
+    const end = Date.now() + 1000;
+    while (s.sockets.length < 2 && Date.now() < end) await sleep(10);
+    expect(s.sockets.length).toBeGreaterThan(1);
+    expect((await p).message).toContain("断开");
+    ws.close();
+  });
+
+  it("onReady fires on every successful subscribe (first connect and each reconnect)", async () => {
+    const s = fakeServer((f) => (f.cmd === "aibot_subscribe" ? { errcode: 0 } : undefined));
+    let ready = 0;
+    const ws = createWecomSocket({ botId: "b", secret: "s", WebSocket: s.WebSocket, onFrame: () => {}, onReady: () => ready++, reconnectMs: { min: 5, max: 10 } });
+    await ws.connect();
+    expect(ready).toBe(1);
+    s.sockets[0]!.close();
+    const end = Date.now() + 1000;
+    while (ready < 2 && Date.now() < end) await sleep(10);
+    expect(ready).toBe(2);
     ws.close();
   });
 
