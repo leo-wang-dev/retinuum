@@ -321,11 +321,14 @@ export function sendAs(home: Home, c: ClientRecord, persona: string, thread: str
   return home.send(key, text, { source: asOwner ? "owner" : owner ? "event" : "channel", external: !asOwner, mode: "followUp", ...(msgId ? { msgId: `${c.name}:${msgId}` } : {}) });
 }
 
-/** 等某条消息所在的那一轮做完（按 msgId 认，不认「下一个做完的轮」：中间可能插着定时任务）。超时返回 undefined。 */
-export function waitTurn(home: Home, msgId: string, ms: number, signal?: AbortSignal): Promise<TurnDone | undefined> {
-  const hit = (t: TurnDone) => t.msgIds.includes(msgId);
+/**
+ * 等某条消息所在的那一轮做完（按 msgId 认，不认「下一个做完的轮」：中间可能插着定时任务）。超时返回 undefined。
+ * 给了 key 时只认这条线上的（msgId 只在一条线里去重：同一个编号投到别的线是另一件事）。
+ */
+export function waitTurn(home: Home, msgId: string, ms: number, signal?: AbortSignal, key?: Pick<ThreadKey, "persona" | "thread">): Promise<TurnDone | undefined> {
+  const hit = (t: TurnDone) => t.msgIds.includes(msgId) && (!key || (t.key.persona === key.persona && t.key.thread === key.thread));
   const done = home.recentTurns().find(hit);
-  if (done) return Promise.resolve(done);
+  if (done || signal?.aborted) return Promise.resolve(done);
   return new Promise((ok) => {
     const finish = (t?: TurnDone) => {
       clearTimeout(timer);

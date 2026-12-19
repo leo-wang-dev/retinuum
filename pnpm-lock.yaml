@@ -171,6 +171,9 @@ importers:
 
   packages/adapters:
     dependencies:
+      '@retinuum/channel':
+        specifier: workspace:*
+        version: link:../channel
       '@retinuum/core':
         specifier: workspace:*
         version: link:../core
