@@ -4,7 +4,7 @@
 
 ## 搬了什么、没搬什么
 
-对照 YOS `plugins/dingtalk-connector.mjs`（777 行）+ `lib/dingtalk/*`（433 行）重写，没照搬。丢掉的 YOS 专有部分：渠道健康观测、主线/插话/调度器认领、流式直播帧、资产归档和回源、工具面、策略门、画像/召回、收件箱上报、文件内容抽取（docx/pdf，模型自己读文件就行）、出站附件（`[MEDIA:]`，Retinuum 还没有出站附件这一说）。
+对照 YOS `plugins/dingtalk-connector.mjs`（777 行）+ `lib/dingtalk/*`（433 行）重写，没照搬。丢掉的 YOS 专有部分：渠道健康观测、主线/插话/调度器认领、流式直播帧、资产归档和回源、工具面、策略门、画像/召回、收件箱上报、文件内容抽取（docx/pdf，模型自己读文件就行）、出站附件的 `[MEDIA:]` 写法（Retinuum 用 send_file 工具，见下面「发文件」）。
 
 - **Stream 模式**：没用官方 `dingtalk-stream` SDK（MIT，但带 axios + debug；YOS 用它时还得关掉它的自动重连，自己包了 200 行重试和看门狗）。协议很小：`POST /v1.0/gateway/connections/open` 拿 endpoint + ticket → WebSocket；用的是 workspace 里已有的 `ws` 8.23.1（MIT、零依赖、无安装脚本），因为看门狗要 ping。
 - **会话编号**：钉钉的 cid、msgId 是 base64（`cid…==`，带 `+ / =`），公共层只认 `[\w.@-]`，原样交进去会被全部丢掉。`encodeId` 可逆地转义（`@` + 两位十六进制），群是 `g.<cid>`，单聊是 `u.<userid>`（和 YOS 一样单聊按人回：机器人主动单聊只认 userid）。回复时解回原 id，重启后补发的回复也知道发到哪。
@@ -15,6 +15,15 @@
 - **入站**：文字、富文本（文字拼起来、图当附件）、图片、文件、视频、语音（钉钉自带的语音识别留作文字，音频也存）；引用（`text.repliedMsg`）单独给公共层按外部内容投；群里 @ 看 `isInAtList`，或 `atUsers` 里有机器人；机器人自己发的忽略；没有 msgId / conversationId 的不处理。
 - **审批**：只有文字 `y 3` / `a 3` / `n 3`（公共层已有）。钉钉的互动卡片按钮要先在卡片平台建模板、拿 cardTemplateId，再走卡片回调——为一组按钮多一套平台配置，不值。
 - **「在处理」提示**：没做。钉钉机器人没有「输入中」；有个表情回应接口（robot/emotion/reply），参数形式没在真机上确认过，先不做。
+
+## 发文件（12-19）
+
+`ChannelOutbound.sendFile`：先 `oapi.dingtalk.com/media/upload` 换 media_id（令牌放 query；40014/42001/88 刷新一次），再走机器人 OpenAPI——群 `groupMessages/send`、单聊和推给主人 `oToMessages/batchSend`。sessionWebhook 带不了文件，所以回复文字可能走 webhook、文件走 OpenAPI。
+
+- png/jpg/jpeg/gif/bmp 按图片上传、发 `sampleImageMsg {photoURL: media_id}`（YOS 一样）；其余按文件上传、发 `sampleFile {mediaId, fileName, fileType: 扩展名}`。
+- 上传每类最多 20MB：超了直接报错，不上传。钉钉文档列的文件格式是 doc/docx/xls/xlsx/ppt/pptx/pdf/zip/rar，其他格式（txt 等）这里不预先拦，钉钉拒了（errcode≠0）就报带文件名和错误码的错，公共层记日志。没真机验过哪些格式实际能发。
+- 上传 120 秒超时。只有钉钉明确拒绝（errcode≠0、4xx 带 code、单聊把人列进 invalid/flowControlled）算 DingTalkError；5xx、读不出结果、网络错误是普通错误，不重发。
+- 测试：api（图片发群、pdf 单聊、上传令牌刷新、拒绝 vs 读不出、单聊被限流、超 20MB 不上传）、connector（主人私聊 send_file、定时推送带文件）。
 
 ## YOS 的坑对照
 
