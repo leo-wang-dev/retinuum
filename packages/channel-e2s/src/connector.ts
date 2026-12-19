@@ -132,6 +132,11 @@ export function createE2sConnector(o: E2sConnectorOptions) {
       async toOwner(text) {
         await send(o.ownerUid!, 1, text);
       },
+      // 文件不重试（上传 + 发送两步，哪步超时都可能已经发出去了）
+      async sendFile(to, path) {
+        const r = to === "owner" ? { id: o.ownerUid!, type: 1 } : route(to.conversation);
+        await api.sendFile(r.id, r.type, path);
+      },
       async working(to) {
         const r = route(to.conversation);
         await api.typing(r.id, r.type);

@@ -1,8 +1,9 @@
 import { createHmac } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { callbackListener, createGroupConnector, createXingyun, parseBigJson, parseEventText, parseQuote, stringifyBig, verifySignature } from "../src/index.ts";
 import { fakeFetch, homeOf, sleep, until, userText, type Brain } from "./helpers.ts";
@@ -88,6 +89,10 @@ async function boot(brain: Brain, o: { data?: string; smart?: boolean; sync?: un
     "/api/cdn/download": () => ({ ok: true, code: 0, data: { base64: Buffer.from("jpeg-bytes").toString("base64") } }),
     "/api/message/voiceToTextGetId": () => ({ ok: true, code: 0, data: { voiceId: "v1", queryIntervalMs: 1 } }),
     "/api/message/voiceToTextQuery": () => ({ ok: true, code: 0, data: { isEnd: true, text: "明天发货" } }),
+    "/api/cdn/uploadImage": () => ({ ok: true, code: 0, data: { fileId: "img1", aesKey: "k1", size: 3 } }),
+    "/api/cdn/uploadFile": () => ({ ok: true, code: 0, data: { fileId: "f1", aesKey: "k2", size: 3 } }),
+    "/api/message/sendImage": () => ({ ok: true, code: 0, data: { id: 3 } }),
+    "/api/message/sendFile": () => ({ ok: true, code: 0, data: { id: 4 } }),
     "/api/message/sync": () => `{"ok":true,"code":0,"data":{"list":${stringifyBig(o.sync ?? [])},"syncKey":900,"isEnd":true}}`,
   });
   let gc: ReturnType<typeof createGroupConnector>;
@@ -111,6 +116,32 @@ async function boot(brain: Brain, o: { data?: string; smart?: boolean; sync?: un
 }
 
 describe("星云 transport", () => {
+  it("send_file (approved by the owner): the reply goes out, then each file is uploaded and sent to the group — images as images, the rest as files", async () => {
+    const call = (name: string, args: Record<string, string>) => fauxAssistantMessage(fauxToolCall(name, args, { id: `c${Math.random()}` }), { stopReason: "toolUse" });
+    let n = 0;
+    const b = await boot((ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? (n++ ? "发了" : call("send_file", { path: join(b.data, "报价.pdf") })) : call("send_file", { path: join(b.data, "图.png") })));
+    await writeFile(join(b.data, "图.png"), "png");
+    await writeFile(join(b.data, "报价.pdf"), "pdf");
+    await b.push([ev({ content: [mention(SELF, "王旭"), { type: 0, text: "@王旭 发下报价" }] })]);
+    for (let i = 0; i < 2; i++) {
+      await until(() => b.home.pending().length === 1);
+      const p = b.home.pending()[0]!;
+      b.home.answer(p.key, p.seq, "once");
+      await until(() => b.home.pending().length === 0);
+    }
+    await until(() => b.sends().length === 3);
+    expect(b.sends().map((s) => s.path)).toEqual(["/api/message/sendRichText", "/api/message/sendImage", "/api/message/sendFile"]);
+    const up = b.calls.filter((c) => c.path.startsWith("/api/cdn/upload"));
+    expect(up.map((c) => [c.path, c.body.fileName, Buffer.from(c.body.base64, "base64").toString()])).toEqual([
+      ["/api/cdn/uploadImage", "图.png", "png"],
+      ["/api/cdn/uploadFile", "报价.pdf", "pdf"],
+    ]);
+    expect(b.sends()[1]!.raw).toContain(`"conversationId":"${ROOM}"`);
+    expect(b.sends()[1]!.body.content).toEqual({ fileId: "img1", aesKey: "k1", size: 3 });
+    expect(b.sends()[2]!.body.content).toEqual({ fileId: "f1", aesKey: "k2", size: 3, name: "报价.pdf" });
+    await b.done();
+  });
+
   it("unsigned or wrongly signed callbacks get 401; a signed @ (type 10) wakes the group and the reply @s the asker with exact ids", async () => {
     const b = await boot(() => "30 元一件");
     const at = ev({ content: [mention(SELF, "王旭"), { type: 0, text: "@王旭 这款多少钱" }] });

@@ -42,10 +42,20 @@ E2S_BASE_URL=https://… E2S_BOT_TOKEN=bf_… E2S_OWNER_UID=<主人 uid> pnpm e2
 
 可选：`E2S_BOT_UID`、`E2S_GROUPS="2.群id=分身,…"`、`E2S_GROUPS_ONLY=1`、`E2S_ALLOW_VISITORS=1`、`E2S_PUSH=0`。不知道自己的 uid：先不设 `E2S_OWNER_UID`，给 bot 发私聊，它会告诉你。令牌只放环境变量。
 
+## 发文件（12-19）
+
+照 YOS `e2s-bot-api.mjs` 的 `uploadFile` / `sendFile`（边界同 e2s-link 0.8.0）：
+
+- ≤20MiB：`POST /v1/bot/file/upload?type=chat`（multipart，带令牌），回 `{url, name, size}`；没给 url 或 HTTP 出错就抛。
+- 更大（send_file 上限 30MB，所以是 20–30MB 这一段）：`GET /v1/bot/upload/presigned?filename&fileSize` 拿 `uploadUrl` / `downloadUrl`，按给的 content-type（和 content-disposition）PUT 上去，**不带令牌**（预签名地址是对象存储的）。
+- 再发 `sendMessage` payload `{type: 8, url, name, size}`，频道和回复文字一样（会话 id 里的 channel_type）；`to` 为 owner 时发主人私聊（channel_type 1）。
+- 上传超时 2 分钟。**不重试**：回复文字只在 503 / 连不上时重试，文件是上传 + 发送两步，哪步超时都可能已经发出去了。
+- 测试：主人私聊 send_file → 文字之后文件发到同一个私聊；接口层小文件 multipart、21MB 走预签名 PUT、上传失败什么都不发。变异：20MB 分界、私聊路由，都能抓到。
+
 ## 没做的（为什么）
 
 - **收附件**：YOS 也没有下载链路；文件消息给占位「[文件 名字（还不能下载）]」。
-- **发文件、撤回**：公共渠道层只发文字；YOS 的上传（≤20MB multipart、大文件预签名 PUT）和撤回接口在 `lib/e2s/e2s-bot-api.mjs` 可参考。
+- **撤回**：没有工具要用；YOS 的撤回接口在 `lib/e2s/e2s-bot-api.mjs` 可参考。
 - **群白名单的成员名单、主人绕过 @**：用公共层的 `E2S_GROUPS_ONLY`；主人在群里也要 @。
 - **主人跨渠道上下文、额度告知、记忆召回**：YOS 平台的东西。
 - 没在真二元空间上跑过，等 Leo 统一测。

@@ -11,6 +11,9 @@
  *   不按固定 15 秒格子：隔 1 秒的重投跨过格子边界也挡得住。
  * - 语音先回调一条空转写、文字稍后另一条到：空的忽略。
  * - 手机状态事件（带 type、没有消息字段）不是聊天消息。
+ * - 不发文件：发文件的指令（type 218）只带 fileUrl，由手机自己去下载，地址必须公网能访问。
+ *   YOS 是把文件复制进一个静态目录、拼上 WORKTOOL_PUBLIC_BASE（另外架的公网文件服务）。Retinuum 没有这样的服务，
+ *   也不该让回调服务对外放文件（链接谁拿到都能下）：sender 不给 sendFile，公共渠道层在回复里说一声发不了。
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";

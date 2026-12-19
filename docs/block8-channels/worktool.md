@@ -68,10 +68,17 @@ WORKTOOL_PUBLIC_BASE=https://<公网基址> pnpm worktool --data ./data
 - 群 id 第一次有人说话时日志里打出来，用来配 `WORKTOOL_GROUPS`、`WORKTOOL_GROUPS_ONLY=1`、`WORKTOOL_SMART_GROUPS`。
 - 密钥只放环境变量。
 
+## 发文件（12-19）
+
+模型调 `send_file` 附上的文件，公共渠道层发完文字后逐个交给传输（`GroupSender.sendFile`）。只发进群（这个渠道不发私聊）。
+
+- **星云**：照 YOS `uploadAndSend`——先上传（`/api/cdn/uploadImage` 或 `uploadFile`，文件 base64 放在 JSON 里，超时 5 分钟），再发（`/api/message/sendImage` 带上传结果；`sendFile` 带上传结果加 `name`）。jpg/png/gif 按图片发，其余（含 webp）按文件。上传请求体上限 50MB（base64 后原文件约 35MB），send_file 本来只收 30MB 以内的，不另查。发文件不 @ 人。上传、发送都不重试：超时的时候可能已经发出去了。
+- **WorkTool：不做**。发文件的指令（type 218）只带 `fileUrl`，由手机自己去下载，地址必须公网能访问。YOS 是把文件复制进一个静态目录、拼上 `WORKTOOL_PUBLIC_BASE`（另外架的公网文件服务）。Retinuum 没有这样的服务；拿回调服务对外放文件等于新开一个「谁拿到链接都能下」的口子（还得管过期、清理），不在这一步做。WorkTool 的 sender 不给 `sendFile`，公共渠道层在回复里说一声发不了（群里只说文件名、不露路径）。要做的话：先有一个带过期签名链接的文件服务，再加 218。
+- 测试：星云群里 @ → 主人批 send_file 两次（图片、pdf）→ 先发文字，再 uploadImage+sendImage、uploadFile+sendFile（内容、群 id 按原文）；WorkTool 同样的请求只发一条 203，里面说附件发不了、不带本机路径。变异：图片后缀、文件 name、传输没 sendFile 时不挂，都能抓到。
+
 ## 没做的（为什么）
 
 - **私聊**：YOS 也不回；星云私聊的 conversationId 怎么写没核实过。
-- **发图片、文件**：公共渠道层只发文字（`ChannelOutbound` 只有 `reply(text)`）。星云上传发送、WorkTool 218 的代码在 YOS 里可参考。
 - **撤回工具、群人设热加载、群回合开头说明、跟单扩展事件、`group_messages` 工具**：都是 YOS / 跟单业务自己的东西。
 - **真人在本号手机上打的字**：本号的消息一律不看，所以看不到（YOS 把它当主人在接话）。要分清得做 YOS 那套回声识别。
 - **WorkTool 认主人**：只有昵称，可冒充，故意不做。
