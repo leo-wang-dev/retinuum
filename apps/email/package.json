@@ -1,0 +1,12 @@
+{
+  "name": "@retinuum/email",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@retinuum/channel-email": "workspace:*",
+    "@retinuum/home": "workspace:*",
+    "imapflow": "2.15.0",
+    "nodemailer": "10.6.7"
+  }
+}

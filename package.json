@@ -11,7 +11,8 @@
     "gateway": "tsx apps/gateway/src/main.ts",
     "feishu": "tsx apps/feishu/src/main.ts",
     "dingtalk": "tsx apps/dingtalk/src/main.ts",
-    "wecom": "tsx apps/wecom/src/main.ts"
+    "wecom": "tsx apps/wecom/src/main.ts",
+    "email": "tsx apps/email/src/main.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
