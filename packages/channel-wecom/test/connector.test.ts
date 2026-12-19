@@ -55,7 +55,7 @@ const msg = (o: { from: string; group?: string; text?: string; id?: string; req?
   body: { msgid: o.id ?? `m${++seq}`, aibotid: BOT, chattype: o.group ? "group" : "single", ...(o.group ? { chatid: o.group } : {}), from: { userid: o.from }, msgtype: "text", text: { content: o.text ?? "" }, ...o.body },
 });
 
-async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise<string | AssistantMessage>, opts: { owner?: string | null; windowMs?: number; fail?: (r: Req) => Error | undefined; fetch?: typeof fetch; data?: string; home?: Home } = {}) {
+async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise<string | AssistantMessage>, opts: { owner?: string | null; windowMs?: number; fail?: (r: Req) => Error | undefined; fetch?: typeof fetch; data?: string; home?: Home; maxMediaBytes?: number } = {}) {
   const data = opts.data ?? (await mkdtemp(join(tmpdir(), "rt-wecom-")));
   const home = opts.home ?? (await startHome({ data, llm: llmOf(brain), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 0 } }));
   const { socket, reqs } = fakeSocket(opts.fail);
@@ -63,7 +63,7 @@ async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise
   home.subscribe((e) => {
     if (e.type === "event" && e.event.type === "inbox/received") events.push({ key: `${e.key.persona}/${e.key.thread}/${e.key.trust.kind}`, source: e.event.source, external: e.event.external, text: e.event.text });
   });
-  const wc = createWecomConnector({ home, data, socket, botId: BOT, ownerUserId: opts.owner === null ? undefined : (opts.owner ?? OWNER), replyWindowMs: opts.windowMs, fetch: opts.fetch });
+  const wc = createWecomConnector({ home, data, socket, botId: BOT, ownerUserId: opts.owner === null ? undefined : (opts.owner ?? OWNER), replyWindowMs: opts.windowMs, fetch: opts.fetch, maxMediaBytes: opts.maxMediaBytes });
   wc.start();
   return { home, wc, reqs, events, data, done: async () => (await wc.stop(), await home.stop()) };
 }
@@ -290,6 +290,72 @@ describe("wecom connector", () => {
     await b.wc.onFrame(msg({ from: OWNER, text: "", body: { quote: { msgtype: "text", text: { content: "这条你看看" } } } }));
     await until(() => b.events.length === 6);
     expect(b.events[4]!.text).toContain("这条你看看");
+    await b.done();
+  });
+  it("sends that failed while the socket was down go out when it is back (start() again), once", async () => {
+    let up = false;
+    const b = await boot((ctx) => (lastUser(ctx).includes("到点") ? "该交周报了" : "x"), { fail: () => (up ? undefined : new Error("企微 aibot_send_msg：长连接没连上")) });
+    await b.home.send(b.home.ownerDm("main"), "定时任务到点：周报", { source: "schedule" });
+    await until(() => pushes(b.reqs).length === 1);
+    await sleep(100);
+    up = true;
+    await b.wc.start();
+    await until(() => pushes(b.reqs).length === 2);
+    expect(pushes(b.reqs)[1]!.body.markdown.content).toBe("该交周报了");
+    await b.wc.start();
+    await sleep(200);
+    expect(pushes(b.reqs)).toHaveLength(2);
+    await b.done();
+  });
+
+  it("attachments of a DM that won't be taken (stranger, visitors off; no owner set) are not downloaded", async () => {
+    let fetched = 0;
+    const fetchFake = (async () => (fetched++, new Response("x"))) as unknown as typeof fetch;
+    const img = { msgtype: "image", image: { url: "https://x.qq.com/ok" } };
+    const b = await boot(() => "好", { fetch: fetchFake });
+    await b.wc.onFrame(msg({ from: "stranger", body: img }));
+    await until(() => streams(b.reqs).length === 1);
+    expect(streams(b.reqs)[0]!.content).toContain("只服务我的主人");
+    await b.done();
+    const n = await boot(() => "好", { fetch: fetchFake, owner: null });
+    await n.wc.onFrame(msg({ from: "someone", body: img }));
+    await until(() => streams(n.reqs).length === 1);
+    await n.done();
+    expect(fetched).toBe(0);
+  });
+
+  it("a message's attachments download one at a time and share one size budget", async () => {
+    let active = 0;
+    let most = 0;
+    const fetchFake = (async () => {
+      most = Math.max(most, ++active);
+      await sleep(20);
+      active--;
+      return new Response("0123456789".repeat(2)); // 20 字节
+    }) as unknown as typeof fetch;
+    const b = await boot(() => "看到了", { fetch: fetchFake, maxMediaBytes: 30 });
+    const item = (n: number) => ({ msgtype: "image", image: { url: `https://x.qq.com/${n}` } });
+    await b.wc.onFrame(msg({ from: OWNER, body: { msgtype: "mixed", mixed: { msg_item: [item(1), item(2)] } } }));
+    await until(() => b.events.length === 1);
+    expect(most).toBe(1);
+    expect(b.events[0]!.text).toContain("已存到");
+    expect(b.events[0]!.text).toContain("没下载下来");
+    await b.done();
+  });
+
+  it("chat types are remembered for a bounded number of chats (oldest dropped); the owner is always a DM", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const b = await boot(async (ctx) => (lastUser(ctx).includes("到点") ? "周报" : (await gate, "群里的回复")), { windowMs: 0 });
+    await b.wc.onFrame(msg({ from: "zs", group: "wrOld", text: "@助理 慢慢查" }));
+    for (let i = 0; i < 1000; i++) await b.wc.onFrame(msg({ from: `v${i}`, text: "hi" }));
+    expect(pushes(b.reqs).at(-1)!.body).toMatchObject({ chatid: "v999", chat_type: 1 });
+    release();
+    await until(() => pushes(b.reqs).some((r) => r.body.chatid === "wrOld"));
+    expect(pushes(b.reqs).find((r) => r.body.chatid === "wrOld")!.body.chat_type).toBeUndefined();
+    await b.home.send(b.home.ownerDm("main"), "定时任务到点：周报", { source: "schedule" });
+    await until(() => pushes(b.reqs).some((r) => r.body.chatid === OWNER));
+    expect(pushes(b.reqs).find((r) => r.body.chatid === OWNER)!.body.chat_type).toBe(1);
     await b.done();
   });
 });

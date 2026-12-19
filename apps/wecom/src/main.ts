@@ -56,6 +56,8 @@ const socket = createWecomSocket({
   url: process.env.WECOM_WS_URL,
   log,
   onFrame: (f) => void wc?.onFrame(f).catch((err) => log(`处理消息出错：${err instanceof Error ? err.message : err}`)),
+  // 连上（含每次重连上）才开始发：补发没发出去的回复和审批卡。连上之前发都会失败
+  onReady: () => void wc?.start().catch((err) => log(`补发出错：${err instanceof Error ? err.message : err}`)),
   // 同一个机器人在别处连上了：两边来回挤没有意义，退出让人看日志（守护进程拉起来会把对方挤掉）
   onReplaced: () => {
     console.error("同一个企微机器人在别处连上了，这里退出");
@@ -74,7 +76,6 @@ wc = createWecomConnector({
   push: process.env.WECOM_PUSH !== "0",
   log,
 });
-wc.start();
 // 凭证不对：订阅这一步就被拒，说清楚再退出
 await socket.connect().catch((err) => {
   console.error(`连不上企微：${err instanceof Error ? err.message : err}（看 WECOM_BOT_ID / WECOM_BOT_SECRET）`);

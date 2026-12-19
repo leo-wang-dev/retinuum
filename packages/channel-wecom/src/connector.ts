@@ -26,6 +26,7 @@ export interface WecomConnectorOptions extends Omit<ChannelOptions, "name" | "ou
   fetch?: typeof fetch;
   /** 回复窗口：收到消息多久内还能用流式气泡回，默认 9 分钟（企微上限 10 分钟）。 */
   replyWindowMs?: number;
+  /** 一条消息的附件合计最多多少字节（默认 30MB）。 */
   maxMediaBytes?: number;
 }
 
@@ -34,6 +35,8 @@ export const WECOM_MAX_TEXT = 6000;
 export const WORKING_TEXT = "正在处理…";
 export const CLOSED_NOTE = "（处理时间较长，结果好了另外发）";
 export const MERGED_NOTE = "（和后面的消息一起回复）";
+/** 记住多少个会话是单聊还是群（最久没动静的先忘）。 */
+export const MAX_CHATS = 1000;
 
 const ID = /^[\w.@-]{1,128}$/;
 /** 消息 id 不是字母数字的（企微有的 msgid 带 / + =）：换成它的哈希，去重照样认。 */
@@ -54,14 +57,13 @@ export function createWecomConnector(o: WecomConnectorOptions) {
   const windowMs = o.replyWindowMs ?? 9 * 60_000;
   const inbound = new Map<string, Inbound>();
   const chatTypes = new Map<string, 1 | 2>();
-  if (o.ownerUserId) chatTypes.set(o.ownerUserId, 1);
 
   const fresh = (e: Inbound | undefined): e is Inbound => !!e && !e.closed && Date.now() - e.at < windowMs;
   const stream = (e: Inbound, content: string, finish: boolean) =>
     socket.request("aibot_respond_msg", { msgtype: "stream", stream: { id: (e.streamId ??= `s${randomUUID().replace(/-/g, "")}`), finish, content } }, e.reqId);
   // chat_type 1 单聊 2 群；不给时企微先按群找（官方文档建议写上，YOS 没写）
   const send = (chatid: string, body: object) => {
-    const t = chatTypes.get(chatid);
+    const t = chatid === o.ownerUserId ? 1 : chatTypes.get(chatid);
     return socket.request("aibot_send_msg", { chatid, ...(t ? { chat_type: t } : {}), ...body });
   };
   const markdown = (chatid: string, content: string) => send(chatid, { msgtype: "markdown", markdown: { content } });
@@ -102,7 +104,7 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     await markdown(to.conversation, text);
   }
 
-  const channel = createChannel({
+  const make = () => createChannel({
     ...o,
     name: "wecom",
     ownerId: o.ownerUserId,
@@ -144,21 +146,45 @@ export function createWecomConnector(o: WecomConnectorOptions) {
       },
     },
   });
+  let channel = make();
+  let started = false;
+  let restarting = Promise.resolve();
+
+  /**
+   * 长连接连上（第一次和每次重连）时调：开始听家里的事件，补发没发出去的回复和审批卡。
+   * 再调时换一个新的公共渠道：它只在创建时看「是不是第一次开这个渠道」，第一次开的那个进程里
+   * 重新 start 会把断线期间没发出去的当成旧的跳过。
+   */
+  function start(): Promise<void> {
+    if (!started) {
+      started = true;
+      channel.start();
+      return Promise.resolve();
+    }
+    return (restarting = restarting.then(async () => {
+      await channel.stop();
+      channel = make();
+      channel.start();
+    }));
+  }
 
   async function files(media: ReturnType<typeof parseBody>["media"]): Promise<NonNullable<ChannelMessage["files"]>> {
-    // 下载地址 5 分钟就失效，而且真实文件名只在响应头里：收到就下载
-    return Promise.all(
-      media.map(async (x) => {
-        try {
-          const got = await downloadMedia(x.url, x.aeskey, { fetch: o.fetch, maxBytes: o.maxMediaBytes });
-          const name = !got.filename ? x.name : x.name.startsWith("quote-") ? `quote-${got.filename}` : got.filename;
-          return { name, kind: x.kind, save: (dest: string) => writeFile(dest, got.data, { flag: "wx", mode: 0o600 }) };
-        } catch (err) {
-          const why = err instanceof Error ? err : new Error(String(err));
-          return { name: x.name, kind: x.kind, save: () => Promise.reject(why) };
-        }
-      }),
-    );
+    // 下载地址 5 分钟就失效，而且真实文件名只在响应头里：收到就下载。一个一个下，合计不超过 maxMediaBytes（都在内存里）
+    let left = o.maxMediaBytes ?? 30 * 1024 * 1024;
+    const out: NonNullable<ChannelMessage["files"]> = [];
+    for (const x of media) {
+      try {
+        if (left <= 0) throw new Error("这条消息的附件合计太大");
+        const got = await downloadMedia(x.url, x.aeskey, { fetch: o.fetch, maxBytes: left });
+        left -= got.data.length;
+        const name = !got.filename ? x.name : x.name.startsWith("quote-") ? `quote-${got.filename}` : got.filename;
+        out.push({ name, kind: x.kind, save: (dest: string) => writeFile(dest, got.data, { flag: "wx", mode: 0o600 }) });
+      } catch (err) {
+        const why = err instanceof Error ? err : new Error(String(err));
+        out.push({ name: x.name, kind: x.kind, save: () => Promise.reject(why) });
+      }
+    }
+    return out;
   }
 
   /** 卡片按钮：只有主人点的算；答完把卡片改成结果（要在 5 秒内用这次事件的 req_id 改）。 */
@@ -204,7 +230,11 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     const key = `${conversation}:${messageId}`;
     // 平台重推的同一条：留第一次的 req_id（那边可能已经开了气泡）
     if (!inbound.has(key)) inbound.set(key, { reqId, at: now, conversation });
+    chatTypes.delete(conversation); // 重新放到最后：最久没动静的先被挤掉
+    if (chatTypes.size >= MAX_CHATS) chatTypes.delete(chatTypes.keys().next().value!);
     chatTypes.set(conversation, group ? 2 : 1);
+    // 公共层肯定不收的（陌生人私聊而没开访客、没设主人、名单外的群）不下载附件：它只回一句或不理
+    const taken = group ? !o.listedGroupsOnly || !!o.groups?.[conversation] : !!o.ownerUserId && (from === o.ownerUserId || (!!o.allowVisitors && ID.test(from)));
 
     await channel.receive({
       conversation,
@@ -216,15 +246,16 @@ export function createWecomConnector(o: WecomConnectorOptions) {
       // 只引用、没写字（YOS：纯引用不能丢）：公共层没有正文就不投，补一句
       text: p.text || (p.quote ? "[引用了一条消息]" : ""),
       quote: p.quote,
-      files: await files(p.media),
+      files: taken ? await files(p.media) : [],
     });
   }
 
   return {
     onFrame,
-    start: channel.start,
+    start,
     async stop() {
       for (const x of inbound.values()) clearTimeout(x.timer);
+      await restarting;
       await channel.stop();
     },
   };
