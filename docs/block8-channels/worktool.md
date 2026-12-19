@@ -1,0 +1,79 @@
+# 企微真号渠道（WorkTool / 星云）
+
+## 是什么
+
+一个**真人企微号**（不是企微机器人应用）坐在很多个群里，分身借这个号在群里说话。YOS 里叫 `worktool` 渠道，用来做跟单分身（采购群、工厂群）。两种驱动二选一：
+
+- **WorkTool**：一台常开的安卓手机上跑 RPA，WorkTool 云把群消息 HTTP 回调过来，发消息调它的 `sendRawMessage`。
+- **星云**（推荐）：iPad 协议云设备（`api.xingyapi.com`）。控制台把事件签名转发到本机回调，发消息、下载图片、语音转文字都走它的 API。比 WorkTool 多了消息 id、群 id（roomId）、发言人 userId、可靠的 @。
+
+代码：`packages/channel-worktool`（`connector.ts` 群消息 → 公共渠道层，`worktool.ts` / `xingyun.ts` 两种传输，`http.ts` 回调服务），`apps/worktool`（`pnpm worktool`）。
+
+## 往哪条线
+
+- **只接群**，私聊这一期不回（和 YOS 一样；星云私聊怎么回发也没核实过）。
+- 每个群一条群聊线 `worktool-<群 id>`，默认归 main，`WORKTOOL_GROUPS` 可指定分身。默认只在 @ 本号时回，没 @ 的攒着当前情（公共渠道层）。
+- 群 id：星云直接用 roomId；WorkTool 回调只有群名，用群名的哈希（会话 id 只能是字母数字），群名存 `<data>/worktool/groups.json`，发消息按群名发。
+- **主人**：只有星云认（`WORKTOOL_OWNER_ID` = 主人的企微 userId），主人在群里说的话算主人的话。WorkTool 只有昵称，谁都能改成主人的昵称，所以不认主人：群里人人都按外部内容。
+- **不推送、不发审批**（push 关）：群线要审批的事，卡片发到主人开着推送的渠道（飞书等）。
+
+## 比公共渠道层多做的：等一会儿再交
+
+- **@ 之后等 4 秒**：紧跟着发来的图、字一起交给分身（YOS 14ebc3c：常见先 @ 再补图）。这一批都交给 Home，同一轮里处理，回复最后一条、@ 引起这一批的人。
+- **先发图再 @**：没 @ 的带附件的消息先留 2 分钟，期间有人 @ 就一起交；过时按普通群消息交。原因：公共渠道层攒群消息时**只留文字**，附件会丢（见下文「想要的公共层改动」）。
+- **smart 群**（`WORKTOOL_SMART_GROUPS`）：每条都交给分身，由它决定回不回。静下来 8 秒才交，从第一条起最多等 30 秒，所以一阵聊天是一轮。主人自己在群里接话时，攒着的作废，分身不插嘴（YOS 418b61b）。
+
+### smart 模式在 Retinuum 里怎么「不回」
+
+YOS 让模型回 `[SKIP]`，出站再拦掉。Retinuum 里一轮的最终回复为空，公共渠道层就什么都不发（`deliver` 里 `text` 为空直接返回），有测试（`smart group … an empty final reply sends nothing`）。**但模型不知道这件事**：群聊线的提示里只说「你的回复群里的人都看得到」，没说可以不回、怎么不回。所以现在要用 smart 群，得把这个群指给一个专门的分身（`WORKTOOL_GROUPS=<群id>=gendan`），在它的做法（AGENT.md）里写清什么时候该说话、「不用说话时最终回复留空，什么都不会发出去」。更好的做法是公共层支持 smart 群，由 Home 给这条线加一句事实，见下文。
+
+## YOS 的坑 → 测试
+
+| YOS 踩过的 | 这里 | 测试 |
+|---|---|---|
+| WorkTool `atMe` 恒为 false | 按「@本号昵称」认，去掉后交给分身 | `worktool.test` 第 1 条 |
+| 回调不带 messageId、快速连发复用 id（eca7d7a） | 有 id 按 id+类型+内容；没 id 只挡 15 秒内同群同人同内容 | 有（含 15 秒后同一句算新消息） |
+| 语音先来一条空转写 | 空的忽略 | 有 |
+| 手机状态事件、无名群消息 | 忽略（无名群会串到一起） | 有 |
+| @ 后紧跟着补图（14ebc3c） | 等 4 秒一批交 | 有 |
+| 缓冲挤掉照片（87289bd） | 带附件的未 @ 消息先留着 | 有 |
+| 存图后缀不对 read_image 拒（0261bb4） | 按字节头认 jpg/png/webp/gif | 有 |
+| 回调没鉴权（1dfc02d 补了路径密钥） | WorkTool 必须设路径密钥（定长比较）；星云必须验签，否则 401；默认只听 127.0.0.1 | 有 |
+| 星云 17 位群 id、userId 超出安全整数 | 收按原文成字符串；发时按原文写数字（YOS 发 @ 时 `Number(userId)` 会丢精度） | 有 |
+| type 10 @ 编码、手打 @ 没有 @ 段（f1f11bf） | 两种都认，@所有人不算 | 有 |
+| 引用本号消息算 @（87fe7bb） | 算 @，被引用内容单独按外部内容给 | 有 |
+| 同一条语音换 id 再推一次 | 按 appInfo 只收一次，语音转文字 | 有 |
+| 本号发的消息同步回来 | 发言人是本号一律不处理 | 有 |
+| 停机后补收到旧 @，事后突然回话（9858377） | 超过 10 分钟的 @ 当普通消息 | 有 |
+| 停机期间的推送落空 | syncKey 落盘，启动时补收一次 | 有 |
+| 查询临时失败丢 @（4be4207） | 本号信息查不到时这条 5 秒后重试，最多 3 次 | 有 |
+| 主人接话后分身还插嘴（418b61b） | smart 群里主人说话，攒着的作废 | 有 |
+| 群改名、无名群、同名群（811dab8、824418b、4ca79b9） | 星云按 roomId，不受影响；WorkTool 仍按群名，要求群名唯一、改名后是新群 | — |
+
+测试：`xingyun.test.ts` 12 条（协议 4 + 传输 8），`worktool.test.ts` 9 条，都是真的 Home + 假模型 + 假接口 + 真 HTTP 回调。
+
+## 怎么配
+
+```
+pnpm gateway --data ./data
+# 星云
+XINGYUN_INSTANCE=inst_… XINGYUN_API_KEY=… XINGYUN_CALLBACK_SECRET=whsec_… \
+WORKTOOL_ROBOT_NAME=王旭 WORKTOOL_OWNER_ID=<主人 userId> pnpm worktool --data ./data
+# WorkTool
+WORKTOOL_ROBOT_ID=… WORKTOOL_CALLBACK_SECRET=<随机串> WORKTOOL_ROBOT_NAME=王旭 \
+WORKTOOL_PUBLIC_BASE=https://<公网基址> pnpm worktool --data ./data
+```
+
+- 回调服务默认 `127.0.0.1:8799`（`WORKTOOL_HOST` / `WORKTOOL_PORT`），公网用反向代理进来。星云控制台回调地址填 `<公网 https>/xingyun/callback`；WorkTool 设了 `WORKTOOL_PUBLIC_BASE` 时启动时自动登记 `<基址>/worktool/callback/<密钥>`。
+- 群 id 第一次有人说话时日志里打出来，用来配 `WORKTOOL_GROUPS`、`WORKTOOL_GROUPS_ONLY=1`、`WORKTOOL_SMART_GROUPS`。
+- 密钥只放环境变量。
+
+## 没做的（为什么）
+
+- **私聊**：YOS 也不回；星云私聊的 conversationId 怎么写没核实过。
+- **发图片、文件**：公共渠道层只发文字（`ChannelOutbound` 只有 `reply(text)`）。星云上传发送、WorkTool 218 的代码在 YOS 里可参考。
+- **撤回工具、群人设热加载、群回合开头说明、跟单扩展事件、`group_messages` 工具**：都是 YOS / 跟单业务自己的东西。
+- **真人在本号手机上打的字**：本号的消息一律不看，所以看不到（YOS 把它当主人在接话）。要分清得做 YOS 那套回声识别。
+- **WorkTool 认主人**：只有昵称，可冒充，故意不做。
+- **星云测试注入目录**：测试用假接口代替。
+- 没在真设备上跑过，等 Leo 统一测。

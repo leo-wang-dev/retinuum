@@ -1,0 +1,11 @@
+{
+  "name": "@retinuum/hxa",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@coco-xyz/hxa-connect-sdk": "1.6.2",
+    "@retinuum/channel-hxa": "workspace:*",
+    "@retinuum/home": "workspace:*"
+  }
+}

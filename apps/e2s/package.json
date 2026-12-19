@@ -1,0 +1,10 @@
+{
+  "name": "@retinuum/e2s",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@retinuum/channel-e2s": "workspace:*",
+    "@retinuum/home": "workspace:*"
+  }
+}
