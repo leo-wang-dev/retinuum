@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -9,7 +9,8 @@ const json = (body: object, status = 200) => new Response(JSON.stringify(body), 
 function fakeFetch(handler: (r: Req) => Response | Promise<Response>) {
   const reqs: Req[] = [];
   const f = (async (url: string | URL, init: RequestInit = {}) => {
-    const r: Req = { url: String(url), method: init.method ?? "GET", body: typeof init.body === "string" ? JSON.parse(init.body) : undefined, headers: (init.headers ?? {}) as Record<string, string> };
+    const form = init.body instanceof FormData ? Object.fromEntries([...init.body.entries()].map(([k, v]) => [k, typeof v === "string" ? v : `<blob ${(v as File).name}>`])) : undefined;
+    const r: Req = { url: String(url), method: init.method ?? "GET", body: typeof init.body === "string" ? JSON.parse(init.body) : form, headers: (init.headers ?? {}) as Record<string, string> };
     reqs.push(r);
     return handler(r);
   }) as unknown as typeof fetch;
@@ -100,5 +101,72 @@ describe("dingtalk api", () => {
     url = "https://down.dingtalk.com/file";
     await expect(api.download("dc", join(dir, "c"), 1000)).rejects.toThrow("太大");
     await expect(readFile(join(dir, "c"))).rejects.toThrow();
+  });
+
+  describe("sendFile", () => {
+    const UPLOAD = "https://oapi.dingtalk.com/media/upload";
+    const files = async () => {
+      const dir = await mkdtemp(join(tmpdir(), "rt-dt-up-"));
+      await writeFile(join(dir, "图.PNG"), "png");
+      await writeFile(join(dir, "报告.pdf"), "pdf");
+      return dir;
+    };
+
+    it("uploads a picture as image and sends sampleImageMsg to the group; other files upload as file and go as sampleFile by DM", async () => {
+      const dir = await files();
+      const { f, reqs } = fakeFetch((r) => tokenOk(r) ?? (r.url.startsWith(UPLOAD) ? json({ errcode: 0, errmsg: "ok", media_id: r.url.includes("type=image") ? "@img" : "@file" }) : json({ processQueryKey: "k" })));
+      const api = createDingTalkApi({ ...opts, fetch: f });
+      await api.sendFile({ group: "cidX+/==" }, join(dir, "图.PNG"));
+      await api.sendFile({ user: "staff1" }, join(dir, "报告.pdf"));
+      const up = reqs.filter((r) => r.url.startsWith(UPLOAD));
+      expect(up.map((r) => new URL(r.url).searchParams.get("type"))).toEqual(["image", "file"]);
+      expect(new URL(up[0]!.url).searchParams.get("access_token")).toMatch(/^t\d+$/);
+      expect(up[1]!.body).toEqual({ media: "<blob 报告.pdf>" });
+      const sends = reqs.filter((r) => r.url.startsWith("https://api.dingtalk.com/v1.0/robot/"));
+      expect(sends[0]!.url).toBe("https://api.dingtalk.com/v1.0/robot/groupMessages/send");
+      expect(sends[0]!.body).toMatchObject({ robotCode: "ding_robot", openConversationId: "cidX+/==", msgKey: "sampleImageMsg" });
+      expect(JSON.parse(sends[0]!.body.msgParam)).toEqual({ photoURL: "@img" });
+      expect(sends[1]!.url).toBe("https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend");
+      expect(sends[1]!.body).toMatchObject({ robotCode: "ding_robot", userIds: ["staff1"], msgKey: "sampleFile" });
+      expect(JSON.parse(sends[1]!.body.msgParam)).toEqual({ mediaId: "@file", fileName: "报告.pdf", fileType: "pdf" });
+    });
+
+    it("an expired token on upload is refreshed once; an upload errcode is a DingTalk rejection; an unreadable upload answer is not", async () => {
+      const dir = await files();
+      let n = 0;
+      let mode = "expire";
+      const { f, reqs } = fakeFetch((r) => {
+        if (tokenOk(r)) return tokenOk(r)!;
+        if (!r.url.startsWith(UPLOAD)) return json({ processQueryKey: "k" });
+        if (mode === "expire") return ++n === 1 ? json({ errcode: 40014, errmsg: "不合法的access_token" }) : json({ errcode: 0, media_id: "@f" });
+        if (mode === "reject") return json({ errcode: 40004, errmsg: "不合法的媒体文件类型" });
+        return new Response("<html>502</html>", { status: 502 });
+      });
+      const api = createDingTalkApi({ ...opts, fetch: f });
+      await api.sendFile({ user: "staff1" }, join(dir, "报告.pdf"));
+      expect(reqs.filter((r) => r.url.includes("oauth2"))).toHaveLength(2);
+      expect(reqs.filter((r) => r.url.startsWith(UPLOAD))).toHaveLength(2);
+      mode = "reject";
+      const rej = await api.sendFile({ user: "staff1" }, join(dir, "报告.pdf")).catch((e) => e);
+      expect(rej).toBeInstanceOf(DingTalkError);
+      expect(rej.message).toContain("报告.pdf");
+      mode = "502";
+      const amb = await api.sendFile({ user: "staff1" }, join(dir, "报告.pdf")).catch((e) => e);
+      expect(amb).toBeInstanceOf(Error);
+      expect(amb).not.toBeInstanceOf(DingTalkError);
+    });
+
+    it("a DM file send that lists the user as invalid is a rejection; files over 20MB are refused before uploading", async () => {
+      const dir = await files();
+      const { truncate } = await import("node:fs/promises");
+      await writeFile(join(dir, "big.zip"), "");
+      await truncate(join(dir, "big.zip"), 20 * 1024 * 1024 + 1);
+      const { f, reqs } = fakeFetch((r) => tokenOk(r) ?? (r.url.startsWith(UPLOAD) ? json({ errcode: 0, media_id: "@f" }) : json({ processQueryKey: "k", flowControlledStaffIdList: ["staff1"] })));
+      const api = createDingTalkApi({ ...opts, fetch: f });
+      await expect(api.sendFile({ user: "staff1" }, join(dir, "报告.pdf"))).rejects.toBeInstanceOf(DingTalkError);
+      const before = reqs.length;
+      await expect(api.sendFile({ group: "cid" }, join(dir, "big.zip"))).rejects.toThrow("20MB");
+      expect(reqs.length).toBe(before);
+    });
   });
 });

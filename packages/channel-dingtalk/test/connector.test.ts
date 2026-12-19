@@ -29,7 +29,7 @@ const until = async (cond: () => boolean, ms = 5000) => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const lastUser = (ctx: Context) => JSON.stringify(ctx.messages.filter((m) => m.role === "user").at(-1)?.content ?? "");
 
-type Sent = { op: "hook" | "group" | "user"; to: string; text: string; at?: string[] };
+type Sent = { op: "hook" | "group" | "user" | "file"; to: string; text: string; at?: string[] };
 function fakeApi(fail: { hook?: "reject" | "network"; group?: "network" } = {}) {
   const sent: Sent[] = [];
   const downloads: string[] = [];
@@ -46,6 +46,9 @@ function fakeApi(fail: { hook?: "reject" | "network"; group?: "network" } = {}) 
     },
     async sendToUser(id, text) {
       sent.push({ op: "user", to: id, text });
+    },
+    async sendFile(to, path) {
+      sent.push({ op: "file", to: "group" in to ? `group:${to.group}` : `user:${to.user}`, text: path });
     },
     async download(code, dest) {
       downloads.push(code);
@@ -137,6 +140,27 @@ describe("dingtalk connector", () => {
     await b.dt.onMessage(msg({ text: "私聊问", hook: null }));
     await until(() => b.sent.length === 2);
     expect(b.sent[1]).toEqual({ op: "user", to: OWNER, text: "私聊回" });
+    await b.done();
+  });
+
+  it("send_file in the owner's DM: the text goes by sessionWebhook, the file by OpenAPI to the owner's userid", async () => {
+    const b = await boot((ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "周报在这" : call("send_file", { path: join(b.data, "周报.pdf") })));
+    await writeFile(join(b.data, "周报.pdf"), "pdf");
+    await b.dt.onMessage(msg({ text: "把周报发我" }));
+    await until(() => b.sent.length === 2);
+    expect(b.sent[0]).toMatchObject({ op: "hook", text: "周报在这" });
+    expect(b.sent[1]).toMatchObject({ op: "file", to: `user:${OWNER}` });
+    expect(b.sent[1]!.text.endsWith("周报.pdf")).toBe(true);
+    await b.done();
+  });
+
+  it("send_file in a push to the owner (scheduled job): the file goes to the owner's userid", async () => {
+    const b = await boot((ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "到点了" : call("send_file", { path: join(b.data, "周报.pdf") })));
+    await writeFile(join(b.data, "周报.pdf"), "pdf");
+    await b.home.send(b.home.ownerDm("main"), "发周报", { source: "schedule", msgId: "job:1:2026-12-19T09:00" });
+    await until(() => b.sent.length === 2);
+    expect(b.sent[0]).toMatchObject({ op: "user", to: OWNER, text: "到点了" });
+    expect(b.sent[1]).toMatchObject({ op: "file", to: `user:${OWNER}` });
     await b.done();
   });
 

@@ -1,12 +1,12 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
 import type { LlmClient } from "@retinuum/core";
 import { startHome } from "@retinuum/home";
 import { describe, expect, it } from "vitest";
-import { createWechatConnector, pollUpdates, saveSession, loadSession, WechatError, type WechatApi } from "../src/index.ts";
+import { createWechatConnector, pollUpdates, saveSession, loadSession, WechatError, WechatFileError, type WechatApi } from "../src/index.ts";
 
 const OWNER = "owner@im.wechat";
 const call = (name: string, args: Record<string, string>) => fauxAssistantMessage(fauxToolCall(name, args, { id: `c${Math.random()}` }), { stopReason: "toolUse" });
@@ -35,21 +35,28 @@ function fakeApi(o: { platformQuota?: number } = {}) {
   const typing: string[] = [];
   const room = new Map<string, number>();
   let fail: ((s: Sent) => Error | undefined) | undefined;
+  async function deliver(s: Sent) {
+    attempts.push(s);
+    const e = fail?.(s);
+    if (e) throw e;
+    if (o.platformQuota !== undefined) {
+      const r = room.get(s.to) ?? 0;
+      if (r <= 0) throw new WechatError("微信 /ilink/bot/sendmessage 出错：-2 prepare failed", -2);
+      room.set(s.to, r - 1);
+    }
+    sent.push(s);
+  }
   const api: WechatApi = {
     async getUpdates() {
       return { msgs: [] };
     },
     async sendText(to, text, ctx) {
-      const s = { to, text, ctx };
-      attempts.push(s);
-      const e = fail?.(s);
-      if (e) throw e;
-      if (o.platformQuota !== undefined) {
-        const r = room.get(to) ?? 0;
-        if (r <= 0) throw new WechatError("微信 /ilink/bot/sendmessage 出错：-2 prepare failed", -2);
-        room.set(to, r - 1);
-      }
-      sent.push(s);
+      await deliver({ to, text, ctx });
+    },
+    /** 文件记成 FILE:<文件名>，和文字一样吃平台额度、一样能被 failWith 拦下。 */
+    async sendFile(to, path, ctx) {
+      if (!existsSync(path)) throw new WechatFileError("读不了这个文件");
+      await deliver({ to, text: `FILE:${basename(path)}`, ctx });
     },
     async typingTicket() {
       return "tk";
@@ -279,6 +286,70 @@ describe("wechat connector", () => {
     await b.say(wx({ text: "在" }));
     await until(() => b.sent.length === 4);
     expect(b.sent.map((s) => s.text)).toEqual(["好", "该交周报了", "该交周报了", "好"]);
+    await b.done();
+  });
+
+  it("send_file: the file goes out after the reply text, with the same context token", async () => {
+    let f = "";
+    const b = await boot((ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "周报在这" : call("send_file", { path: f })), { platformQuota: 10 });
+    f = join(b.data, "周报.pdf");
+    await writeFile(f, "pdf");
+    await b.say(wx({ text: "把周报发我", ctx: "ctx-1" }));
+    await until(() => b.sent.length === 2);
+    expect(b.sent).toEqual([
+      { to: OWNER, text: "周报在这", ctx: "ctx-1" },
+      { to: OWNER, text: "FILE:周报.pdf", ctx: "ctx-1" },
+    ]);
+    await b.done();
+  });
+
+  it("files count against the quota: the ones that don't fit wait for the next message, keep their order, and a restart doesn't send anything twice", async () => {
+    let f = "";
+    const b = await boot((ctx) => {
+      if (lastUser(ctx).includes("在吗")) return "在";
+      return ctx.messages.filter((m) => m.role === "toolResult").length >= 2 ? "两个文件" : call("send_file", { path: join(f, `${ctx.messages.filter((m) => m.role === "toolResult").length + 1}.txt`) });
+    }, { platformQuota: 10, quota: 2 });
+    f = b.data;
+    await writeFile(join(f, "1.txt"), "a");
+    await writeFile(join(f, "2.txt"), "b");
+    await b.say(wx({ text: "发两个文件" }));
+    await until(() => b.sent.length === 2);
+    await wait(300);
+    expect(b.attempts.map((s) => s.text)).toEqual(["两个文件", "FILE:1.txt"]); // 额度 2：第二个文件不碰平台
+    await b.done();
+    const again = await boot((ctx) => (lastUser(ctx).includes("在吗") ? "在" : "?"), { platformQuota: 10, quota: 2, data: b.data });
+    await wait(300);
+    expect(again.attempts).toHaveLength(0);
+    await again.say(wx({ text: "在吗" }));
+    await until(() => again.sent.length === 2);
+    await wait(200);
+    expect(again.sent.map((s) => s.text)).toEqual(["FILE:2.txt", "在"]);
+    await again.done();
+  });
+
+  it("a file whose upload fails (network) waits for the next message and goes out once then; one that is gone by then becomes a short note and the queue moves on", async () => {
+    let f = "";
+    const b = await boot((ctx) => {
+      if (lastUser(ctx).includes("在吗")) return "在";
+      const n = ctx.messages.filter((m) => m.role === "toolResult").length;
+      return n >= 2 ? "发了" : call("send_file", { path: join(f, n === 0 ? "a.txt" : "b.txt") });
+    }, { platformQuota: 10 });
+    f = b.data;
+    await writeFile(join(f, "a.txt"), "a");
+    await writeFile(join(f, "b.txt"), "b");
+    let down = true;
+    b.failWith((s) => (s.text === "FILE:a.txt" && down ? new Error("fetch failed") : undefined));
+    await b.say(wx({ text: "发文件" }));
+    await until(() => b.attempts.length === 2);
+    await wait(300);
+    expect(b.attempts.map((s) => s.text)).toEqual(["发了", "FILE:a.txt"]); // 不原地重试，b 也排在后面
+    down = false;
+    await rm(join(f, "b.txt"));
+    await b.say(wx({ text: "在吗" }));
+    await until(() => b.sent.length === 4);
+    await wait(200);
+    expect(b.sent.map((s) => s.text)).toEqual(["发了", "FILE:a.txt", "（文件 b.txt 没发出去：读不了这个文件）", "在"]);
+    expect(b.sent[2]!.text).not.toContain(b.data);
     await b.done();
   });
 

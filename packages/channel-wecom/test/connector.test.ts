@@ -1,12 +1,12 @@
-import { createCipheriv, randomBytes } from "node:crypto";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { mkdtemp, readFile, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
 import type { LlmClient } from "@retinuum/core";
 import { startHome, type Home } from "@retinuum/home";
 import { describe, expect, it } from "vitest";
-import { CLOSED_NOTE, createWecomConnector, MERGED_NOTE, WecomError, WORKING_TEXT, type WecomFrame } from "../src/index.ts";
+import { CLOSED_NOTE, createWecomConnector, FILES_NOTE, MERGED_NOTE, WecomError, WORKING_TEXT, type WecomFrame } from "../src/index.ts";
 
 const OWNER = "leo";
 const BOT = "aibot_x";
@@ -40,7 +40,9 @@ function fakeSocket(fail: (r: Req) => Error | undefined = () => undefined) {
         reqs.push(r);
         const e = fail(r);
         if (e) throw e;
-        return { headers: { req_id: reqId ?? "x" }, errcode: 0 };
+        // 上传：init 给 upload_id，finish 给 media_id
+        const res = cmd === "aibot_upload_media_init" ? { upload_id: `up${reqs.length}` } : cmd === "aibot_upload_media_finish" ? { media_id: `mid_${(body as any).upload_id}` } : undefined;
+        return { headers: { req_id: reqId ?? "x" }, errcode: 0, ...(res ? { body: res } : {}) };
       },
     },
   };
@@ -55,7 +57,7 @@ const msg = (o: { from: string; group?: string; text?: string; id?: string; req?
   body: { msgid: o.id ?? `m${++seq}`, aibotid: BOT, chattype: o.group ? "group" : "single", ...(o.group ? { chatid: o.group } : {}), from: { userid: o.from }, msgtype: "text", text: { content: o.text ?? "" }, ...o.body },
 });
 
-async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise<string | AssistantMessage>, opts: { owner?: string | null; windowMs?: number; fail?: (r: Req) => Error | undefined; fetch?: typeof fetch; data?: string; home?: Home; maxMediaBytes?: number } = {}) {
+async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise<string | AssistantMessage>, opts: { owner?: string | null; windowMs?: number; fail?: (r: Req) => Error | undefined; fetch?: typeof fetch; data?: string; home?: Home; maxMediaBytes?: number; log?: (s: string) => void } = {}) {
   const data = opts.data ?? (await mkdtemp(join(tmpdir(), "rt-wecom-")));
   const home = opts.home ?? (await startHome({ data, llm: llmOf(brain), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 0 } }));
   const { socket, reqs } = fakeSocket(opts.fail);
@@ -63,7 +65,7 @@ async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise
   home.subscribe((e) => {
     if (e.type === "event" && e.event.type === "inbox/received") events.push({ key: `${e.key.persona}/${e.key.thread}/${e.key.trust.kind}`, source: e.event.source, external: e.event.external, text: e.event.text });
   });
-  const wc = createWecomConnector({ home, data, socket, botId: BOT, ownerUserId: opts.owner === null ? undefined : (opts.owner ?? OWNER), replyWindowMs: opts.windowMs, fetch: opts.fetch, maxMediaBytes: opts.maxMediaBytes });
+  const wc = createWecomConnector({ home, data, socket, botId: BOT, ownerUserId: opts.owner === null ? undefined : (opts.owner ?? OWNER), replyWindowMs: opts.windowMs, fetch: opts.fetch, maxMediaBytes: opts.maxMediaBytes, log: opts.log });
   wc.start();
   return { home, wc, reqs, events, data, done: async () => (await wc.stop(), await home.stop()) };
 }
@@ -357,5 +359,100 @@ describe("wecom connector", () => {
     await until(() => pushes(b.reqs).some((r) => r.body.chatid === OWNER));
     expect(pushes(b.reqs).find((r) => r.body.chatid === OWNER)!.body.chat_type).toBe(1);
     await b.done();
+  });
+
+  /** 模型依次 send_file 这几个文件，再回 text。 */
+  const sender = (paths: string[], text: string) => (ctx: Context) => {
+    const n = ctx.messages.filter((m) => m.role === "toolResult").length;
+    return n < paths.length ? call("send_file", { path: paths[n]! }) : text;
+  };
+  const uploads = (reqs: Req[]) => reqs.filter((r) => r.cmd.startsWith("aibot_upload_media_"));
+
+  it("send_file: the answer finishes the bubble, then each file is uploaded in 512KB chunks (index from 0) and pushed as image / file", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-wecom-"));
+    const png = join(data, "图.png");
+    const pdf = join(data, "周报.pdf");
+    const big = randomBytes(600 * 1024);
+    await writeFile(png, big);
+    await writeFile(pdf, "pdf-bytes");
+    const b = await boot(sender([png, pdf], "都发你了"), { data });
+    const f = msg({ from: OWNER, text: "把图和周报发我" });
+    await b.wc.onFrame(f);
+    await until(() => pushes(b.reqs).length === 2);
+    expect(streams(b.reqs).at(-1)).toMatchObject({ req: f.headers.req_id, finish: true, content: "都发你了" });
+    const firstUpload = b.reqs.findIndex((r) => r.cmd === "aibot_upload_media_init");
+    expect(b.reqs.findIndex((r) => r.cmd === "aibot_respond_msg" && r.body.stream.finish)).toBeLessThan(firstUpload);
+    const up = uploads(b.reqs);
+    expect(up.map((r) => r.cmd)).toEqual(["aibot_upload_media_init", "aibot_upload_media_chunk", "aibot_upload_media_chunk", "aibot_upload_media_finish", "aibot_upload_media_init", "aibot_upload_media_chunk", "aibot_upload_media_finish"]);
+    expect(up[0]!.body).toEqual({ type: "image", filename: "图.png", total_size: big.length, total_chunks: 2, md5: createHash("md5").update(big).digest("hex") });
+    expect(up[1]!.body.chunk_index).toBe(0);
+    expect(up[2]!.body.chunk_index).toBe(1);
+    expect(Buffer.concat([Buffer.from(up[1]!.body.base64_data, "base64"), Buffer.from(up[2]!.body.base64_data, "base64")]).equals(big)).toBe(true);
+    expect(up[4]!.body).toMatchObject({ type: "file", filename: "周报.pdf", total_chunks: 1 });
+    const [img, file] = pushes(b.reqs);
+    expect(img!.body).toEqual({ chatid: OWNER, chat_type: 1, msgtype: "image", image: { media_id: `mid_${up[1]!.body.upload_id}` } });
+    expect(file!.body).toEqual({ chatid: OWNER, chat_type: 1, msgtype: "file", file: { media_id: `mid_${up[5]!.body.upload_id}` } });
+    await b.done();
+  });
+
+  it("send_file with no answer text: the bubble is closed (not left spinning), the file is pushed after it", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-wecom-"));
+    const f = join(data, "表.xlsx");
+    await writeFile(f, "xlsx-bytes");
+    const b = await boot(sender([f], ""), { data });
+    await b.wc.onFrame(msg({ from: OWNER, text: "表发我" }));
+    await until(() => pushes(b.reqs).length === 1);
+    expect(streams(b.reqs).at(-1)).toMatchObject({ finish: true, content: FILES_NOTE });
+    expect(pushes(b.reqs)[0]!.body).toMatchObject({ chatid: OWNER, msgtype: "file" });
+    await b.done();
+  });
+
+  it("send_file limits: an image over 10MB goes as a file; over 20MB or empty is refused before uploading, with a clear reason", async () => {
+    const run = async (name: string, size: number) => {
+      const data = await mkdtemp(join(tmpdir(), "rt-wecom-"));
+      const f = join(data, name);
+      await writeFile(f, "");
+      await truncate(f, size);
+      const logs: string[] = [];
+      const b = await boot(sender([f], "好"), { data, log: (s) => logs.push(s) });
+      await b.wc.onFrame(msg({ from: OWNER, text: "发我" }));
+      await until(() => pushes(b.reqs).length === 1 || logs.some((l) => l.includes("文件没发出去")));
+      await b.done();
+      return { up: uploads(b.reqs), err: logs.find((l) => l.includes("文件没发出去")) };
+    };
+    const bigImg = await run("大图.jpg", 10 * 1024 * 1024 + 1);
+    expect(bigImg.up[0]!.body).toMatchObject({ type: "file", total_chunks: 21 });
+    expect(bigImg.err).toBeUndefined();
+    const huge = await run("录像.mov", 20 * 1024 * 1024 + 1);
+    expect(huge.up).toHaveLength(0);
+    expect(huge.err).toContain("录像.mov");
+    expect(huge.err).toContain("20MB");
+    const empty = await run("空.txt", 0);
+    expect(empty.up).toHaveLength(0);
+    expect(empty.err).toContain("空.txt");
+  });
+
+  it("send_file errors: an upload rejected midway sends nothing more; a push that times out (unknown outcome) is not resent", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-wecom-"));
+    const f = join(data, "a.pdf");
+    await writeFile(f, "pdf-bytes");
+    const rejected = await boot(sender([f], "好"), { data, fail: (r) => (r.cmd === "aibot_upload_media_chunk" ? new WecomError("bad chunk", 846612) : undefined) });
+    await rejected.wc.onFrame(msg({ from: OWNER, text: "发我" }));
+    await until(() => uploads(rejected.reqs).some((r) => r.cmd === "aibot_upload_media_chunk"));
+    await sleep(200);
+    expect(uploads(rejected.reqs).map((r) => r.cmd)).toEqual(["aibot_upload_media_init", "aibot_upload_media_chunk"]);
+    // 文件一个也没发出去；对方只收到公共层的一句「文件没发出去」
+    expect(pushes(rejected.reqs).filter((p) => p.body.msgtype === "file")).toHaveLength(0);
+    await rejected.done();
+    const data2 = await mkdtemp(join(tmpdir(), "rt-wecom-"));
+    const g = join(data2, "a.pdf");
+    await writeFile(g, "pdf-bytes");
+    const timingOut = await boot(sender([g], "好"), { data: data2, fail: (r) => (r.cmd === "aibot_send_msg" ? new Error("10 秒没回执") : undefined) });
+    await timingOut.wc.onFrame(msg({ from: OWNER, text: "发我" }));
+    await until(() => pushes(timingOut.reqs).some((p) => p.body.msgtype === "file"));
+    await sleep(200);
+    expect(pushes(timingOut.reqs).filter((p) => p.body.msgtype === "file")).toHaveLength(1);
+    expect(uploads(timingOut.reqs).filter((r) => r.cmd === "aibot_upload_media_init")).toHaveLength(1);
+    await timingOut.done();
   });
 });

@@ -1,6 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { callbackListener, createGroupConnector, createWorkTool, imageExt } from "../src/index.ts";
 import { fakeFetch, homeOf, sleep, until, userText, type Brain } from "./helpers.ts";
@@ -131,6 +133,21 @@ describe("WorkTool transport", () => {
     await until(() => b.sends().length === 1);
     expect(b.turns()).toBe(2);
     expect(b.sends()[0]).toMatchObject({ receivedContent: "我来回答：可以", atList: [] });
+    await b.done();
+  });
+
+  it("WorkTool can't send files (type 218 needs a public URL the phone can fetch): the reply names the file instead, without the local path", async () => {
+    const call = (name: string, args: Record<string, string>) => fauxAssistantMessage(fauxToolCall(name, args, { id: `c${Math.random()}` }), { stopReason: "toolUse" });
+    const b = await boot((ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "发了" : call("send_file", { path: join(b.data, "报价.pdf") })));
+    await writeFile(join(b.data, "报价.pdf"), "pdf");
+    await b.post(msg({ text: "@王旭 发下报价" }));
+    await until(() => b.home.pending().length === 1);
+    const p = b.home.pending()[0]!;
+    b.home.answer(p.key, p.seq, "once");
+    await until(() => b.sends().length === 1);
+    expect(b.sends()[0].receivedContent).toContain("附件这个渠道发不了：报价.pdf");
+    expect(b.sends()[0].receivedContent).not.toContain(b.data);
+    expect(b.sends().every((s) => s.type === 203)).toBe(true);
     await b.done();
   });
 

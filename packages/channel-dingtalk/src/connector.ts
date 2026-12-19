@@ -7,7 +7,7 @@
  * 所以重启后补发的回复也知道发到哪。
  *
  * 回复：消息带的 sessionWebhook 还没过期、可信 → 走它（群里 @ 提问的人，YOS 3095dbd）；
- * 没有、过期了、或钉钉明确拒绝 → 机器人 OpenAPI。网络错误不换路重发。
+ * 没有、过期了、或钉钉明确拒绝 → 机器人 OpenAPI。网络错误不换路重发。文件只走 OpenAPI。
  * 审批：钉钉的互动卡片要先在卡片平台建模板，这里不做，主人私聊里回 y 3 / a 3 / n 3（公共层处理）。
  */
 import { createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
@@ -72,6 +72,12 @@ export function createDingTalkConnector(o: DingTalkConnectorOptions) {
       },
       async toOwner(text) {
         await api.sendToUser(o.ownerStaffId!, text);
+      },
+      // 文件只能走 OpenAPI（sessionWebhook 带不了文件）
+      async sendFile(to, path) {
+        if (to === "owner") return api.sendFile({ user: o.ownerStaffId! }, path);
+        const id = decodeId(to.conversation.slice(2));
+        await api.sendFile(to.conversation.startsWith("g.") ? { group: id } : { user: id }, path);
       },
     },
   });

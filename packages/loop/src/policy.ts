@@ -19,7 +19,7 @@ export interface Profile {
 }
 
 export const GROUPS: Record<string, string[]> = {
-  "group:fs": ["read", "write", "edit"],
+  "group:fs": ["read", "write", "edit", "send_file"],
   "group:runtime": ["bash"],
   "group:web": ["web_search", "web_fetch"],
   "group:history": ["history_read", "history_search"],

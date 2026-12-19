@@ -1,4 +1,4 @@
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
@@ -404,5 +404,115 @@ describe("email connector", () => {
     expect(b.sent[0]).toMatchObject({ to: OWNER, subject: "该交周报了", text: "## 该交周报了\n记得附上数据", headers: { "Auto-Submitted": "auto-generated" } });
     expect(b.sent[0]!.inReplyTo).toBeUndefined();
     await b.done();
+  });
+
+  describe("send_file", () => {
+    const toolResults = (ctx: Context) => ctx.messages.filter((m) => m.role === "toolResult").length;
+    /** 依次调 send_file 发这些文件，最后回 final。 */
+    const sender = (paths: string[], final: string): Brain => (ctx) => (toolResults(ctx) < paths.length ? call("send_file", { path: paths[toolResults(ctx)]! }) : final);
+    const files = async (data: string, specs: Record<string, string>) => {
+      const out: string[] = [];
+      for (const [name, body] of Object.entries(specs)) await writeFile(join(data, name), body), out.push(join(data, name));
+      return out;
+    };
+    const names = (m: OutMail) => (m.attachments ?? []).map((a) => a.filename);
+
+    it("the files are attachments of the threaded reply mail itself: one mail, not one per file", async () => {
+      const data = await mkdtemp(join(tmpdir(), "rt-email-"));
+      const fs = await files(data, { "周报.pdf": "pdf", "表.xlsx": "xlsx" });
+      const b = await boot(sender(fs, "周报和表都在附件里"), { data });
+      b.box.add(await ownerMail({ subject: "周报", body: "把周报和表发我", id: "<f1@owner.com>" }));
+      await b.c.pollOnce();
+      await until(() => b.sent.length === 1);
+      await sleep(200);
+      expect(b.sent).toHaveLength(1);
+      expect(b.sent[0]).toMatchObject({ to: OWNER, subject: "Re: 周报", text: "周报和表都在附件里", inReplyTo: "<f1@owner.com>", references: ["<f1@owner.com>"], headers: { "Auto-Submitted": "auto-replied" } });
+      expect(names(b.sent[0]!)).toEqual(["周报.pdf", "表.xlsx"]);
+      expect(b.sent[0]!.attachments![0]!.content.toString()).toBe("pdf");
+      await b.done();
+    });
+
+    it("a turn with files but no text still sends one threaded mail carrying all of them", async () => {
+      const data = await mkdtemp(join(tmpdir(), "rt-email-"));
+      const fs = await files(data, { "a.txt": "a", "b.txt": "b" });
+      const b = await boot(sender(fs, ""), { data });
+      b.box.add(await ownerMail({ subject: "文件", body: "发我", id: "<f2@owner.com>" }));
+      await b.c.pollOnce();
+      await until(() => b.sent.length === 1);
+      await sleep(200);
+      expect(b.sent).toHaveLength(1);
+      expect(b.sent[0]).toMatchObject({ subject: "Re: 文件", inReplyTo: "<f2@owner.com>" });
+      expect(names(b.sent[0]!)).toEqual(["a.txt", "b.txt"]);
+      await b.done();
+    });
+
+    it("attachments over the size cap are left off and the mail says which (a visitor only sees the name)", async () => {
+      const data = await mkdtemp(join(tmpdir(), "rt-email-"));
+      const fs = await files(data, { "small.txt": "12345", "big.bin": "x".repeat(20) });
+      const b = await boot(sender(fs, "给你"), { data, allowFrom: ["zs@x.com"], maxFileBytes: 10 });
+      b.box.add(rawMail({ from: "zs@x.com", subject: "要文件" }));
+      await b.c.pollOnce();
+      await until(() => b.home.pending().length === 1); // 访客线发文件要主人批
+      b.home.answer(b.home.pending()[0]!.key, b.home.pending()[0]!.seq, "once");
+      await until(() => b.home.pending()[0]?.n === 2);
+      b.home.answer(b.home.pending()[0]!.key, b.home.pending()[0]!.seq, "once");
+      await until(() => b.sent.some((m) => m.to === "zs@x.com"));
+      await sleep(200);
+      const m = b.sent.filter((x) => x.to === "zs@x.com");
+      expect(m).toHaveLength(1);
+      expect(names(m[0]!)).toEqual(["small.txt"]);
+      expect(m[0]!.text).toContain("big.bin");
+      expect(m[0]!.text).not.toContain(data);
+      await b.done();
+    });
+
+    it("a reply that fails to send is retried after a restart with its attachments, and nothing goes out twice", async () => {
+      const data = await mkdtemp(join(tmpdir(), "rt-email-"));
+      const fs = await files(data, { "q3.txt": "q3" });
+      const home = await startHome({ data, llm: llmOf(sender(fs, "Q3 在附件")), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 50 } });
+      const a = await boot(() => "", { data, home });
+      a.mail.failNext(3);
+      a.box.add(await ownerMail({ subject: "Q3", id: "<f3@owner.com>" }));
+      await a.c.pollOnce();
+      await until(() => home.recentTurns().length === 1);
+      await a.c.stop();
+      expect(a.sent).toEqual([]);
+      const b = await boot(() => "", { data, home, box: a.box, mail: a.mail });
+      await until(() => b.sent.length === 1);
+      await sleep(200);
+      expect(b.sent).toHaveLength(1);
+      expect(b.sent[0]).toMatchObject({ text: "Q3 在附件", inReplyTo: "<f3@owner.com>" });
+      expect(names(b.sent[0]!)).toEqual(["q3.txt"]);
+      await b.c.stop();
+      await home.stop();
+    });
+
+    it("a scheduled turn's files go with its mail to the owner", async () => {
+      const data = await mkdtemp(join(tmpdir(), "rt-email-"));
+      const fs = await files(data, { "日报.md": "今日" });
+      const b = await boot(sender(fs, "日报见附件"), { data });
+      await b.home.send(b.home.ownerDm("main"), "定时任务到点：日报", { source: "schedule" });
+      await until(() => b.sent.length === 1);
+      await sleep(200);
+      expect(b.sent).toHaveLength(1);
+      expect(b.sent[0]).toMatchObject({ to: OWNER, text: "日报见附件", headers: { "Auto-Submitted": "auto-generated" } });
+      expect(names(b.sent[0]!)).toEqual(["日报.md"]);
+      await b.done();
+    });
+
+    it("an unsent turn's files don't ride along on another mail to the owner", async () => {
+      const data = await mkdtemp(join(tmpdir(), "rt-email-"));
+      const fs = await files(data, { "日报.md": "今日" });
+      const b = await boot((ctx) => (JSON.stringify(ctx.messages.findLast((m) => m.role === "user")).includes("开会") ? "该开会了" : ctx.messages.at(-1)?.role === "toolResult" ? "日报见附件" : call("send_file", { path: fs[0]! })), { data });
+      b.mail.failNext(3);
+      await b.home.send(b.home.ownerDm("main"), "定时任务到点：日报", { source: "schedule" });
+      await until(() => b.home.recentTurns().length === 1);
+      await sleep(200);
+      await b.home.send(b.home.ownerDm("main"), "定时任务到点：开会", { source: "schedule" });
+      await until(() => b.sent.length === 1);
+      expect(b.sent[0]).toMatchObject({ text: "该开会了" });
+      expect(b.sent[0]!.attachments).toBeUndefined();
+      await b.done();
+    });
   });
 });

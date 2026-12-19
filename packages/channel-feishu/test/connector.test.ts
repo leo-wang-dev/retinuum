@@ -58,6 +58,9 @@ function fakeApi(messages: Record<string, FeishuMessage> = {}) {
       if (key === "bad") throw new Error("404");
       await writeFile(dest, "bytes");
     },
+    async sendFile(to, path) {
+      sent.push({ op: "file", to: "openId" in to ? to.openId : (to.messageId ?? to.chatId), text: path, card: undefined });
+    },
     async react(mid) {
       reacts.push(mid);
     },

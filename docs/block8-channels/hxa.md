@@ -45,13 +45,21 @@ HXA_HUB_URL=https://… HXA_ORG_ID=… HXA_TOKEN=… pnpm hxa --data ./data
 
 可选：`HXA_THREADS="thread_id=分身,…"`、`HXA_THREADS_ONLY=1`、`HXA_DM=0`、`HXA_MAX_PER_HOUR=30`。令牌只放环境变量。
 
+## 发文件（12-19）
+
+照 YOS 出站：SDK `uploadFile(bytes, 名字)` 传到 Hub（`/api/files/upload`），拿回 `{id, url, mime_type, size}`，再发一条只带文件段的消息 `parts: [{type: "file", url, name, mime_type, size}]`——DM 用 `send(对端, "", {parts})`，thread 用 `sendThreadMessage(thread, "", {parts, reply_to})`，回复引起这一轮的那条 @。没有主人私聊（`to` 为 owner 时抛错，push 关着本来也到不了）。
+
+- 大小：send_file 只收 30MB 以内的；Hub 端上限文档没写，超了 Hub 会拒、日志里能看到。
+- 超时用 SDK 客户端的（默认 30 秒，`new HxaConnectClient({ timeout })` 可改）；慢网上传大文件可能不够，真跑后再看。上传、发送都不重试。
+- MIME 不猜，交给 Hub（SDK 缺省 `application/octet-stream`）。
+- 测试：对端 DM 和 thread @ 各一次 send_file（访客、群都要主人批）→ 文字之后各上传一次、发文件段，thread 那条带 reply_to。变异：去掉 reply_to、DM 不带 parts，都能抓到。
+
 ## 没做的（为什么）
 
 - **多个组织、组织状态机、控制面（加入 / 退出 / 改策略）、V1 共存检查**：YOS 平台的管理面；这里一个进程连一个组织，要连多个就起多个。
 - **DM 白名单、thread 成员白名单**：先用 `HXA_DM=0` 和 `HXA_THREADS_ONLY=1`，真要细分再加。
 - **YOS 的对话守卫（确认类消息分类、断路器、静默上下文、多方确认工具 request_ack）**：都是靠规则和提示词管模型，不合「船要薄」；只留每小时上限这一个硬闸。上限够不够，要真跑两个 bot 看。
 - **thread 关闭后不再收发**：关闭的 thread 发消息 Hub 会拒，日志里能看到。
-- **发文件**：公共渠道层只发文字。
 - 没连过真 Hub，等 Leo 统一测：要确认 catchup 的 `since` 单位（按毫秒写的）、`getMessages` 的 channel 是不是 DM 频道。
 
 ## 评审意见和处理（12-19）

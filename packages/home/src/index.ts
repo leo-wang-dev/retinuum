@@ -12,7 +12,7 @@ import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memo
 import { createHousehold, createPersona, householdFacts, sendTool, skillsDirectory, type Persona } from "@retinuum/persona";
 import { createSandbox, type VaultEntry } from "@retinuum/sandbox";
 import { createScheduler, routineTool } from "@retinuum/schedule";
-import { basicTools } from "@retinuum/tools-basic";
+import { basicTools, SENT_FILE_PREFIX } from "@retinuum/tools-basic";
 import { webTools } from "@retinuum/tools-web";
 
 export interface HomeOptions {
@@ -57,6 +57,8 @@ export interface TurnDone {
   sources: InboxSource[];
   /** 这一轮最后一次模型回复里的文字（没有就是空：不拿中途的「我先查一下」顶替）。 */
   text: string;
+  /** 这一轮用 send_file 附上的文件（绝对路径），随回复发出。 */
+  files: string[];
   stop: StopReason;
 }
 
@@ -234,6 +236,13 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       msgIds: received.map((e) => (e.queuedSeq !== undefined ? queued.get(e.queuedSeq)?.msgId : undefined)).filter((x): x is string => !!x),
       sources: received.map((e) => e.source),
       text,
+      files: [
+        ...new Set(
+          inTurn.flatMap((e) =>
+            e.type === "tool/result" && e.name === "send_file" && !e.isError ? e.content.flatMap((c) => (c.type === "text" && c.text.startsWith(SENT_FILE_PREFIX) ? [c.text.slice(SENT_FILE_PREFIX.length)] : [])) : [],
+          ),
+        ),
+      ],
       stop: end.stop,
     };
     recent.push(turn);

@@ -67,6 +67,9 @@ export function createFeishuConnector(o: FeishuConnectorOptions) {
       async approvalDone(handle, a, result) {
         await api.updateCard(handle, textCard(`**${result}**`, { title: `需要你确认 #${a.n}`, template: "grey" }));
       },
+      async sendFile(to, path) {
+        await api.sendFile(to === "owner" ? { openId: o.ownerOpenId! } : { messageId: to.messageId, chatId: to.conversation }, path);
+      },
       async working(to) {
         if (to.messageId) await api.react(to.messageId, "OnIt");
       },

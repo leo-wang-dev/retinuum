@@ -31,6 +31,7 @@ describe("basic tools", () => {
       read: true,
       write: false,
       edit: false,
+      send_file: true,
       bash: false,
     });
   });
@@ -147,5 +148,23 @@ describe("basic tools", () => {
     const small = new HeadTail(30000);
     small.push("abc");
     expect(small.text()).toBe("abc");
+  });
+});
+
+describe("send_file", () => {
+  it("accepts a regular file and gives its real path; refuses a directory, a missing file and one over the limit", async () => {
+    const { sendFile, MAX_SEND_BYTES, SENT_FILE_PREFIX } = await import("../src/index.ts");
+    const { truncate, mkdir, realpath } = await import("node:fs/promises");
+    await writeFile(join(ctx.cwd, "报告.pdf"), "x");
+    const r = await sendFile.execute({ path: "报告.pdf" }, ctx);
+    expect(r.isError).toBeFalsy();
+    expect(text(r)).toBe(SENT_FILE_PREFIX + (await realpath(join(ctx.cwd, "报告.pdf"))));
+    await mkdir(join(ctx.cwd, "d"));
+    expect((await sendFile.execute({ path: "d" }, ctx)).isError).toBe(true);
+    expect((await sendFile.execute({ path: "nope" }, ctx)).isError).toBe(true);
+    await writeFile(join(ctx.cwd, "big"), "");
+    await truncate(join(ctx.cwd, "big"), MAX_SEND_BYTES + 1);
+    expect(text(await sendFile.execute({ path: "big" }, ctx))).toContain("超过");
+    expect(sendFile.outbound).toBe(true);
   });
 });
