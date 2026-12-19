@@ -3,6 +3,8 @@
 import { html, render, useEffect, useMemo, useRef, useState } from "/vendor/preact-htm.js";
 
 const PROTOCOL = 2;
+// 「开启每日总结」就是替主人说这句话：分身自己用定时任务设好（没有写死的总结流程）
+const DAILY_SUMMARY = "请每天晚上 9 点（按我的时区）给我发一份当天的总结：今天聊了什么、办了什么、还有什么没办完。用你的定时任务设好，设好后告诉我。";
 const TOKEN = "retinuum.token";
 
 /** 连网关：hello → ready；断了 2 秒后重连。call() 发请求等回复；on() 收 home 事件。 */
@@ -401,7 +403,8 @@ function App() {
     </header>
     <main>
       ${tab === "chat" &&
-      html`<div class="row"><select value=${persona} onChange=${(e) => setPersona(e.target.value)}>${personas.map((p) => html`<option value=${p.id}>${p.id}</option>`)}</select></div>
+      html`<div class="row"><select value=${persona} onChange=${(e) => setPersona(e.target.value)}>${personas.map((p) => html`<option value=${p.id}>${p.id}</option>`)}</select>
+          <button onClick=${() => confirm(`替你给 ${persona} 发这句话：\n${DAILY_SUMMARY}`) && gw.call({ type: "send", key, text: DAILY_SUMMARY })}>开启每日总结</button></div>
         <${Thread} gw=${gw} tkey=${key} />`}
       ${tab === "approvals" && html`<${Approvals} gw=${gw} pending=${pending} focus=${focus} />`}
       ${tab === "threads" &&

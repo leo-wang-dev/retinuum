@@ -87,6 +87,7 @@ export async function createScheduler(opts: SchedulerOptions): Promise<Scheduler
   const now = opts.now ?? (() => new Date());
   let jobs: Job[] = await load(opts.path);
   let stopRunning: (() => void) | undefined;
+  let rearm: (() => void) | undefined; // 新加的任务可能比循环正在睡的那一觉早到点：叫醒它重新算
   // 所有改动排成一队，tick 和工具调用不会互相覆盖
   let queue: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -122,6 +123,7 @@ export async function createScheduler(opts: SchedulerOptions): Promise<Scheduler
         const job: Job = { id: randomUUID().slice(0, 8), ...input, createdAt: iso(t), nextRunAt: iso(next) };
         jobs.push(job);
         await save();
+        rearm?.();
         return job;
       }),
     remove: (id) =>
@@ -163,13 +165,20 @@ export async function createScheduler(opts: SchedulerOptions): Promise<Scheduler
         if (stopped) return;
         // 手改坏的 nextRunAt 是 NaN，跳过，不然 setTimeout(NaN) 会空转
         const soonest = Math.min(...jobs.map((j) => new Date(j.nextRunAt).getTime()).filter((n) => !Number.isNaN(n)), Infinity);
+        clearTimeout(timer); // 叫醒时可能有两圈在跑：后算完的那圈作数，只留一个定时器
         timer = setTimeout(loop, Math.max(0, Math.min(soonest - now().getTime(), MAX_SLEEP_MS)));
       };
       void loop();
+      rearm = () => {
+        if (stopped) return;
+        clearTimeout(timer);
+        timer = setTimeout(loop, 0);
+      };
       stopRunning = () => {
         stopped = true;
         clearTimeout(timer);
         stopRunning = undefined;
+        rearm = undefined;
       };
       return stopRunning;
     },
