@@ -317,7 +317,15 @@ export function createChannel(o: ChannelOptions) {
     const text = (t.text || (files.length ? "" : STOP_TEXT[t.stop] ?? "")) + noFiles;
     const sendAll = async (to: Target | "owner", body: string) => {
       if (body.trim()) await (to === "owner" ? ownerAll(body) : replyAll(to, body));
-      if (out.sendFile) for (const f of files) await out.sendFile(to, f);
+      if (!out.sendFile) return;
+      // 文字已经发出去了：某个文件发不了（太大、平台拒、超时）只说一声，不算整轮没发出去（否则重启时连文字一起重发）
+      const failed: string[] = [];
+      for (const f of files)
+        await out.sendFile(to, f).catch((err) => {
+          log(`文件没发出去 ${f}：${err instanceof Error ? err.message : err}`);
+          failed.push(basename(f));
+        });
+      if (failed.length) await (to === "owner" ? ownerAll : (b: string) => replyAll(to, b))(`（文件没发出去：${failed.join("、")}）`).catch(() => {});
     };
     sending.add(t.id);
     const ours = t.msgIds.filter((id) => id.startsWith(`${name}:`));

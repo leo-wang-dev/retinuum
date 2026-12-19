@@ -403,4 +403,27 @@ describe("channel", () => {
     await ch.stop();
     await home.stop();
   });
+
+  it("a file that fails to send is reported once; the turn still counts as delivered (no resend of the text on restart)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const f = join(data, "大.zip");
+    await writeFile(f, "x");
+    const home = await homeOf(data, (ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "给你" : call("send_file", { path: f })));
+    const mk = () => {
+      const { out, sent } = fakeOut();
+      const ch = createChannel({ home, data, name: "test", ownerId: "u_owner", out: { ...out, sendFile: async () => Promise.reject(new Error("太大")) } });
+      ch.start();
+      return { ch, sent };
+    };
+    const a = mk();
+    await a.ch.receive(dm("发我"));
+    await until(() => a.sent.length === 2);
+    expect(a.sent.map((s) => s.text)).toEqual(["给你", "（文件没发出去：大.zip）"]);
+    await a.ch.stop();
+    const b = mk();
+    await sleep(200);
+    expect(b.sent).toEqual([]);
+    await b.ch.stop();
+    await home.stop();
+  });
 });
