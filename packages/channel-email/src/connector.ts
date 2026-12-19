@@ -8,12 +8,14 @@
  * - 陌生人：不回、不进任何线（回信会把助理变成垃圾邮件反射器，From 是伪造的话还会砸到无辜的人）。
  * - 自动发的信（自动回复、退信、群发）不回，助理发的信也标 Auto-Submitted，免得和别的自动程序互相回。
  * - 收信：记住处理到哪个 UID（存盘），每轮只取比它新的；第一次开不处理邮箱里原有的信。
+ * - 发文件：send_file 附上的文件是回信本身的附件，不是一个文件一封信（见下面 turns 那段）。
  */
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { createChannel, type ChannelMessage, type ChannelOptions, type Target } from "@retinuum/channel";
+import type { Home, TurnDone } from "@retinuum/home";
 import { dkimRetryable, ownerSignature, verifyDkim, type Dkim, type VerifyDkim } from "./auth.ts";
 import type { Mailbox } from "./mailbox.ts";
 import { convOf, mailHash, parseMail, replySubject, splitQuoted, type Mail } from "./parse.ts";
@@ -28,6 +30,7 @@ export interface OutMail {
   inReplyTo?: string;
   references?: string[];
   headers: Record<string, string>;
+  attachments?: { filename: string; content: Buffer }[];
 }
 
 export interface EmailConnectorOptions extends Pick<ChannelOptions, "home" | "data" | "push" | "log"> {
@@ -41,7 +44,7 @@ export interface EmailConnectorOptions extends Pick<ChannelOptions, "home" | "da
   /** 还接谁的信（进各自的访客线，按外部内容）。默认只接主人。 */
   allowFrom?: string[];
   verify?: VerifyDkim;
-  /** 附件最大多少字节，默认 20MB。 */
+  /** 附件最大多少字节（收：每个附件；发：一封信所有附件加起来），默认 20MB。 */
   maxFileBytes?: number;
   /** 回信失败后隔多久重试（毫秒），默认 3000。 */
   retryMs?: number;
@@ -103,6 +106,51 @@ export function createEmailConnector(o: EmailConnectorOptions) {
     writeFileSync(file, JSON.stringify(state));
   };
 
+  /**
+   * 发文件：公共渠道先 reply/toOwner 发文字、再逐个 sendFile，每一步都等它发完。邮件要的是一封带附件的回信，
+   * 所以在 turn-done 交给公共渠道之前先记下这一轮的文件（包一层 home 的 subscribe/recentTurns）：
+   * 发这一轮文字的那封信直接带上它们，之后的 sendFile 只是确认已经带过。没有文字的一轮，第一个 sendFile 把整轮的文件发成一封。
+   * 失败就从正在等的那次调用抛出去，什么都不记成「发过」，重启补发时整封（文字 + 附件）重来一次。
+   */
+  const turns = new Map<string, { to: string; text: string; files: string[]; sent: boolean }>();
+  const toKey = (to: Target | "owner") => (to === "owner" ? "owner" : `${to.conversation}/${to.messageId ?? ""}`);
+  function remember(t: TurnDone) {
+    if (!t.files?.length || turns.has(t.id)) return;
+    // 和公共渠道一样算回到哪：这一轮最后一条本渠道的消息，没有就是推给主人
+    const last = t.msgIds.filter((id) => id.startsWith("email:")).at(-1);
+    const [, conversation, mid] = last?.split(":") ?? [];
+    turns.set(t.id, { to: last ? toKey({ conversation: conversation!, messageId: mid!.replace(/#.*/, "") }) : "owner", text: t.text.trim(), files: [...t.files], sent: false });
+    if (turns.size > 200) turns.delete(turns.keys().next().value!);
+  }
+  const home: Home = {
+    ...o.home,
+    subscribe: (fn) => o.home.subscribe((e) => (e.type === "turn-done" && remember(e.turn), fn(e))),
+    recentTurns: () => {
+      const r = o.home.recentTurns();
+      r.forEach(remember);
+      return r;
+    },
+  };
+  /** 发给 to 的这段文字是哪一轮的（文字对得上），它的文件还没发：带上。主人那边还有提醒、审批，靠文字区分开。 */
+  const turnOf = (to: Target | "owner", text?: string) => [...turns.values()].find((t) => !t.sent && t.to === toKey(to) && (text === undefined || (!!t.text && text.includes(t.text))));
+  /** 读附件：加起来超过上限的不带，信里说一声（主人那边给路径，别人只给文件名）。 */
+  async function attach(files: string[], forOwner: boolean) {
+    const attachments: { filename: string; content: Buffer }[] = [];
+    const left: string[] = [];
+    let total = 0;
+    for (const f of files) {
+      const size = await stat(f).then((s) => s.size, () => -1);
+      if (size < 0 || total + size > maxFile) {
+        left.push(forOwner ? f : basename(f));
+        continue;
+      }
+      total += size;
+      attachments.push({ filename: basename(f), content: await readFile(f) });
+    }
+    const note = left.length ? `\n\n（这些附件太大或找不到，没有附上：${left.join("、")}）` : "";
+    return { attachments, note };
+  }
+
   async function send(m: Omit<OutMail, "from" | "messageId">): Promise<void> {
     const mail: OutMail = { ...m, from, messageId: `<${randomUUID()}@${domain}>` };
     for (let i = 1; ; i++) {
@@ -119,8 +167,27 @@ export function createEmailConnector(o: EmailConnectorOptions) {
     save();
   }
 
+  /** 回信（to 是会话）或给主人的信，turn 有的话带上它的文件。 */
+  async function mail(to: Target | "owner", text: string, turn?: { files: string[]; sent: boolean }) {
+    const files = turn ? await attach(turn.files, to === "owner" || state.convs[to.conversation] === owner) : undefined;
+    const body = text + (files?.note ?? "");
+    const extra = files?.attachments.length ? { attachments: files.attachments } : {};
+    if (to === "owner") await send({ to: owner, subject: subjectOf(body), text: body, headers: { "Auto-Submitted": "auto-generated" }, ...extra });
+    else {
+      const t = to.messageId ? state.mails[`${to.conversation}/${to.messageId}`] : undefined;
+      const addr = t?.to ?? state.convs[to.conversation];
+      if (!addr) throw new Error(`不知道会话 ${to.conversation} 是谁`);
+      if (!t) await send({ to: addr, subject: subjectOf(body), text: body, headers: { "Auto-Submitted": "auto-replied" }, ...extra });
+      else {
+        const references = [...t.references, t.messageId].filter(Boolean).slice(-10);
+        await send({ to: addr, subject: replySubject(t.subject), text: body, inReplyTo: t.messageId || undefined, references, headers: { "Auto-Submitted": "auto-replied" }, ...extra });
+      }
+    }
+    if (turn) turn.sent = true;
+  }
+
   const channel = createChannel({
-    home: o.home,
+    home,
     data: o.data,
     push: o.push,
     log: o.log,
@@ -131,15 +198,21 @@ export function createEmailConnector(o: EmailConnectorOptions) {
       // 一封信写得下，不切成几封
       maxText: 100_000,
       async reply(to, text) {
-        const t = to.messageId ? state.mails[`${to.conversation}/${to.messageId}`] : undefined;
-        const addr = t?.to ?? state.convs[to.conversation];
-        if (!addr) throw new Error(`不知道会话 ${to.conversation} 是谁`);
-        if (!t) return send({ to: addr, subject: subjectOf(text), text, headers: { "Auto-Submitted": "auto-replied" } });
-        const references = [...t.references, t.messageId].filter(Boolean).slice(-10);
-        await send({ to: addr, subject: replySubject(t.subject), text, inReplyTo: t.messageId || undefined, references, headers: { "Auto-Submitted": "auto-replied" } });
+        await mail(to, text, turnOf(to, text));
       },
       async toOwner(text) {
-        await send({ to: owner, subject: subjectOf(text), text, headers: { "Auto-Submitted": "auto-generated" } });
+        await mail("owner", text, turnOf("owner", text));
+      },
+      async sendFile(to, path) {
+        const hit = [...turns.entries()].find(([, t]) => t.to === toKey(to) && t.files.includes(path));
+        // 不认得的文件：单独一封
+        if (!hit) return mail(to, `附件：${basename(path)}`, { files: [path], sent: false });
+        const [id, t] = hit;
+        // 文字那封信没带上（没有文字的一轮，或文字长到切成了几段）：整轮的文件一封信发出去
+        if (!t.sent) await mail(to, `附件：${t.files.map((f) => basename(f)).join("、")}`, t);
+        // 已经发出去了：后面几个 sendFile 只是确认
+        t.files = t.files.filter((f) => f !== path);
+        if (!t.files.length) turns.delete(id);
       },
     },
   });
