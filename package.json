@@ -10,7 +10,8 @@
     "chat": "tsx apps/chat/src/main.ts",
     "gateway": "tsx apps/gateway/src/main.ts",
     "feishu": "tsx apps/feishu/src/main.ts",
-    "dingtalk": "tsx apps/dingtalk/src/main.ts"
+    "dingtalk": "tsx apps/dingtalk/src/main.ts",
+    "wecom": "tsx apps/wecom/src/main.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
