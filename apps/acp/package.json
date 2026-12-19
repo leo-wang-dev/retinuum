@@ -1,0 +1,16 @@
+{
+  "name": "@retinuum/acp",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.15.0",
+    "@modelcontextprotocol/server": "2.6.0",
+    "@retinuum/home": "workspace:*",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.8.0",
+    "@retinuum/core": "workspace:*"
+  }
+}

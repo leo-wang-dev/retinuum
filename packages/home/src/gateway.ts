@@ -15,7 +15,7 @@ import type { Persona } from "@retinuum/persona";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { join, resolve } from "node:path";
 import { gatewayToken } from "./boot.ts";
-import { openClients, type ClientRecord, type ClientRole, type Clients } from "./clients.ts";
+import { openClients, type ClientRecord, type ClientRole, type ClientScope, type Clients } from "./clients.ts";
 import { keepTurn, type AnswerResult, type Approval, type Home, type HomeEvent, type TurnDone } from "./index.ts";
 
 export type ClientMsg =
@@ -29,7 +29,8 @@ export type ClientMsg =
   | { id: number; type: "history"; persona: string; thread: string; before?: number; limit?: number };
 
 export type ServerMsg =
-  | { type: "ready"; protocol: number; role: ClientRole; owner: ThreadKey["trust"]; personas: Persona[]; pending: Approval[]; recent: TurnDone[]; memory: boolean; sandbox: boolean; data?: string }
+  /** client：令牌的名字（网关给 adapter 的 msgId 加的前缀就是它）；scope：adapter 的范围（桥据此知道自己的线前缀）。 */
+  | { type: "ready"; protocol: number; role: ClientRole; client: string; scope?: ClientScope; owner: ThreadKey["trust"]; personas: Persona[]; pending: Approval[]; recent: TurnDone[]; memory: boolean; sandbox: boolean; data?: string }
   | { type: "home"; event: HomeEvent }
   /** 每条回复都带上最新的分身列表：分身随时可能被模型写出来，客户端据此更新。 */
   | { type: "reply"; id: number; ok: true; value?: unknown; personas: Persona[] }
@@ -85,10 +86,10 @@ function failGate() {
   };
 }
 
-/** adapter 收得到的事件：只有自己那几条线的；审批只给一句「在等主人批」，不带参数。 */
+/** adapter 收得到的事件：只有自己那几条线的；审批只给一句「在等主人批」，不带参数（带线：一个桥开着好几条线时知道是哪条）。 */
 function forAdapter(e: HomeEvent, mine: (k: ThreadKey) => boolean): HomeEvent | undefined {
   if (e.type === "turn-done") return mine(e.turn.key) ? e : undefined;
-  if (e.type === "approval") return mine(e.approval.key) ? { type: "notice", text: `这一步在等主人批（#${e.approval.n}）` } : undefined;
+  if (e.type === "approval") return mine(e.approval.key) ? { type: "notice", text: `这一步在等主人批（#${e.approval.n}）`, key: e.approval.key } : undefined;
   if (e.type === "event") return mine(e.key) && !e.event.type.startsWith("approval/") ? e : undefined;
   if (e.type === "delta" || e.type === "resuming") return mine(e.key) ? e : undefined;
   return undefined; // notice：全家的提醒，可能带别处的事
@@ -223,6 +224,8 @@ export async function serveGateway(
           type: "ready",
           protocol: PROTOCOL,
           role: c.role,
+          client: c.name,
+          ...(c.scope ? { scope: c.scope } : {}),
           owner: home.ownerDm("main").trust,
           personas: home.personas(),
           pending: owner ? home.pending() : [],
@@ -390,7 +393,10 @@ export async function connectGatewayWaiting(url: string, token: string, opts: { 
   }
 }
 
-export async function connectGateway(url: string, token: string, opts: { onClose?: (why: string) => void } = {}): Promise<Home> {
+/** 连上网关得到的 Home，另带这把令牌是谁、范围是什么（协议桥用：它不知道自己的线前缀）。 */
+export type GatewayHome = Home & { readonly client: string; readonly scope?: ClientScope };
+
+export async function connectGateway(url: string, token: string, opts: { onClose?: (why: string) => void } = {}): Promise<GatewayHome> {
   const ws = new WebSocket(url);
   const listeners = new Set<(e: HomeEvent) => void>();
   const waiting = new Map<number, { ok(v: unknown): void; fail(e: Error): void }>();
@@ -470,6 +476,8 @@ export async function connectGateway(url: string, token: string, opts: { onClose
     memory: ready.memory,
     sandbox: ready.sandbox,
     dataDir: ready.data,
+    client: ready.client,
+    scope: ready.scope,
     async stop() {
       ws.close();
     },
