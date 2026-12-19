@@ -26,15 +26,17 @@ export function memoryDirectory(opts: { root: string; maxLines?: number }): (key
     const shared = join(opts.root, "shared.md");
     const own = join(opts.root, key.persona, "facts.md");
     const lines = (p: string) => read(p).split("\n").filter((l) => l.trim());
-    // 太长时先保住共享层（主人的姓名、时区这类），截自己那份里较早的
-    const sharedLines = lines(shared);
+    // 太长时先保住共享层（主人的姓名、时区这类），截自己那份里较早的；共享层自己超了也只留最新的 max 行
+    const allShared = lines(shared);
+    const sharedLines = allShared.slice(Math.max(0, allShared.length - max));
     const ownLines = lines(own);
-    const dropped = Math.max(0, ownLines.length - Math.max(0, max - sharedLines.length));
+    const ownDropped = Math.max(0, ownLines.length - (max - sharedLines.length));
+    const dropped = allShared.length - sharedLines.length + ownDropped;
     return [
       `## 记忆\n记忆文件：${shared}（所有分身共享）、${own}（你自己的）。每轮开头读进来（内容就是下面这些），你可以改。`,
-      ...(sharedLines.length + ownLines.length === 0 ? ["（两个文件都还是空的）"] : []),
+      ...(allShared.length + ownLines.length === 0 ? ["（两个文件都还是空的）"] : []),
       ...sharedLines,
-      ...ownLines.slice(dropped),
+      ...ownLines.slice(ownDropped),
       ...(dropped > 0 ? [`（还有 ${dropped} 行没列出，在上面两个文件里）`] : []),
     ].join("\n");
   };

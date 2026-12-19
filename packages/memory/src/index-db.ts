@@ -44,11 +44,18 @@ function doc(e: HarnessEvent): { who: string; text: string } | undefined {
  */
 export function openMemoryIndex(path: string): MemoryIndex {
   const db = new DatabaseSync(path);
-  db.exec(`
-    create table if not exists docs (
+  // 同一条事件认 (分身, 线, 编号, 时间)：一条线换了新日志文件，编号从 1 重来，时间不会和旧日志的撞
+  const table = `create table if not exists docs (
       id integer primary key, persona text not null, thread text not null, trust_kind text not null, trust_id text not null,
       seq integer not null, ts text not null, who text not null, text text not null, external integer not null,
-      unique (persona, thread, seq));
+      unique (persona, thread, seq, ts))`;
+  const old = db.prepare("select sql from sqlite_master where name = 'docs'").get() as { sql: string } | undefined;
+  if (old && /unique \(persona, thread, seq\)/.test(old.sql)) {
+    // 旧索引（只认编号）：原样搬到新表，行号不变，全文索引照旧对得上
+    db.exec(`begin; drop trigger if exists docs_ai; alter table docs rename to docs_v1; ${table}; insert into docs select * from docs_v1; drop table docs_v1; commit;`);
+  }
+  db.exec(`
+    ${table};
     create virtual table if not exists docs_fts using fts5(text, content='docs', content_rowid='id', tokenize='trigram');
     create trigger if not exists docs_ai after insert on docs begin insert into docs_fts(rowid, text) values (new.id, new.text); end;
   `);
@@ -71,15 +78,16 @@ export function openMemoryIndex(path: string): MemoryIndex {
       }
     },
     search({ query, viewer, limit = 20 }) {
-      const terms = query.split(/\s+/).filter(Boolean);
+      // 控制字符（NUL 会让全文检索报错）当空白；FTS5 的运算符在下面整词加引号后只是普通字符
+      const terms = query.replace(/[\u0000-\u001f\u007f]/g, " ").split(/\s+/).filter(Boolean);
       if (terms.length === 0) return [];
       const where: string[] = ["d.persona = ?"];
       const args: (string | number)[] = [viewer.persona];
-      // 信任域（设计文档 5.1）：主人私聊能搜同一分身的主人线和群；群、访客、分身间对话只能搜自己这条线
+      // 信任域（设计文档 5.1）：主人私聊能搜同一分身的主人线和群；群、访客、分身间对话只能搜自己这条线（线名和信任域都要对上，线名撞了也不串）
       if (viewer.trust.kind === "owner") where.push("d.trust_kind in ('owner', 'group')");
       else {
-        where.push("d.thread = ?");
-        args.push(viewer.thread);
+        where.push("d.thread = ? and d.trust_kind = ? and d.trust_id = ?");
+        args.push(viewer.thread, viewer.trust.kind, viewer.trust.id);
       }
       const long = terms.filter((t) => [...t].length >= 3);
       for (const t of terms.filter((t) => [...t].length < 3)) {

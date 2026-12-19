@@ -84,4 +84,62 @@ describe("memory index", () => {
     const fromGroup = await tool.execute({ query: "护照" }, { ...ctx, key: group });
     expect(fromGroup.content.map((c) => (c.type === "text" ? c.text : "")).join("")).toContain("没有找到");
   });
+
+  it("a non-owner thread sees only its own thread AND trust domain: a visitor thread named like a group doesn't see the group", async () => {
+    const d = await dir();
+    const g: ThreadKey = { persona: "main", thread: "x", trust: { kind: "group", id: "family" } };
+    const v: ThreadKey = { persona: "main", thread: "x", trust: { kind: "visitor", id: "stranger" } };
+    const lg = await openJsonlEventLog(join(d, "g.jsonl"), g);
+    await lg.append({ type: "inbox/received", source: "owner", text: "群里说的家庭住址", external: false, mode: "steer" }, { turn: 1 });
+    const index = openMemoryIndex(join(d, "i.db"));
+    index.sync(await lg.readAll());
+    expect(index.search({ query: "家庭住址", viewer: g })).toHaveLength(1);
+    expect(index.search({ query: "家庭住址", viewer: v })).toEqual([]);
+    expect(index.search({ query: "家庭住址", viewer: { ...g, trust: { kind: "group", id: "other" } } })).toEqual([]);
+  });
+
+  it("queries with NUL or FTS5 operators don't throw", async () => {
+    const { index } = await seeded();
+    for (const q of ["护照\0号", "\0", "护照 \" OR *", "NEAR(护照 号)", "护照^ -E123 :x", "周\0岚"]) expect(() => index.search({ query: q, viewer: dm })).not.toThrow();
+    expect(index.search({ query: "E12345678\0", viewer: dm })).toHaveLength(1); // NUL 当空白
+  });
+
+  it("a thread whose log restarts numbering (new log file) still gets its new entries indexed", async () => {
+    const d = await dir();
+    const old = await openJsonlEventLog(join(d, "old.jsonl"), dm);
+    await old.append({ type: "inbox/received", source: "owner", text: "旧日志里的第一句话", external: false, mode: "steer" }, { turn: 1 });
+    const index = openMemoryIndex(join(d, "i.db"));
+    index.sync(await old.readAll());
+    await new Promise((r) => setTimeout(r, 5));
+    const fresh = await openJsonlEventLog(join(d, "new.jsonl"), dm);
+    await fresh.append({ type: "inbox/received", source: "owner", text: "新日志里的第一句话", external: false, mode: "steer" }, { turn: 1 });
+    index.sync(await fresh.readAll());
+    index.sync(await fresh.readAll()); // 重复同步仍然只收一次
+    expect(index.search({ query: "第一句话", viewer: dm }).map((h) => h.text)).toEqual(["新日志里的第一句话", "旧日志里的第一句话"]);
+  });
+
+  it("an index built with the old (persona, thread, seq) key is migrated and keeps its entries", async () => {
+    const d = await dir();
+    const path = join(d, "i.db");
+    const { DatabaseSync } = await import("node:sqlite");
+    const raw = new DatabaseSync(path);
+    raw.exec(`
+      create table docs (
+        id integer primary key, persona text not null, thread text not null, trust_kind text not null, trust_id text not null,
+        seq integer not null, ts text not null, who text not null, text text not null, external integer not null,
+        unique (persona, thread, seq));
+      create virtual table docs_fts using fts5(text, content='docs', content_rowid='id', tokenize='trigram');
+      create trigger docs_ai after insert on docs begin insert into docs_fts(rowid, text) values (new.id, new.text); end;
+      insert into docs (persona, thread, trust_kind, trust_id, seq, ts, who, text, external) values ('main', 'owner-dm', 'owner', 'leo', 1, '2026-12-01T00:00:00.000Z', 'owner', '迁移前就有的一句话', 0);
+    `);
+    raw.close();
+    const index = openMemoryIndex(path);
+    expect(index.search({ query: "迁移前就有", viewer: dm })).toHaveLength(1);
+    const log = await openJsonlEventLog(join(d, "new.jsonl"), dm);
+    await log.append({ type: "inbox/received", source: "owner", text: "迁移后新日志的一句话", external: false, mode: "steer" }, { turn: 1 });
+    index.sync(await log.readAll());
+    expect(index.search({ query: "一句话", viewer: dm })).toHaveLength(2);
+    index.close();
+    expect(openMemoryIndex(path).search({ query: "一句话", viewer: dm })).toHaveLength(2); // 再开一次不重复迁移
+  });
 });

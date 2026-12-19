@@ -65,7 +65,10 @@ describe("skillsDirectory", () => {
     const out = skillsDirectory({ root })(dm("main"));
     expect(out).toContain("- good：好的技能时用");
     expect(out).not.toContain("## 系统");
-    expect(out).not.toContain("fifo");
+    // 坏了的说出来（事实），不悄悄跳过：分身改坏了自己的技能，下一轮就看得到
+    expect(out).toMatch(/- dir-not-file：SKILL\.md 坏了：不是普通文件/);
+    expect(out).toMatch(/- fifo：SKILL\.md 坏了：不是普通文件/);
+    expect(out).toMatch(/- locked：SKILL\.md 坏了：读不了/);
     // skills 本身是个文件
     const r2 = await mkdtemp(join(tmpdir(), "rt-skills-"));
     await mkdir(join(r2, "main"), { recursive: true });
@@ -80,5 +83,18 @@ describe("skillsDirectory", () => {
     const out = skillsDirectory({ root })(dm("main"));
     expect(out).toContain("- big：大文件时用");
     expect(out).toContain("- win：Windows 写的");
+  });
+
+  it("a SKILL.md whose frontmatter is broken or that is empty is listed as broken, not skipped", async () => {
+    const root = await mkdtemp(join(tmpdir(), "rt-skills-"));
+    await skill(root, "main", "ledger", "---\nname: ledger\ndescription: 记账时用\n步骤……"); // frontmatter 没收尾
+    await skill(root, "main", "nodesc", "---\nname: nodesc\n---\n"); // 有 frontmatter，什么描述都没有
+    await skill(root, "main", "empty", "");
+    await skill(root, "main", "ok", "---\ndescription: 好的\n---\n");
+    const out = skillsDirectory({ root })(dm("main"));
+    expect(out).toContain("- ledger：SKILL.md 坏了：开头的 --- 没有配对的 ---");
+    expect(out).toContain("- nodesc：SKILL.md 坏了：没有描述");
+    expect(out).toContain("- empty：SKILL.md 坏了：是空的");
+    expect(out).toContain("- ok：好的");
   });
 });

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { openJsonlEventLog, readJsonFile, writeJsonFile, type HarnessEvent, type InboxSource, type LlmClient, type LlmDelta, type StopReason, type ThreadKey } from "@retinuum/core";
 import { createThread, planResume, type SendOptions, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
 import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
-import { createHousehold, createPersona, householdFacts, sendTool, skillsDirectory, type Persona } from "@retinuum/persona";
+import { createHousehold, createPersona, guardSkills, householdFacts, sendTool, skillsDirectory, type Persona } from "@retinuum/persona";
 import { createSandbox, type VaultEntry } from "@retinuum/sandbox";
 import { createScheduler, routineTool } from "@retinuum/schedule";
 import { basicTools, SENT_FILE_PREFIX } from "@retinuum/tools-basic";
@@ -233,7 +233,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       index.sync(await log.readAll()); // 补上索引里还没有的（插入已有的会跳过）
       // 每个分身一个定时器（它的群聊、私聊共用一份 jobs.json；一条线一个会重复触发）
       const scheduler = await schedulerOf(key.persona, dir);
-      const base = [...basicTools({ wrap: box?.wrap, confine: box?.confine }), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home)];
+      const base = [...guardSkills(basicTools({ wrap: box?.wrap, confine: box?.confine }), personasRoot), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home)];
       const tools = o.tools ? o.tools(base) : base;
       if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? false).kind !== "clean") emit({ type: "resuming", key });
       const t = await createThread({
@@ -247,7 +247,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
         budget: { dailyUsd: o.dailyUsd ?? 5, timezone: tz, spentToday: () => home.spentToday() },
         ...(o.inbox ? { inbox: { ...o.inbox, maxWaitMs: 2_000, maxPerTurn: 20 } } : {}),
       });
-      memories.push(attachMemory(t, key, { index, mem, onError: (err) => notice(`记忆出错：${String(err).slice(0, 200)}`) }));
+      memories.push(attachMemory(t, key, { log, index, mem, onError: (err) => notice(`记忆出错：${String(err).slice(0, 200)}`) }));
       t.subscribe((e) => {
         if (e.type === "delta") emit({ type: "delta", key, delta: e.delta });
         else if (e.type === "logged") {

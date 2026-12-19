@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadKey } from "@retinuum/core";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { memoryDirectory } from "../src/index.ts";
 
 const dm: ThreadKey = { persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "leo" } };
@@ -46,5 +46,30 @@ describe("memoryDirectory", () => {
     expect(d).toContain("2026-12-01 起不喝咖啡");
     expect(d).not.toContain("老婆对花生过敏");
     expect(d).toMatch(/还有 1 行没列出/);
+  });
+
+  it("the shared file is capped too: a huge shared.md keeps its newest maxLines lines and says how many were left out", async () => {
+    const root = await seeded();
+    await writeFile(join(root, "shared.md"), Array.from({ length: 5 }, (_, i) => `共享第 ${i + 1} 行`).join("\n"));
+    const d = memoryDirectory({ root, maxLines: 3 })(dm);
+    expect(d).toContain("共享第 3 行");
+    expect(d).toContain("共享第 5 行");
+    expect(d).not.toContain("共享第 2 行");
+    expect(d).not.toContain("老婆对花生过敏");
+    expect(d).toMatch(/还有 4 行没列出/); // 共享 2 行 + 自己的 2 行
+  });
+
+  it("shows the files as written, no relative dates: the text is the same tomorrow (prompt cache stays valid)", async () => {
+    const root = await seeded();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-02T08:00:00Z"));
+      const today = memoryDirectory({ root })(dm);
+      vi.setSystemTime(new Date("2027-03-01T08:00:00Z"));
+      expect(memoryDirectory({ root })(dm)).toBe(today);
+      expect(today).not.toMatch(/天前/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
