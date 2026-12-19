@@ -5,9 +5,12 @@
  *   只放行钉钉的域名和那个桶（不放宽到整个 region），重定向每一跳都查，有大小上限和超时。
  * - 补了 YOS 没做的：令牌被拒（401）刷新一次再试；只有钉钉明确拒绝（DingTalkError）时调用方才换路重发，网络错误不重发；
  *   单聊 batchSend 返回 200 但把人列进 invalidStaffIdList / flowControlledStaffIdList 也算拒绝。
+ * - 发文件（YOS sendMedia）：oapi media/upload 换 media_id，再用机器人 OpenAPI 发 sampleImageMsg / sampleFile。
+ *   sessionWebhook 带不了文件。上传每类最多 20MB，超了先拒、不上传。
  */
 import { createWriteStream } from "node:fs";
-import { rm } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
+import { basename, extname } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -20,6 +23,8 @@ export interface DingTalkApi {
   sendToGroup(openConversationId: string, text: string, atUserIds?: string[]): Promise<void>;
   /** 机器人单聊发给某人（userid / staffId）。 */
   sendToUser(userId: string, text: string): Promise<void>;
+  /** 机器人把文件发到群或某人：图片按图片发（聊天里直接看），其余按文件发。 */
+  sendFile(to: { group: string } | { user: string }, path: string): Promise<void>;
   /** 下载消息里的附件，最多 maxBytes（默认 20MB）。 */
   download(downloadCode: string, dest: string, maxBytes?: number): Promise<void>;
 }
@@ -78,7 +83,26 @@ export function createDingTalkApi(o: { clientId: string; clientSecret: string; r
     return j;
   }
 
-  const robotSend = (path: string, target: object, text: string, extra: object = {}) => call(path, { robotCode: o.robotCode, ...target, msgKey: "sampleMarkdown", msgParam: JSON.stringify({ ...markdown(text), ...extra }) });
+  const robotSend = (path: string, target: object, text: string, extra: object = {}) => robot(path, target, "sampleMarkdown", { ...markdown(text), ...extra });
+  const robot = (path: string, target: object, msgKey: string, msgParam: object) => call(path, { robotCode: o.robotCode, ...target, msgKey, msgParam: JSON.stringify(msgParam) });
+  const toUser = async (userId: string, msgKey: string, msgParam: object) => {
+    const j = await robot("/v1.0/robot/oToMessages/batchSend", { userIds: [userId] }, msgKey, msgParam);
+    for (const k of ["invalidStaffIdList", "flowControlledStaffIdList"] as const)
+      if (Array.isArray(j[k]) && j[k].includes(userId)) throw new DingTalkError(`钉钉单聊没发出去：${userId} 在 ${k} 里`, k);
+  };
+
+  /** oapi 老接口：令牌放 query，结果是 errcode。令牌失效（40014/42001/88）刷新一次。 */
+  async function upload(type: "image" | "file", name: string, data: Blob, retried = false): Promise<string> {
+    const form = new FormData();
+    form.append("media", data, name);
+    const url = `https://oapi.dingtalk.com/media/upload?access_token=${encodeURIComponent(await accessToken(retried))}&type=${type}`;
+    const r = await f(url, { method: "POST", body: form, signal: AbortSignal.timeout(120_000) });
+    const j = (await r.json().catch(() => undefined)) as { errcode?: number; errmsg?: string; media_id?: string } | undefined;
+    if (!j || typeof j.errcode !== "number") throw new Error(`钉钉上传 ${name}：HTTP ${r.status}，结果读不出来`);
+    if ([40014, 42001, 88].includes(j.errcode) && !retried) return upload(type, name, data, true);
+    if (j.errcode !== 0 || !j.media_id) throw new DingTalkError(`钉钉上传 ${name} 被拒：${j.errcode} ${j.errmsg ?? ""}`, String(j.errcode));
+    return j.media_id;
+  }
 
   async function fetchGuarded(url: string): Promise<Response> {
     for (let hop = 0; hop < 4; hop++) {
@@ -113,9 +137,17 @@ export function createDingTalkApi(o: { clientId: string; clientSecret: string; r
       await robotSend("/v1.0/robot/groupMessages/send", { openConversationId }, text, atUserIds.length ? { at: { atUserIds } } : {});
     },
     async sendToUser(userId, text) {
-      const j = await robotSend("/v1.0/robot/oToMessages/batchSend", { userIds: [userId] }, text);
-      for (const k of ["invalidStaffIdList", "flowControlledStaffIdList"] as const)
-        if (Array.isArray(j[k]) && j[k].includes(userId)) throw new DingTalkError(`钉钉单聊没发出去：${userId} 在 ${k} 里`, k);
+      await toUser(userId, "sampleMarkdown", markdown(text));
+    },
+    async sendFile(to, path) {
+      const name = basename(path);
+      const ext = extname(name).slice(1).toLowerCase();
+      if ((await stat(path)).size > 20 * 1024 * 1024) throw new Error(`${name} 超过 20MB，钉钉发不了`);
+      const isImage = ["png", "jpg", "jpeg", "gif", "bmp"].includes(ext);
+      const mediaId = await upload(isImage ? "image" : "file", name, new Blob([await readFile(path)]));
+      const [msgKey, msgParam] = isImage ? ["sampleImageMsg", { photoURL: mediaId }] : ["sampleFile", { mediaId, fileName: name, fileType: ext || "file" }];
+      if ("group" in to) await robot("/v1.0/robot/groupMessages/send", { openConversationId: to.group }, msgKey, msgParam);
+      else await toUser(to.user, msgKey, msgParam);
     },
     async download(downloadCode, dest, maxBytes = 20 * 1024 * 1024) {
       const { downloadUrl } = (await call("/v1.0/robot/messageFiles/download", { downloadCode, robotCode: o.robotCode })) as { downloadUrl?: string };
