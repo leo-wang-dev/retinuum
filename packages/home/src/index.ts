@@ -7,7 +7,7 @@ import { linkSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSyn
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { openJsonlEventLog, readJsonFile, writeJsonFile, type ApprovalChoice, type EventLog, type HarnessEvent, type InboxSource, type LlmClient, type LlmDelta, type StopReason, type ThreadKey } from "@retinuum/core";
-import { createThread, matches, planResume, spentToday, type SendOptions, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
+import { createThread, isIdempotent, matches, planResume, spentToday, type SendOptions, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
 import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
 import { createHousehold, createPersona, guardPersonaConfig, guardSkills, householdFacts, readPersonaConfig, sendTool, skillsDirectory, writePersonaConfig, type Persona, type PersonaConfig } from "@retinuum/persona";
 import { createSandbox, type VaultEntry } from "@retinuum/sandbox";
@@ -305,7 +305,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       const conf = () => readPersonaConfig(personasRoot, key.persona);
       const allowed = conf().tools;
       const tools = (o.tools ? o.tools(base) : base).filter((t) => !allowed || matches(allowed, t.tool.name));
-      if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? false).kind !== "clean") emit({ type: "resuming", key });
+      if (planResume(await log.readAll(), (n, args) => isIdempotent(tools.find((t) => t.tool.name === n), args)).kind !== "clean") emit({ type: "resuming", key });
       const t = await createThread({
         log,
         llm: o.llm,

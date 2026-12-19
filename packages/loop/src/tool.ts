@@ -16,13 +16,16 @@ export interface ToolContext {
 }
 
 /** external：这次的输出含外部内容（工具已自行包好标记），会让上下文沾染。 */
+/** 这次调用能不能安全重跑（idempotent 可以是按参数定的函数）。 */
+export const isIdempotent = (def: ToolDefinition | undefined, args: unknown): boolean => (typeof def?.idempotent === "function" ? def.idempotent(args) : (def?.idempotent ?? false));
+
 export type ToolOutput = { content: (TextContent | ImageContent)[]; isError?: boolean; external?: boolean };
 
 export interface ToolDefinition<A = any> {
   /** 给模型看的：name、description、parameters（JSON Schema）。 */
   tool: Tool;
-  /** 能否安全重跑：续跑时遇到"开始了但没结果"的调用，幂等的重跑，不幂等的判为中断。 */
-  idempotent: boolean;
+  /** 能否安全重跑：续跑时遇到"开始了但没结果"的调用，幂等的重跑，不幂等的判为中断。函数形式按参数定（GET 幂等、POST 不是）。 */
+  idempotent: boolean | ((args: A) => boolean);
   /** 对外动作或会留下后续指令（发消息、联网执行命令、建定时任务）：本轮沾了外部内容后一律先问主人。
    *  函数形式按这次的参数定（只看参数，不能有副作用）：比如带了密钥仓库引用、不是 GET 的请求才算。 */
   outbound?: boolean | ((args: A) => boolean);

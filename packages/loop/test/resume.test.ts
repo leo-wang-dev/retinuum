@@ -4,7 +4,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { obj, str } from "@earendil-works/pi-schema";
 import { groupAlive, type HarnessEvent } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
-import { INTERRUPTED_TEXT, KILLED_NOTE, createThread, lastTurn, planResume, type ToolDefinition } from "../src/index.ts";
+import { INTERRUPTED_TEXT, KILLED_NOTE, createThread, isIdempotent, lastTurn, planResume, type ToolDefinition } from "../src/index.ts";
 import { harness, tempLogPath } from "./helpers.ts";
 
 /** 计数工具：记录真正执行了几次。 */
@@ -179,6 +179,19 @@ describe("planResume", () => {
     const events = (await readFile(path, "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l) as HarnessEvent);
     expect(planResume(events, () => false)).toEqual({ kind: "tools", turn: 1, step: 1, rerun: [], interrupted: ["c1"], notStarted: [] });
     expect(planResume(events, () => true)).toEqual({ kind: "tools", turn: 1, step: 1, rerun: ["c1"], interrupted: [], notStarted: [] });
+  });
+
+  it("idempotency can depend on the call's arguments (a GET reruns, a POST does not)", async () => {
+    const path = await fullTurn("write", false);
+    await cutAfter(path, (e) => e.type === "tool/started");
+    const events = (await readFile(path, "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l) as HarnessEvent);
+    const seen: unknown[] = [];
+    planResume(events, (_n, args) => (seen.push(args), false));
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toEqual(expect.objectContaining({}));
+    expect(isIdempotent({ idempotent: (a: { method?: string }) => a.method !== "POST" } as never, { method: "POST" })).toBe(false);
+    expect(isIdempotent({ idempotent: (a: { method?: string }) => a.method !== "POST" } as never, {})).toBe(true);
+    expect(isIdempotent(undefined, {})).toBe(false);
   });
 
   it("handles very long logs without blowing the stack", () => {

@@ -17,7 +17,7 @@ import { contextTokens } from "./tokens.ts";
 import { defaultLimits, repeatCount, spentToday, type BudgetSource, type Limits } from "./gates.ts";
 import { projectContext } from "./project.ts";
 import { INTERRUPTED_TEXT, KILLED_NOTE, lastTurn, planResume, type ResumePlan } from "./resume.ts";
-import type { ToolDefinition, ToolOutput } from "./tool.ts";
+import { isIdempotent, type ToolDefinition, type ToolOutput } from "./tool.ts";
 import { approvalKey, decide, wrapExternal, type Profile } from "./policy.ts";
 
 export interface ThreadConfig {
@@ -547,7 +547,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     if (e.type === "inbox/queued" && !handled.has(e.seq))
       pending.push({ text: e.text, source: e.source, mode: e.mode, external: e.external, queuedSeq: e.seq });
 
-  const plan = planResume(startEvents, (name) => toolMap.get(name)?.idempotent ?? false);
+  const plan = planResume(startEvents, (name, args) => isIdempotent(toolMap.get(name), args));
   if (plan.kind !== "clean") running = drain(plan);
   else if (pending.length > 0) running = drain();
 

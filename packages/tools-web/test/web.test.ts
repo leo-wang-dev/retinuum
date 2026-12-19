@@ -11,10 +11,23 @@ const text = (o: { content: { type: string; text?: string }[] }) => o.content.ma
 let server: Server;
 let base = "";
 let port = 0;
-const seen: { url?: string; host?: string }[] = []; // 本地服务器收到的请求
+const seen: { url?: string; host?: string; method?: string; auth?: string; body?: string }[] = []; // 本地服务器收到的请求
 beforeAll(async () => {
-  server = createServer((req, res) => {
-    seen.push({ url: req.url, host: req.headers.host });
+  server = createServer(async (req, res) => {
+    let body = "";
+    for await (const c of req) body += c;
+    seen.push({ url: req.url, host: req.headers.host, method: req.method, auth: req.headers.authorization, body });
+    if (req.url === "/api") {
+      res.setHeader("content-type", "application/json");
+      return res.end(JSON.stringify({ method: req.method, auth: req.headers.authorization ?? null, body }));
+    }
+    if (req.url?.startsWith("/hop")) {
+      // /hop?to=<地址>&code=307
+      const u = new URL(req.url, "http://x");
+      res.statusCode = Number(u.searchParams.get("code"));
+      res.setHeader("location", u.searchParams.get("to")!);
+      return res.end();
+    }
     if (req.url === "/article") {
       res.setHeader("content-type", "text/html; charset=utf-8");
       res.end(`<html><head><title>测试文章</title><script>var secret = 1;</script></head><body>
@@ -49,9 +62,41 @@ afterAll(() => server.close());
 describe("web_fetch", () => {
   const open = webFetchTool({ allowHosts: ["127.0.0.1"] });
 
-  it("is marked external and idempotent", () => {
+  it("is marked external; a GET is idempotent and not outbound, a request with a body or another method is the opposite", () => {
     expect(open.external).toBe(true);
-    expect(open.idempotent).toBe(true);
+    const idem = open.idempotent as (a: object) => boolean;
+    const out = open.outbound as (a: object) => boolean;
+    expect([idem({ url: "x" }), out({ url: "x" })]).toEqual([true, false]);
+    expect([idem({ url: "x", body: "{}" }), out({ url: "x", body: "{}" })]).toEqual([false, true]);
+    expect([idem({ url: "x", method: "DELETE" }), out({ url: "x", method: "DELETE" })]).toEqual([false, true]);
+  });
+
+  it("calls an API: method, headers and body go out as given (body alone means POST)", async () => {
+    const r = JSON.parse(/\{.*\}/s.exec(text(await open.execute({ url: `${base}/api`, headers: { authorization: "Bearer t1" }, body: '{"a":1}' }, ctx)))![0]);
+    expect(r).toEqual({ method: "POST", auth: "Bearer t1", body: '{"a":1}' });
+    const d = JSON.parse(/\{.*\}/s.exec(text(await open.execute({ url: `${base}/api`, method: "DELETE" }, ctx)))![0]);
+    expect(d).toMatchObject({ method: "DELETE", auth: null });
+  });
+
+  it("a redirect to another site drops the headers and body (they may carry secrets); same site 307 keeps them", async () => {
+    const other = createServer(async (req, res) => {
+      let body = "";
+      for await (const c of req) body += c;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ method: req.method, auth: req.headers.authorization ?? null, body }));
+    });
+    await new Promise<void>((r) => other.listen(0, "127.0.0.1", r));
+    const otherBase = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
+    try {
+      const away = JSON.parse(/\{.*\}/s.exec(text(await open.execute({ url: `${base}/hop?code=307&to=${encodeURIComponent(`${otherBase}/x`)}`, headers: { authorization: "Bearer secret" }, body: "secret-body" }, ctx)))![0]);
+      expect(away).toEqual({ method: "GET", auth: null, body: "" });
+      const same = JSON.parse(/\{.*\}/s.exec(text(await open.execute({ url: `${base}/hop?code=307&to=/api`, headers: { authorization: "Bearer t2" }, body: "b" }, ctx)))![0]);
+      expect(same).toEqual({ method: "POST", auth: "Bearer t2", body: "b" });
+      const see = JSON.parse(/\{.*\}/s.exec(text(await open.execute({ url: `${base}/hop?code=303&to=/api`, headers: { authorization: "Bearer t3" }, body: "b" }, ctx)))![0]);
+      expect(see).toEqual({ method: "GET", auth: "Bearer t3", body: "" });
+    } finally {
+      other.close();
+    }
   });
 
   it("turns an article into markdown without scripts or chrome", async () => {
@@ -108,7 +153,7 @@ describe("web_fetch", () => {
     expect(seen).toEqual([]);
     const allowed = await webFetchTool({ lookup: local, allowHosts: ["rebind.test"] }).execute({ url: `http://rebind.test:${port}/json` }, ctx);
     expect(text(allowed)).toContain('"ok":true');
-    expect(seen).toEqual([{ url: "/json", host: `rebind.test:${port}` }]);
+    expect(seen).toMatchObject([{ url: "/json", host: `rebind.test:${port}` }]);
   });
 
   it("recognizes private addresses", () => {
