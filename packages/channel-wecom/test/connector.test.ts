@@ -416,9 +416,9 @@ describe("wecom connector", () => {
       const logs: string[] = [];
       const b = await boot(sender([f], "好"), { data, log: (s) => logs.push(s) });
       await b.wc.onFrame(msg({ from: OWNER, text: "发我" }));
-      await until(() => pushes(b.reqs).length === 1 || logs.some((l) => l.includes("发送出错")));
+      await until(() => pushes(b.reqs).length === 1 || logs.some((l) => l.includes("文件没发出去")));
       await b.done();
-      return { up: uploads(b.reqs), err: logs.find((l) => l.includes("发送出错")) };
+      return { up: uploads(b.reqs), err: logs.find((l) => l.includes("文件没发出去")) };
     };
     const bigImg = await run("大图.jpg", 10 * 1024 * 1024 + 1);
     expect(bigImg.up[0]!.body).toMatchObject({ type: "file", total_chunks: 21 });
@@ -441,16 +441,17 @@ describe("wecom connector", () => {
     await until(() => uploads(rejected.reqs).some((r) => r.cmd === "aibot_upload_media_chunk"));
     await sleep(200);
     expect(uploads(rejected.reqs).map((r) => r.cmd)).toEqual(["aibot_upload_media_init", "aibot_upload_media_chunk"]);
-    expect(pushes(rejected.reqs)).toHaveLength(0);
+    // 文件一个也没发出去；对方只收到公共层的一句「文件没发出去」
+    expect(pushes(rejected.reqs).filter((p) => p.body.msgtype === "file")).toHaveLength(0);
     await rejected.done();
     const data2 = await mkdtemp(join(tmpdir(), "rt-wecom-"));
     const g = join(data2, "a.pdf");
     await writeFile(g, "pdf-bytes");
     const timingOut = await boot(sender([g], "好"), { data: data2, fail: (r) => (r.cmd === "aibot_send_msg" ? new Error("10 秒没回执") : undefined) });
     await timingOut.wc.onFrame(msg({ from: OWNER, text: "发我" }));
-    await until(() => pushes(timingOut.reqs).length === 1);
+    await until(() => pushes(timingOut.reqs).some((p) => p.body.msgtype === "file"));
     await sleep(200);
-    expect(pushes(timingOut.reqs)).toHaveLength(1);
+    expect(pushes(timingOut.reqs).filter((p) => p.body.msgtype === "file")).toHaveLength(1);
     expect(uploads(timingOut.reqs).filter((r) => r.cmd === "aibot_upload_media_init")).toHaveLength(1);
     await timingOut.done();
   });
