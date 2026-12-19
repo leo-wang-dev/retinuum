@@ -28,7 +28,8 @@ export interface ThreadConfig {
   systemPrompt: string | (() => string);
   cwd: string;
   limits?: Partial<Omit<Limits, "compaction">> & { compaction?: Partial<CompactionLimits> };
-  budget?: BudgetSource;
+  /** 几份预算（比如一家子合起来的、这个分身自己的）：哪份先用完都停。 */
+  budget?: BudgetSource | BudgetSource[];
   inbox?: Partial<InboxLimits>;
   /** 主人的时区：收到的消息按它标时间。不填用本机时区。 */
   timezone?: string;
@@ -303,10 +304,11 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   }
 
   const overBudget = async () => {
-    const b = cfg.budget;
-    if (!b) return false;
-    const spent = b.spentToday ? await b.spentToday() : spentToday(await log.readAll(), b.timezone, new Date());
-    return spent >= b.dailyUsd;
+    for (const b of [cfg.budget ?? []].flat()) {
+      const spent = b.spentToday ? await b.spentToday() : spentToday(await log.readAll(), b.timezone, new Date());
+      if (spent >= b.dailyUsd) return true;
+    }
+    return false;
   };
 
   async function end(stop: StopReason, error?: string): Promise<StopReason> {
