@@ -3,7 +3,8 @@
  * 做法跟 YOS 飞书连接器一样，补了它没做的：令牌提前失效时刷新一次再试。
  */
 import { createWriteStream } from "node:fs";
-import { rm } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
+import { basename, extname } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { FeishuMessage } from "./parse.ts";
@@ -27,6 +28,8 @@ export interface FeishuApi {
   userName(openId: string): Promise<string | undefined>;
   /** 下载消息里的附件（messages/resources），最多 maxBytes（默认 30MB）。 */
   download(messageId: string, key: string, type: "image" | "file", dest: string, maxBytes?: number): Promise<void>;
+  /** 上传一个本地文件并发出去（图片按图片发，其余按文件发）。to 同 reply；openId 时发私聊。 */
+  sendFile(to: { messageId?: string; chatId: string } | { openId: string }, path: string): Promise<void>;
   /** 给一条消息点个表情（「在处理」的提示）。 */
   react(messageId: string, emoji: string): Promise<void>;
 }
@@ -149,6 +152,44 @@ export function createFeishuApi(o: { appId: string; appSecret: string; domain?: 
         if (created) await rm(dest, { force: true });
         throw err;
       }
+    },
+    async sendFile(to, path) {
+      const name = basename(path);
+      const ext = extname(name).slice(1).toLowerCase();
+      // 图片走 images 接口（最大 10MB），能在聊天里直接看；其余走 files（最大 30MB）
+      const isImage = ["png", "jpg", "jpeg", "gif", "webp", "bmp"].includes(ext) && (await stat(path)).size <= 10 * 1024 * 1024;
+      const form = new FormData();
+      const blob = new Blob([await readFile(path)]);
+      if (isImage) {
+        form.append("image_type", "message");
+        form.append("image", blob, name);
+      } else {
+        const type = ({ pdf: "pdf", doc: "doc", docx: "doc", xls: "xls", xlsx: "xls", ppt: "ppt", pptx: "ppt", mp4: "mp4", opus: "opus" } as Record<string, string>)[ext] ?? "stream";
+        form.append("file_type", type);
+        form.append("file_name", name);
+        form.append("file", blob, name);
+      }
+      const up = async (fresh: boolean) => {
+        const r = await f(`${base}/im/v1/${isImage ? "images" : "files"}`, { method: "POST", headers: { authorization: `Bearer ${await tenantToken(fresh)}` }, body: form, signal: AbortSignal.timeout(120_000) });
+        return (await r.json().catch(() => undefined)) as { code: number; msg?: string; data?: { image_key?: string; file_key?: string } } | undefined;
+      };
+      let j = await up(false);
+      if (j && TOKEN_INVALID.has(j.code)) j = await up(true);
+      if (!j || j.code !== 0) throw new Error(`飞书上传 ${name} 失败：${j?.code ?? "结果读不出来"} ${j?.msg ?? ""}`);
+      const body = isImage ? { msg_type: "image", content: JSON.stringify({ image_key: j.data?.image_key }) } : { msg_type: "file", content: JSON.stringify({ file_key: j.data?.file_key }) };
+      if ("openId" in to) {
+        await call("POST", "/im/v1/messages?receive_id_type=open_id", { receive_id: to.openId, ...body });
+        return;
+      }
+      if (to.messageId) {
+        try {
+          await call("POST", `/im/v1/messages/${encodeURIComponent(to.messageId)}/reply`, body);
+          return;
+        } catch (err) {
+          if (!(err instanceof FeishuError)) throw err;
+        }
+      }
+      await call("POST", "/im/v1/messages?receive_id_type=chat_id", { receive_id: to.chatId, ...body });
     },
     async react(messageId, emoji) {
       await call("POST", `/im/v1/messages/${encodeURIComponent(messageId)}/reactions`, { reaction_type: { emoji_type: emoji } });

@@ -79,4 +79,26 @@ describe("feishu api", () => {
     await expect(api.download("om_1", "img_1", "image", join(dir, "b.png"), 1000)).rejects.toThrow("太大");
     await expect(readFile(join(dir, "b.png"))).rejects.toThrow();
   });
+
+  it("sends a picture through the images upload and a pdf through the files upload, as a reply", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-up-"));
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(join(dir, "图.png"), "png");
+    await writeFile(join(dir, "报告.pdf"), "pdf");
+    const calls: { url: string; body: any }[] = [];
+    const f = (async (url: string, init: RequestInit) => {
+      if (url.includes("/auth/")) return new Response(JSON.stringify({ code: 0, tenant_access_token: "t", expire: 7200 }));
+      calls.push({ url: url.replace("https://open.feishu.cn/open-apis", ""), body: init.body instanceof FormData ? Object.fromEntries([...init.body.entries()].map(([k, v]) => [k, typeof v === "string" ? v : "<blob>"])) : JSON.parse(String(init.body)) });
+      if (url.endsWith("/im/v1/images")) return new Response(JSON.stringify({ code: 0, data: { image_key: "img_k" } }));
+      if (url.endsWith("/im/v1/files")) return new Response(JSON.stringify({ code: 0, data: { file_key: "file_k" } }));
+      return new Response(JSON.stringify({ code: 0, data: { message_id: "om_x" } }));
+    }) as unknown as typeof fetch;
+    const api = createFeishuApi({ appId: "a", appSecret: "s", fetch: f });
+    await api.sendFile({ messageId: "om_1", chatId: "oc_1" }, join(dir, "图.png"));
+    await api.sendFile({ openId: "ou_1" }, join(dir, "报告.pdf"));
+    expect(calls[0]).toMatchObject({ url: "/im/v1/images", body: { image_type: "message", image: "<blob>" } });
+    expect(calls[1]).toMatchObject({ url: "/im/v1/messages/om_1/reply", body: { msg_type: "image", content: JSON.stringify({ image_key: "img_k" }) } });
+    expect(calls[2]).toMatchObject({ url: "/im/v1/files", body: { file_type: "pdf", file_name: "报告.pdf" } });
+    expect(calls[3]).toMatchObject({ url: "/im/v1/messages?receive_id_type=open_id", body: { receive_id: "ou_1", msg_type: "file" } });
+  });
 });

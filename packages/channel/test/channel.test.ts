@@ -346,4 +346,61 @@ describe("channel", () => {
     await ch.stop();
     await home.stop();
   });
+
+  it("send_file: the file goes out with the reply in the owner's DM; a channel that can't send files says so (path only for the owner)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const f = join(data, "周报.pdf");
+    await writeFile(f, "pdf");
+    const home = await homeOf(data, (ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "周报在这" : call("send_file", { path: f })));
+    const { out, sent } = fakeOut();
+    const files: { to: string; path: string }[] = [];
+    const ch = createChannel({ home, data, name: "test", ownerId: "u_owner", out: { ...out, sendFile: async (to, path) => void files.push({ to: to === "owner" ? "owner" : to.messageId!, path }) } });
+    ch.start();
+    const m = dm("把周报发我");
+    await ch.receive(m);
+    await until(() => files.length === 1);
+    expect(sent).toEqual([{ op: "reply", to: m.messageId, text: "周报在这" }]);
+    expect(files[0]!.to).toBe(m.messageId);
+    expect(files[0]!.path.endsWith("周报.pdf")).toBe(true);
+    await ch.stop();
+    const plain = channelOf(home, data, { name: "plain" } as Partial<ChannelOptions>);
+    const m2 = dm("再发一次");
+    await plain.ch.receive(m2);
+    await until(() => plain.sent.length === 1);
+    expect(plain.sent[0]!.text).toContain("附件这个渠道发不了");
+    expect(plain.sent[0]!.text).toContain(f.split("/").pop()!);
+    await plain.ch.stop();
+    await home.stop();
+  });
+
+  it("send_file in a group needs the owner's approval (the turn has outside content)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const f = join(data, "secret.txt");
+    await writeFile(f, "x");
+    const home = await homeOf(data, (ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "好" : call("send_file", { path: f })));
+    const { ch } = channelOf(home, data);
+    await ch.receive(grp("把文件发群里", "u_zs"));
+    await until(() => home.pending().length === 1);
+    expect(home.pending()[0]!.name).toBe("send_file");
+    home.answer(home.pending()[0]!.key, home.pending()[0]!.seq, "deny");
+    await ch.stop();
+    await home.stop();
+  });
+
+  it("in a group, a channel that can't send files names the file but doesn't reveal where it is on this machine", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const f = join(data, "表.xlsx");
+    await writeFile(f, "x");
+    const home = await homeOf(data, (ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "发了" : call("send_file", { path: f })));
+    const { ch, sent } = channelOf(home, data);
+    await ch.receive(grp("发个表", "u_zs"));
+    await until(() => home.pending().length === 1);
+    home.answer(home.pending()[0]!.key, home.pending()[0]!.seq, "once");
+    await until(() => sent.some((s) => s.op === "reply"));
+    const r = sent.find((s) => s.op === "reply")!;
+    expect(r.text).toContain("表.xlsx");
+    expect(r.text).not.toContain(data);
+    await ch.stop();
+    await home.stop();
+  });
 });

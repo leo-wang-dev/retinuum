@@ -19,7 +19,7 @@
  * 单回一个 y 可能是在回答模型的「要继续吗」）。编号由 Home 统一编、存盘，终端和各渠道是同一个号。
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { threadWorkDir, type ApprovalChoice, type ThreadKey } from "@retinuum/core";
 import type { Approval, Home, HomeEvent, TurnDone } from "@retinuum/home";
 
@@ -58,6 +58,8 @@ export interface ChannelOutbound {
   approvalCard?(a: Approval, howToAnswer: string): Promise<string | undefined>;
   /** 审批答完了，把卡改成结果。 */
   approvalDone?(handle: string, a: Pick<Approval, "n">, result: string): Promise<void>;
+  /** 发一个文件（send_file 附上的，随这一轮的回复发出）。to 是 "owner" 时发到主人私聊。没有的渠道：回复里说明发不了。 */
+  sendFile?(to: Target | "owner", path: string): Promise<void>;
   /** 收到要处理的消息时给个「在处理」的提示（飞书点表情、钉钉/企微的输入中……）。 */
   working?(to: Target): Promise<void>;
 }
@@ -308,22 +310,30 @@ export function createChannel(o: ChannelOptions) {
       store.delivered.push(t.id);
       save();
     };
-    const text = t.text || STOP_TEXT[t.stop] || "";
+    const files = t.files ?? [];
+    // 渠道发不了文件：回复里说一声（主人那边给出路径，在这台机器上能找到；别人只说文件名）
+    const forOwner = t.key.trust.kind === "owner";
+    const noFiles = !out.sendFile && files.length ? `\n\n（附件这个渠道发不了：${files.map((f) => (forOwner ? f : basename(f))).join("、")}）` : "";
+    const text = (t.text || (files.length ? "" : STOP_TEXT[t.stop] ?? "")) + noFiles;
+    const sendAll = async (to: Target | "owner", body: string) => {
+      if (body.trim()) await (to === "owner" ? ownerAll(body) : replyAll(to, body));
+      if (out.sendFile) for (const f of files) await out.sendFile(to, f);
+    };
     sending.add(t.id);
     const ours = t.msgIds.filter((id) => id.startsWith(`${name}:`));
     const last = ours.at(-1);
     if (last) {
       const [, conversation, mid] = last.split(":");
       const to = { conversation: conversation!, messageId: mid!.replace(/#.*/, "") };
-      void serial(keyStr(t.key), () => replyAll(to, text)).then(done);
+      void serial(keyStr(t.key), () => sendAll(to, text.trim())).then(done);
       return;
     }
     // 主人私聊里，没人说话、是定时任务或别的分身来信引起的一轮：推到主人私聊。
     // 有主人或渠道里的人说话的一轮由说话的那边回（终端、别的渠道），这里不推（定时任务和分身来信也带 msgId，不能按 msgId 判断）
     const proactive = t.sources.length > 0 && t.sources.every((s) => s !== "owner" && s !== "channel");
-    if (push && o.ownerId && t.key.trust.kind === "owner" && t.key.thread === "owner-dm" && proactive && t.text) {
+    if (push && o.ownerId && t.key.trust.kind === "owner" && t.key.thread === "owner-dm" && proactive && (t.text || files.length)) {
       const prefix = t.key.persona === "main" ? "" : `**[${t.key.persona}]** `;
-      void serial(keyStr(t.key), () => ownerAll(prefix + t.text)).then(done);
+      void serial(keyStr(t.key), () => sendAll("owner", t.text || noFiles.trim() ? prefix + (t.text + noFiles).trim() : "")).then(done);
       return;
     }
     done(true);
