@@ -14,6 +14,10 @@
 - **多个分身**：每个分身自己的记忆、技能、工作目录；分身之间互相交代事情。
 - **定时任务、长期记忆、沙箱**（沙箱默认关）。
 - **网关 + 渠道**：网关常驻跑一家子分身；飞书、钉钉、企微（智能机器人 / 真号）、邮箱、微信、HXA、二元空间各是一个连上网关的进程。
+- **控制台**（网关自带的网页，手机加到主屏就是个 App）：聊天、审批、线、分身、渠道、密钥、花费。
+- **分身各自的工具和预算**：主人在控制台「分身」页给某个分身限定能用的工具（如 `group:fs, web_fetch`）和每天预算；一家子合起来的上限还在外面。分身自己改不了。新建分身可以从模板开始（家庭管家、工作助理、学习伙伴）。
+- **密钥仓库**：主人在控制台「密钥」页录入（macOS 存钥匙串，别处存加密文件），分身在工具里写 `{{vault:名字}}` 用（web_fetch 的 headers/body、bash 的 env），看不到值；工具输出里的值换回引用。主人在聊天里贴的像密钥的文字自动收进仓库。删的时候可以调服务商的吊销接口。
+- **每日总结**：控制台聊天页点「开启每日总结」，分身自己用定时任务设好，每天推一份。
 - **终端演示**：`pnpm chat`。
 
 ## 用法
@@ -37,6 +41,8 @@ pnpm chat --connect ws://127.0.0.1:7421 --data ./data      # 终端也能连上�
 - 同时开几个渠道时，`RETINUUM_PUSH=feishu` 让定时任务结果、提醒、审批只推这一个（不设就每个都推一遍）。
 - 交给守护进程（pm2、systemd）管：网关断了渠道会退出、重启后等网关最多 2 分钟。让守护进程直接跑 `node --import tsx …`，不要经过 pnpm/npx（只杀到外壳时真正的进程还活着）。同一个数据目录只能开一个网关（`data/home.lock`）。
 - 网关和渠道要在同一台机器上（附件、要发的文件按路径交接）。
+- 控制台「渠道」页看哪些渠道在跑、最近一次发送出错，以及每个渠道的启动命令和要设的环境变量名（凭证只放环境变量，控制台不收）。
+- 密钥仓库在 Linux 上用 `data/vault.json`（AES-256-GCM）；钥匙放 `RETINUUM_VAULT_KEY`（32 字节 base64），不设就生成 `data/vault.key`。macOS 想用文件版设 `RETINUUM_VAULT_BACKEND=file`。能挡什么、挡不住什么见 [第 13 块](docs/block13-decisions.md)。
 - 沙箱（`--sandbox`）在 Linux 上要 bubblewrap、socat、ripgrep；Ubuntu 24.04 以后还要放开 user namespace（`sysctl kernel.apparmor_restrict_unprivileged_userns=0`，并卸掉 `/etc/apparmor.d/bwrap-userns-restrict`），见 `.github/workflows/ci.yml`。
 - 整体测试：`DASHSCOPE_API_KEY=... pnpm day-eval [--sandbox] [--memory]`，结果在 `docs/evals/day-*`；假模型版在单元测试里（`apps/day-eval/test`）。
 

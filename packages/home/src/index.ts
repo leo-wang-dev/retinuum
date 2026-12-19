@@ -7,14 +7,16 @@ import { linkSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSyn
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { openJsonlEventLog, readJsonFile, writeJsonFile, type ApprovalChoice, type EventLog, type HarnessEvent, type InboxSource, type LlmClient, type LlmDelta, type StopReason, type ThreadKey } from "@retinuum/core";
-import { createThread, planResume, spentToday, type SendOptions, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
+import { createThread, isIdempotent, matches, planResume, spentToday, type SendOptions, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
 import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
-import { createHousehold, createPersona, guardSkills, householdFacts, sendTool, skillsDirectory, type Persona } from "@retinuum/persona";
+import { createHousehold, createPersona, guardPersonaConfig, guardSkills, householdFacts, readPersonaConfig, sendTool, skillsDirectory, writePersonaConfig, type Persona, type PersonaConfig } from "@retinuum/persona";
 import { createSandbox, type VaultEntry } from "@retinuum/sandbox";
 import { createScheduler, routineTool } from "@retinuum/schedule";
 import { basicTools, SENT_FILE_PREFIX } from "@retinuum/tools-basic";
 import { webTools } from "@retinuum/tools-web";
 import { deviceTool, type Devices } from "./devices.ts";
+import { createVault, openVault, type Vault, type VaultStore } from "./vault.ts";
+import type { ChannelStatus } from "./connectors.ts";
 
 export interface HomeOptions {
   data: string;
@@ -30,6 +32,8 @@ export interface HomeOptions {
   claudeMem?: { port: number; bun?: string; llm: { baseUrl: string; apiKey: string; model: string } };
   /** 沙箱：给了就开，起不来就抛错（不退回不隔离的跑法）。 */
   sandbox?: { vault: VaultEntry[] };
+  /** 密钥仓库存在哪：默认 macOS 用钥匙串、别的系统用加密文件（见 vault.ts）。 */
+  vault?: VaultStore;
   /** 测试用：换掉默认的工具（web 等）。 */
   tools?: (base: ToolDefinition[]) => ToolDefinition[];
   /** 设备节点（网关的 node 连接）：给了就在主人域的线上提供 device 工具。 */
@@ -111,6 +115,12 @@ export interface Home {
   dataDir?: string;
   /** 今天一家子花了多少、每天上限多少（控制台显示）。 */
   spend?(): Promise<{ todayUsd: number; dailyUsd: number }>;
+  /** 分身各自的设置（工具白名单、每天预算）：只有主人经网关改。给了 set 就先改（null 去掉一项）；返回改完的和它今天花了多少。 */
+  personaConfig?(persona: string, set?: { tools?: string[] | null; dailyUsd?: number | null }): Promise<PersonaConfig & { todayUsd: number }>;
+  /** 渠道连接器自报状态（经网关连的才有：控制台「渠道」页看得到）。 */
+  channelStatus?(s: ChannelStatus): void;
+  /** 密钥仓库（主人经网关录入、列出、删除；值不回显）。 */
+  vault?: Pick<Vault, "backend" | "list" | "set" | "delete">;
   /** 最近做完的轮（最近 200 个，加上最近 500 个要推给主人的）：渠道重启后据此补发没发出去的回复。 */
   recentTurns(): TurnDone[];
   subscribe(fn: (e: HomeEvent) => void): () => void;
@@ -206,6 +216,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     }
   }
   const mem = worker && createClaudeMem({ baseUrl: worker.baseUrl });
+  const vault = createVault(o.vault ?? openVault(o.data), { data: o.data });
   const box = o.sandbox ? await createSandbox({ dataDir: o.data, workRoot: join(o.data, "work"), vault: o.sandbox.vault }) : undefined;
 
   // 只写事实：工具怎么用写在各自的说明里，怎么做交给模型
@@ -246,11 +257,13 @@ export async function startHome(o: HomeOptions): Promise<Home> {
         });
       closed.set(`${persona}/${f.slice(0, -".jsonl".length)}`, { day: day(new Date()), usd: spentToday(events, tz, new Date()) });
     }
-  const spent = async () => {
+  // persona：只算这个分身的线（它自己的预算）
+  const spent = async (persona?: string) => {
     const now = new Date();
+    const mine = (k: string) => persona === undefined || k.startsWith(`${persona}/`);
     let usd = 0;
-    for (const l of logs.values()) usd += spentToday(await l.readAll(), tz, now);
-    for (const [k, c] of closed) if (!logs.has(k) && c.day === day(now)) usd += c.usd;
+    for (const [k, l] of logs) if (mine(k)) usd += spentToday(await l.readAll(), tz, now);
+    for (const [k, c] of closed) if (mine(k) && !logs.has(k) && c.day === day(now)) usd += c.usd;
     return usd;
   };
 
@@ -299,18 +312,27 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       index.sync(await log.readAll()); // 补上索引里还没有的（插入已有的会跳过）
       // 每个分身一个定时器（它的群聊、私聊共用一份 jobs.json；一条线一个会重复触发）
       const scheduler = await schedulerOf(key.persona, dir);
-      const base = [...guardSkills(basicTools({ wrap: box?.wrap, confine: box?.confine }), personasRoot), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home), ...(o.devices && key.trust.kind === "owner" ? [deviceTool(o.devices)] : [])];
-      const tools = o.tools ? o.tools(base) : base;
-      if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? false).kind !== "clean") emit({ type: "resuming", key });
+      const base = [...guardPersonaConfig(guardSkills(basicTools({ wrap: box?.wrap, confine: box?.confine }), personasRoot), personasRoot), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home), ...(o.devices && key.trust.kind === "owner" ? [deviceTool(o.devices)] : [])];
+      // 分身的工具白名单（主人定的）：开线时只给清单里的工具；之后收紧的，由下面的权限档案每次调用时拦住
+      const conf = () => readPersonaConfig(personasRoot, key.persona);
+      const allowed = conf().tools;
+      // 再套上密钥仓库：参数里的 {{vault:名字}} 执行时换真值，输出里的真值换回引用
+      const tools = vault.wrapTools((o.tools ? o.tools(base) : base).filter((t) => !allowed || matches(allowed, t.tool.name)));
+      if (planResume(await log.readAll(), (n, args) => isIdempotent(tools.find((t) => t.tool.name === n), args)).kind !== "clean") emit({ type: "resuming", key });
       const t = await createThread({
         log,
         llm: o.llm,
         tools,
-        systemPrompt: () => [BASE_PROMPT, SANDBOX_FACTS, householdFacts(home, personasRoot, persona.id), threadFacts(key), skills(key), directory(key)].filter(Boolean).join("\n\n"),
+        systemPrompt: () => [BASE_PROMPT, SANDBOX_FACTS, vault.facts(key), householdFacts(home, personasRoot, persona.id), threadFacts(key), skills(key), directory(key)].filter(Boolean).join("\n\n"),
         cwd,
         timezone: tz,
-        // 预算按整个一家子算：分身是模型随时能建的，按分身给额度等于没有上限
-        budget: { dailyUsd: o.dailyUsd ?? 5, timezone: tz, spentToday: spent },
+        // 预算按整个一家子算（分身是模型随时能建的，按分身给额度等于没有上限）；主人给某个分身另设的额度在这之内再管一层
+        budget: [
+          { dailyUsd: o.dailyUsd ?? 5, timezone: tz, spentToday: () => spent() },
+          { get dailyUsd() { return conf().dailyUsd ?? Infinity; }, timezone: tz, spentToday: () => spent(key.persona) },
+        ],
+        // 每次调用时读设置：主人收紧的工具清单立刻生效。history_read 总在（清理和摘要的占位要靠它取回原文）
+        profile: { get tools() { return [...(conf().tools ?? ["*"]), "history_read"]; } },
         ...(o.inbox ? { inbox: { ...o.inbox, maxWaitMs: 2_000, maxPerTurn: 20 } } : {}),
       });
       memories.push(attachMemory(t, key, { log, index, mem, onError: (err) => notice(`记忆出错：${String(err).slice(0, 200)}`) }));
@@ -382,7 +404,8 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     },
     async send(key, text, opts) {
       if (!home.personas().some((p) => p.id === key.persona)) throw new Error(`没有分身 ${key.persona}`);
-      return (await home.thread(key)).send(text, opts);
+      // 像密钥的文字在进日志之前处理掉：主人贴的收进仓库换成引用，别人的隐去
+      return (await home.thread(key)).send(vault.inbound(key, text, opts?.source ?? "owner", opts?.external ?? false), opts);
     },
     answer(key, seq, choice) {
       const ok = runners.get(`${key.persona}/${key.thread}`)?.answer(seq, choice) ?? false;
@@ -402,7 +425,13 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     pending: () => [...approvals],
     recentTurns: () => [...recent],
     dataDir: o.data,
+    vault,
     spend: async () => ({ todayUsd: await spent(), dailyUsd: o.dailyUsd ?? 5 }),
+    async personaConfig(persona, set) {
+      if (!home.personas().some((p) => p.id === persona)) throw new Error(`没有分身 ${persona}`);
+      const c = set ? writePersonaConfig(personasRoot, persona, set) : readPersonaConfig(personasRoot, persona);
+      return { ...c, todayUsd: await spent(persona) };
+    },
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -427,3 +456,5 @@ export * from "./boot.ts";
 export * from "./clients.ts";
 export * from "./pairing.ts";
 export * from "./devices.ts";
+export * from "./vault.ts";
+export * from "./connectors.ts";

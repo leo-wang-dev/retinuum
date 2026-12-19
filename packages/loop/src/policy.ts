@@ -59,7 +59,8 @@ function realish(p: string): string {
   }
 }
 
-function matches(list: string[] | undefined, name: string) {
+/** 工具名在不在清单里（清单里可以写工具名、组名 group:fs 或 "*"）。 */
+export function matches(list: string[] | undefined, name: string) {
   return !!list?.some((x) => x === "*" || x === name || GROUPS[x]?.includes(name));
 }
 
@@ -89,7 +90,8 @@ export function decide(profile: Profile, c: CallInfo): Decision {
   // 搜索结果来自任何网站，没法按域名限定
   if (profile.domains && c.name === "web_search") return { kind: "deny", reason: "这个角色限定了域名，不能用网页搜索" };
   // 沾了外部内容：网页里的话可能在指挥你。"以后都允许"在这里不算数
-  if (c.tainted && (c.def.outbound || WRITE_TOOLS.has(c.name))) return { kind: "ask", reason: "本轮读过外部内容（网页、陌生来信等），对外动作要主人确认" };
+  const outbound = typeof c.def.outbound === "function" ? c.def.outbound(c.args) : c.def.outbound;
+  if (c.tainted && (outbound || WRITE_TOOLS.has(c.name))) return { kind: "ask", reason: "本轮读过外部内容（网页、陌生来信等），对外动作要主人确认" };
   const why = c.def.ask?.(c.args, c.cwd);
   if (why) return { kind: "ask", reason: why };
   if (c.alwaysAllowed) return { kind: "allow" };

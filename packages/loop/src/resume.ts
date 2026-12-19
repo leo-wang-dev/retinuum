@@ -20,7 +20,7 @@ export function lastTurn(events: HarnessEvent[]): number {
 }
 
 /** 只看最后一个没有 turn/end 的轮次，判断进程被杀时停在哪里。 */
-export function planResume(events: HarnessEvent[], isIdempotent: (toolName: string) => boolean): ResumePlan {
+export function planResume(events: HarnessEvent[], isIdempotent: (toolName: string, args: unknown) => boolean): ResumePlan {
   const turn = lastTurn(events);
   if (turn === 0) return { kind: "clean" };
   const inTurn = events.filter((e) => e.turn === turn);
@@ -46,7 +46,7 @@ export function planResume(events: HarnessEvent[], isIdempotent: (toolName: stri
   for (const c of calls) {
     if (has("tool/result", c.id)) continue;
     if (!has("tool/started", c.id)) plan.notStarted.push(c.id);
-    else (isIdempotent(c.name) ? plan.rerun : plan.interrupted).push(c.id);
+    else (isIdempotent(c.name, c.arguments) ? plan.rerun : plan.interrupted).push(c.id);
   }
   if (plan.rerun.length + plan.interrupted.length + plan.notStarted.length === 0) return { kind: "continue", turn, step };
   return plan;

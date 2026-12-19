@@ -17,7 +17,7 @@ import { contextTokens } from "./tokens.ts";
 import { defaultLimits, repeatCount, spentToday, type BudgetSource, type Limits } from "./gates.ts";
 import { projectContext } from "./project.ts";
 import { INTERRUPTED_TEXT, KILLED_NOTE, lastTurn, planResume, type ResumePlan } from "./resume.ts";
-import type { ToolDefinition, ToolOutput } from "./tool.ts";
+import { isIdempotent, type ToolDefinition, type ToolOutput } from "./tool.ts";
 import { approvalKey, decide, wrapExternal, type Profile } from "./policy.ts";
 
 export interface ThreadConfig {
@@ -28,7 +28,8 @@ export interface ThreadConfig {
   systemPrompt: string | (() => string);
   cwd: string;
   limits?: Partial<Omit<Limits, "compaction">> & { compaction?: Partial<CompactionLimits> };
-  budget?: BudgetSource;
+  /** 几份预算（比如一家子合起来的、这个分身自己的）：哪份先用完都停。 */
+  budget?: BudgetSource | BudgetSource[];
   inbox?: Partial<InboxLimits>;
   /** 主人的时区：收到的消息按它标时间。不填用本机时区。 */
   timezone?: string;
@@ -303,10 +304,11 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
   }
 
   const overBudget = async () => {
-    const b = cfg.budget;
-    if (!b) return false;
-    const spent = b.spentToday ? await b.spentToday() : spentToday(await log.readAll(), b.timezone, new Date());
-    return spent >= b.dailyUsd;
+    for (const b of [cfg.budget ?? []].flat()) {
+      const spent = b.spentToday ? await b.spentToday() : spentToday(await log.readAll(), b.timezone, new Date());
+      if (spent >= b.dailyUsd) return true;
+    }
+    return false;
   };
 
   async function end(stop: StopReason, error?: string): Promise<StopReason> {
@@ -545,7 +547,7 @@ export async function createThread(cfg: ThreadConfig): Promise<ThreadRunner> {
     if (e.type === "inbox/queued" && !handled.has(e.seq))
       pending.push({ text: e.text, source: e.source, mode: e.mode, external: e.external, queuedSeq: e.seq });
 
-  const plan = planResume(startEvents, (name) => toolMap.get(name)?.idempotent ?? false);
+  const plan = planResume(startEvents, (name, args) => isIdempotent(toolMap.get(name), args));
   if (plan.kind !== "clean") running = drain(plan);
   else if (pending.length > 0) running = drain();
 

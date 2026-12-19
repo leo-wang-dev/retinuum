@@ -73,6 +73,11 @@ describe("basic tools", () => {
     expect(text(await bash.execute({ command: "ls" }, ctx))).toContain("marker");
   });
 
+  it("bash takes extra environment variables for the command (the vault puts secrets here)", async () => {
+    expect(text(await bash.execute({ command: 'echo "$GREETING-$HOME"', env: { GREETING: "你好" } }, ctx)).trim()).toBe(`你好-${process.env.HOME}`);
+    expect(process.env.GREETING).toBeUndefined();
+  });
+
   it("bash non-zero exit is an error with the exit code", async () => {
     const r = await bash.execute({ command: "echo oops >&2; exit 3" }, ctx);
     expect(r.isError).toBe(true);

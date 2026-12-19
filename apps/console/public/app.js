@@ -3,6 +3,8 @@
 import { html, render, useEffect, useMemo, useRef, useState } from "/vendor/preact-htm.js";
 
 const PROTOCOL = 2;
+// 「开启每日总结」就是替主人说这句话：分身自己用定时任务设好（没有写死的总结流程）
+const DAILY_SUMMARY = "请每天晚上 9 点（按我的时区）给我发一份当天的总结：今天聊了什么、办了什么、还有什么没办完。用你的定时任务设好，设好后告诉我。";
 const TOKEN = "retinuum.token";
 
 /** 连网关：hello → ready；断了 2 秒后重连。call() 发请求等回复；on() 收 home 事件。 */
@@ -145,10 +147,46 @@ function Threads({ gw, open }) {
   </table>`;
 }
 
+/** 一个分身的设置：工具白名单（空 = 不限）、每天预算（空 = 只受一家子的上限）。只有主人能改。 */
+function PersonaConfig({ gw, id }) {
+  const [c, setC] = useState();
+  const [tools, setTools] = useState("");
+  const [usd, setUsd] = useState("");
+  const [msg, setMsg] = useState("");
+  const show = (x) => (setC(x), setTools((x.tools ?? []).join(", ")), setUsd(x.dailyUsd ?? ""));
+  useEffect(() => void gw.call({ type: "persona-config", persona: id }).then(show, (e) => setMsg(e.message)), [id]);
+  const save = async (e) => {
+    e.preventDefault();
+    const list = tools.split(/[,，\s]+/).filter(Boolean);
+    try {
+      show(await gw.call({ type: "persona-config", persona: id, set: { tools: list.length ? list : null, dailyUsd: usd === "" ? null : Number(usd) } }));
+      setMsg("存好了（放宽的工具要重启网关才出现在它的工具清单里）");
+    } catch (x) {
+      setMsg(x.message);
+    }
+  };
+  if (!c) return html`<p class="mute">${msg}</p>`;
+  return html`<form onSubmit=${save} style="display:grid;gap:6px">
+    <span class="mute">今天花了 $${c.todayUsd.toFixed(3)}</span>
+    <input value=${tools} onInput=${(e) => setTools(e.target.value)} placeholder="能用的工具（空 = 不限），如 group:fs, web_fetch, routine" />
+    <input value=${usd} onInput=${(e) => setUsd(e.target.value)} inputmode="decimal" placeholder="每天预算 $（空 = 只受一家子的上限）" />
+    <div class="row"><button>存设置</button><span class="mute">${msg}</span></div>
+  </form>`;
+}
+
 function Personas({ gw, personas }) {
   const [id, setId] = useState("");
   const [ins, setIns] = useState("");
   const [msg, setMsg] = useState("");
+  const [templates, setTemplates] = useState([]);
+  const [open, setOpen] = useState("");
+  useEffect(() => void gw.call({ type: "persona-templates" }).then(setTemplates, () => {}), []);
+  const pick = (tid) => {
+    const t = templates.find((x) => x.id === tid);
+    if (!t) return;
+    setIns(t.text);
+    if (!id) setId(t.id);
+  };
   const create = async (e) => {
     e.preventDefault();
     try {
@@ -159,12 +197,119 @@ function Personas({ gw, personas }) {
     }
   };
   return html`<div>
-    ${personas.map((p) => html`<div class="card" style="background:none" key=${p.id}><b>${p.id}</b><p class="mute" style="white-space:pre-wrap">${short(p.instructions ?? "", 600)}</p></div>`)}
+    ${personas.map(
+      (p) => html`<div class="card" style="background:none" key=${p.id}>
+        <div class="row"><b>${p.id}</b><button onClick=${() => setOpen(open === p.id ? "" : p.id)}>${open === p.id ? "收起" : "工具和预算"}</button></div>
+        <p class="mute" style="white-space:pre-wrap">${short(p.instructions ?? "", 600)}</p>
+        ${open === p.id && html`<${PersonaConfig} gw=${gw} id=${p.id} />`}
+      </div>`,
+    )}
     <form onSubmit=${create} style="display:grid;gap:8px;margin-top:16px">
       <b>新建分身</b>
+      ${templates.length > 0 &&
+      html`<select onChange=${(e) => pick(e.target.value)}>
+        <option value="">从模板开始（可不选）</option>
+        ${templates.map((t) => html`<option value=${t.id}>${t.title}</option>`)}
+      </select>`}
       <input value=${id} onInput=${(e) => setId(e.target.value)} placeholder="名字（字母开头）" />
-      <textarea style="height:120px" value=${ins} onInput=${(e) => setIns(e.target.value)} placeholder="它是谁、管什么"></textarea>
+      <textarea style="height:160px" value=${ins} onInput=${(e) => setIns(e.target.value)} placeholder="它是谁、管什么"></textarea>
       <div class="row"><button class="primary">建</button><span class="mute">${msg}</span></div>
+    </form>
+  </div>`;
+}
+
+/** 渠道：哪些连接器在跑（连接器自报的状态）、怎么启动（命令和环境变量名；凭证只放环境变量，这里不填）。 */
+function Channels({ gw }) {
+  const [catalog, setCatalog] = useState([]);
+  const [conns, setConns] = useState([]);
+  const [err, setErr] = useState("");
+  const load = () => Promise.all([gw.call({ type: "connectors" }), gw.call({ type: "clients" })]).then(([a, b]) => (setCatalog(a), setConns(b)), (e) => setErr(e.message));
+  useEffect(() => {
+    void load();
+    const t = setInterval(load, 5000);
+    return () => clearInterval(t);
+  }, []);
+  const running = (name) => conns.filter((c) => c.channel?.channel === name);
+  const others = conns.filter((c) => !c.channel);
+  return html`<div>
+    ${err && html`<p class="mute">${err}</p>`}
+    ${catalog.map((c) => {
+      const on = running(c.name);
+      return html`<div class="card" style="background:none" key=${c.name}>
+        <div class="row"><b>${c.title}</b><span class="mute">${on.length ? `在跑（${on.length}）` : "没在跑"}</span></div>
+        ${on.map(
+          (x) => html`<p class="mute">连上于 ${new Date(x.since).toLocaleString()} · 推送${x.channel.push ? "走这里" : "不走这里"} · 主人${x.channel.owner ? "已设" : "没设"}${x.channel.error ? ` · 最近出错：${x.channel.error}（${new Date(x.channel.errorAt).toLocaleString()}）` : ""}</p>`,
+        )}
+        <details><summary class="mute">怎么启动</summary>
+          <p><code>${c.command}</code></p>
+          ${c.required.length > 0 && html`<p>要设的环境变量：${c.required.map((v) => html`<code key=${v}>${v} </code>`)}</p>`}
+          ${c.optional.length > 0 && html`<p class="mute">可选：${c.optional.join("、")}</p>`}
+          ${c.note && html`<p class="mute">${c.note}</p>`}
+        </details>
+      </div>`;
+    })}
+    <b>其他连着的客户端</b>
+    <table>
+      <tr><th>名字</th><th>角色</th><th>连上于</th></tr>
+      ${others.map((c, i) => html`<tr key=${i}><td>${c.name}</td><td>${c.role}</td><td class="mute">${new Date(c.since).toLocaleString()}</td></tr>`)}
+    </table>
+    <p class="mute">渠道的凭证只放在连接器进程的环境变量里，控制台不收、不显示。</p>
+  </div>`;
+}
+
+/** 密钥仓库：录入（值只进不出）、列表（只有名字）、删（有吊销地址就顺带吊销）。 */
+function Vault({ gw, personas }) {
+  const [list, setList] = useState();
+  const [f, setF] = useState({ name: "", value: "", persona: "", url: "", method: "POST", headers: "" });
+  const [msg, setMsg] = useState("");
+  const load = () => gw.call({ type: "vault-list" }).then(setList, (e) => setMsg(e.message));
+  useEffect(() => void load(), []);
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+  const save = async (e) => {
+    e.preventDefault();
+    try {
+      const revoke = f.url ? { url: f.url, method: f.method, ...(f.headers.trim() ? { headers: JSON.parse(f.headers) } : {}) } : undefined;
+      await gw.call({ type: "vault-set", name: f.name.trim(), value: f.value, ...(f.persona ? { persona: f.persona } : {}), ...(revoke ? { revoke } : {}) });
+      setF({ name: "", value: "", persona: "", url: "", method: "POST", headers: "" });
+      setMsg("存好了");
+      load();
+    } catch (x) {
+      setMsg(x.message);
+    }
+  };
+  const del = async (name) => {
+    if (!confirm(`删掉 ${name}？有吊销地址的会先发吊销请求。`)) return;
+    try {
+      const r = await gw.call({ type: "vault-delete", name });
+      setMsg(r.revoke ?? (r.deleted ? "删了" : "没有这个"));
+      load();
+    } catch (x) {
+      setMsg(x.message);
+    }
+  };
+  return html`<div>
+    <p class="mute">分身在工具里写 {{vault:名字}} 用密钥，看不到值。${list ? `存在${list.backend === "keychain" ? "系统钥匙串" : "加密文件"}里。` : ""}</p>
+    <table>
+      <tr><th>名字</th><th>分身</th><th>录入</th><th></th></tr>
+      ${(list?.items ?? []).map(
+        (v) => html`<tr key=${v.name}><td>${v.name}</td><td>${v.persona ?? "都能用"}</td><td class="mute">${new Date(v.created).toLocaleString()}${v.revocable ? " · 能吊销" : ""}</td><td><button onClick=${() => del(v.name)}>删</button></td></tr>`,
+      )}
+    </table>
+    <form onSubmit=${save} style="display:grid;gap:8px;margin-top:16px" autocomplete="off">
+      <b>录入密钥</b>
+      <input value=${f.name} onInput=${set("name")} placeholder="名字（字母开头），如 github" />
+      <input type="password" autocomplete="new-password" value=${f.value} onInput=${set("value")} placeholder="值（存进去以后不再显示）" />
+      <select value=${f.persona} onChange=${set("persona")}>
+        <option value="">所有分身都能用</option>
+        ${personas.map((p) => html`<option value=${p.id}>只给 ${p.id}</option>`)}
+      </select>
+      <details><summary class="mute">删的时候调服务商的吊销接口（可不填）</summary>
+        <div style="display:grid;gap:6px;margin-top:6px">
+          <div class="row"><select value=${f.method} onChange=${set("method")} style="flex:0">${["POST", "DELETE", "GET"].map((m) => html`<option>${m}</option>`)}</select><input value=${f.url} onInput=${set("url")} placeholder="https://…（可写 {{vault:这个密钥的名字}}）" /></div>
+          <input value=${f.headers} onInput=${set("headers")} placeholder='请求头 JSON，如 {"Authorization":"Bearer {{vault:github}}"}' />
+        </div>
+      </details>
+      <div class="row"><button class="primary">存</button><span class="mute">${msg}</span></div>
     </form>
   </div>`;
 }
@@ -245,6 +390,8 @@ function App() {
     ["approvals", `审批${pending.length ? ` (${pending.length})` : ""}`],
     ["threads", "线"],
     ["personas", "分身"],
+    ["channels", "渠道"],
+    ["vault", "密钥"],
     ["spend", "花费"],
   ];
   return html`<div>
@@ -256,7 +403,8 @@ function App() {
     </header>
     <main>
       ${tab === "chat" &&
-      html`<div class="row"><select value=${persona} onChange=${(e) => setPersona(e.target.value)}>${personas.map((p) => html`<option value=${p.id}>${p.id}</option>`)}</select></div>
+      html`<div class="row"><select value=${persona} onChange=${(e) => setPersona(e.target.value)}>${personas.map((p) => html`<option value=${p.id}>${p.id}</option>`)}</select>
+          <button onClick=${() => confirm(`替你给 ${persona} 发这句话：\n${DAILY_SUMMARY}`) && gw.call({ type: "send", key, text: DAILY_SUMMARY })}>开启每日总结</button></div>
         <${Thread} gw=${gw} tkey=${key} />`}
       ${tab === "approvals" && html`<${Approvals} gw=${gw} pending=${pending} focus=${focus} />`}
       ${tab === "threads" &&
@@ -264,6 +412,8 @@ function App() {
         ? html`<div><button onClick=${() => setView(undefined)}>← 返回</button> <span class="mute">${view.persona} / ${view.thread}（只读）</span><${Thread} gw=${gw} tkey=${{ ...view, trust: owner }} readOnly /></div>`
         : html`<${Threads} gw=${gw} open=${setView} />`)}
       ${tab === "personas" && html`<${Personas} gw=${gw} personas=${personas} />`}
+      ${tab === "channels" && html`<${Channels} gw=${gw} />`}
+      ${tab === "vault" && html`<${Vault} gw=${gw} personas=${personas} />`}
       ${tab === "spend" && html`<${Spend} gw=${gw} ready=${st.ready} />`}
     </main>
   </div>`;
