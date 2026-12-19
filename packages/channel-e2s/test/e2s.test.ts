@@ -47,16 +47,31 @@ const msg = (o: { from?: string; text?: string; type?: number; channel?: string;
   },
 });
 
-async function boot(brain: Brain, o: { owner?: string | null; fail?: unknown[]; data?: string; botUid?: string } = {}) {
+async function boot(brain: Brain, o: { owner?: string | null; fail?: unknown[]; data?: string; botUid?: string; homeFails?: { text: string; times: number } } = {}) {
   const h = await homeOf(brain, 100, o.data);
   const f = fakeApi(o.fail);
-  const c = createE2sConnector({ home: h.home, data: h.data, api: f.api, botUid: o.botUid ?? BOT, ownerUid: o.owner === null ? undefined : (o.owner ?? OWNER), retryBackoffMs: 10 });
+  const logs: string[] = [];
+  // Home 收件出错（磁盘满之类）：带某段文字的消息前 times 次交不进去
+  const hf = o.homeFails;
+  const home = hf
+    ? new Proxy(h.home, {
+        get(t, k, r) {
+          const v = Reflect.get(t, k, r);
+          if (k !== "send") return typeof v === "function" ? v.bind(t) : v;
+          return async (...args: unknown[]) => {
+            if (String(args[1]).includes(hf.text) && hf.times-- > 0) throw new Error("收件箱写不进去");
+            return (v as (...a: unknown[]) => unknown).apply(t, args);
+          };
+        },
+      })
+    : h.home;
+  const c = createE2sConnector({ home, data: h.data, api: f.api, botUid: o.botUid ?? BOT, ownerUid: o.owner === null ? undefined : (o.owner ?? OWNER), retryBackoffMs: 10, log: (s) => logs.push(s) });
   c.start();
   const poll = async (...events: E2sEvent[]) => {
     f.queue.push(events);
     await c.pollOnce(undefined, 0);
   };
-  return { ...h, ...f, c, poll, done: async () => (await c.stop(), await h.home.stop()) };
+  return { ...h, ...f, c, poll, logs, done: async () => (await c.stop(), await h.home.stop()) };
 }
 
 describe("e2s connector", () => {
@@ -104,18 +119,62 @@ describe("e2s connector", () => {
     await b.done();
   });
 
-  it("a reply that hits a 502 or a refused connection is retried (YOS 9ebf7c3); a 400 is not", async () => {
+  it("a reply that hits a 503 or a refused connection (never reached the server) is retried (YOS 9ebf7c3)", async () => {
     const refused = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
-    const b = await boot(() => "稍后回复你", { fail: [new E2sError("x", 502), refused] });
+    const b = await boot(() => "稍后回复你", { fail: [new E2sError("x", 503), refused] });
     await b.poll(msg({ text: "在吗" }));
     await until(() => b.sent.length === 1);
     await b.done();
-    const c = await boot(() => "稍后回复你", { fail: [new E2sError("x", 400)] });
-    await c.poll(msg({ text: "在吗" }));
-    await until(() => c.turns() === 1);
-    await sleep(200);
-    expect(c.sent).toHaveLength(0);
-    await c.done();
+  });
+
+  it("400, 502, 504 and a reset connection are not retried: the message may already be out, a retry could send it twice", async () => {
+    const reset = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+    for (const err of [new E2sError("x", 400), new E2sError("x", 502), new E2sError("x", 504), reset]) {
+      const c = await boot(() => "稍后回复你", { fail: [err] });
+      await c.poll(msg({ text: "在吗" }));
+      await until(() => c.turns() === 1);
+      await sleep(200);
+      expect(c.sent).toHaveLength(0);
+      await c.done();
+    }
+  });
+
+  it("a message without channel_type is dropped with a log (guessing DM could send a group's reply somewhere else)", async () => {
+    const b = await boot(() => "好");
+    const e = msg({ text: "在吗", mention: { uids: [BOT] } });
+    delete e.message!.channel_type;
+    await b.poll(e);
+    await sleep(300);
+    expect(b.events).toHaveLength(0);
+    expect(b.sent).toHaveLength(0);
+    expect(b.logs.join()).toContain("channel_type");
+    expect(b.acks).toEqual([Number(e.event_id)]);
+    await b.done();
+  });
+
+  it("a message that could not be handed over is not acked past: the next poll starts from it again, later ones wait behind it", async () => {
+    const b = await boot(() => "好", { homeFails: { text: "第二条", times: 2 } });
+    const [one, two, three] = [msg({ text: "第一条" }), msg({ text: "第二条" }), msg({ text: "第三条" })];
+    await b.poll(one, two, three);
+    expect(b.acks).toEqual([Number(one.event_id)]);
+    await b.poll(two, three);
+    expect(b.cursors.at(-1)).toBe(Number(one.event_id));
+    expect(b.acks).toEqual([Number(one.event_id)]);
+    await b.poll(two, three);
+    expect(b.acks).toEqual([Number(one.event_id), Number(three.event_id)]);
+    await until(() => b.events.some((e) => e.text.includes("第三条")));
+    expect(b.events.map((e) => e.text).join()).toContain("第二条");
+    await b.done();
+  });
+
+  it("a poison message is skipped (with a log) after 3 failed attempts so it cannot block the queue forever", async () => {
+    const b = await boot(() => "好", { homeFails: { text: "毒", times: Infinity } });
+    const [bad, next] = [msg({ text: "毒" }), msg({ text: "后面的" })];
+    for (let i = 0; i < 3; i++) await b.poll(bad, next);
+    expect(b.acks).toEqual([Number(next.event_id)]);
+    expect(b.logs.join()).toContain("跳过");
+    await until(() => b.events.some((e) => e.text.includes("后面的")));
+    await b.done();
   });
 
   it("the same message redelivered (ack lost) runs once; after a restart polling resumes from the saved cursor", async () => {

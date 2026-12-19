@@ -26,15 +26,15 @@ HXA Connect（读作 Hexa，Human × Agent；开源 `coco-xyz/hxa-connect`）是
 |---|---|---|
 | Hub 把自己的消息回投 | sender_id 是本 bot 就不处理 | 有 |
 | 同一条消息推两次 | 按消息 id 去重（内存 + Home 收件箱） | 有 |
-| 附件 url 指向别处（取内网地址、凭据外泄） | 只从 Hub 同源下载（相对路径或同 host），最多 50MB；SDK 自己也只对同源带令牌 | 有 |
+| 附件 url 指向别处（取内网地址、凭据外泄） | 只认 Hub 的文件下载地址 `/api/files/<id>`（相对，或同源绝对地址），取出 id 按 id 下载，最多 50MB | 有 |
 | 两个 bot 互相客气停不下来（YOS 做了 L0~L2 一整套防线） | 只留一个上限：每个对端每小时最多交 30 条（`HXA_MAX_PER_HOUR`），超了丢掉记日志；分身不想回时最终回复留空，什么都不发 | 有（含空回复不发） |
 | 关掉 DM 时回一句「只服务主人」 | 对端 bot 会再回，两边没完没了：关掉 DM 时不交也不回 | 有 |
 | 新 bot 默认拒私聊，「配置成功但消息全部静默丢弃」（YOS 6633b8d） | DM 默认接 | — |
 | 中文 bot 名注册 400（YOS e07d049） | `hubBotName` 折成 a-z0-9_-，纯中文用名字哈希 | 有 |
-| **断线期间的消息丢了（YOS 没修）** | YOS 重连后只调 `catchup`，可 catchup 只给「某 thread / 频道有 N 条新消息」的摘要，消息从没取回来。这里按摘要再 `getThreadMessages` / `getMessages`，按时间排好交；上次见到事件的时间落盘，重启后也补 | 有（含补两次不重复） |
+| **断线期间的消息丢了（YOS 没修）** | YOS 重连后只调 `catchup`，可 catchup 只给「某 thread / 频道有 N 条新消息」的摘要，消息从没取回来。这里按摘要再 `getThreadMessages` / `getMessages`（分页取到底），按时间排好交；补收起点用 Hub 的消息时间落盘，重启后也补 | 有（含补两次不重复） |
 | 令牌失效（WS 4002）SDK 不再重连 | 退出并说明，重新注册拿令牌 | — |
 
-测试：`hxa.test.ts` 9 条（真的 Home + 假模型 + 假 SDK 客户端）。
+测试：`hxa.test.ts` 11 条（真的 Home + 假模型 + 假 SDK 客户端）。
 
 ## 怎么配
 
@@ -53,3 +53,13 @@ HXA_HUB_URL=https://… HXA_ORG_ID=… HXA_TOKEN=… pnpm hxa --data ./data
 - **thread 关闭后不再收发**：关闭的 thread 发消息 Hub 会拒，日志里能看到。
 - **发文件**：公共渠道层只发文字。
 - 没连过真 Hub，等 Leo 统一测：要确认 catchup 的 `since` 单位（按毫秒写的）、`getMessages` 的 channel 是不是 DM 频道。
+
+## 评审意见和处理（12-19）
+
+| 问题 | 处理 | 测试 |
+|---|---|---|
+| 附件 url 只要以 `/` 开头就下：SDK 拿本 bot 令牌取 `baseUrl+url`，别的 bot 发 `/api/threads/<私有>/messages`、`/api/me/catchup?since=0` 就能把 Hub 接口的返回存进它的访客目录，再让分身读给它 | 只认 `/api/files/<id>`（SDK 和 Hub 的文件地址就是这个形状，`FileRecord.url`），id 只许字母数字 `_-`，不带查询串、不带 `..`、不许 `//` 开头；同源绝对地址按同样规则；取出 id 用 `downloadFile({ fileId })` 下 | 有（10 个恶意地址全拒） |
+| 补收起点用本机时钟、每个事件（含补收回放的）都推进：一个 thread 取失败、或补收中途进程死了，下次 `since` 跳过没见过的消息 | 起点用 Hub 的 `created_at`；断线（`close`）或刚启动到补收成功之间，实时事件不推进；补收整轮成功才推进到取回的最晚时间，中途失败抛出、起点不动，下次从原起点再补（按消息 id 去重）；`apps/hxa` 补收失败一分钟后重试 | 有（一个 thread 失败后起点不动、重补；本机时钟的实时事件不推进） |
+| `getThreadMessages` / `getMessages` 不分页 | 每页 `limit: 100`，下一页 `since` = 这页最晚时间 − 1ms（同一毫秒的不漏，重复按 id 去掉），不满一页或不再前进就停 | 有（230 条、最后一条 @ 收到） |
+
+分页假设 Hub 对 `since` 给的是「since 之后最早的 N 条」；要是给最新的 N 条，中间会漏，连真 Hub 时要确认（和 `since` 的单位一起）。

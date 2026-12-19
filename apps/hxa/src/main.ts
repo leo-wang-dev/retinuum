@@ -70,9 +70,18 @@ const hx = createHxaConnector({
 hx.start();
 
 const handle = (e: HxaEvent) => void hx.onEvent(e).catch((err) => console.error(`[HXA] 处理消息出错：${err instanceof Error ? err.message : err}`));
-const catchUp = () => void hx.catchUp().catch((err) => console.error(`[HXA] 补收断线期间的消息失败：${err instanceof Error ? err.message : err}`));
+// 补收失败：起点没动，一分钟后从原起点再补
+let retry: NodeJS.Timeout | undefined;
+const catchUp = (): void => {
+  clearTimeout(retry);
+  void hx.catchUp().catch((err) => {
+    console.error(`[HXA] 补收断线期间的消息失败（一分钟后再试）：${err instanceof Error ? err.message : err}`);
+    if (!stopping) retry = setTimeout(catchUp, 60_000);
+  });
+};
 client.on("message", handle);
 client.on("thread_message", handle);
+client.on("close", hx.disconnected);
 client.on("reconnected", catchUp);
 // 令牌失效（WS 4002）SDK 不再重连：退出，说清楚
 client.on("session_invalidated", () => fail("HXA 令牌失效了（被移出组织或令牌被撤销），重新注册拿新令牌"));
@@ -83,6 +92,7 @@ console.log(`HXA 已连上 · ${me.name}（${me.id}）· 组织 ${orgId} · 网�
 for (const sig of ["SIGINT", "SIGTERM"] as const)
   process.on(sig, async () => {
     stopping = true;
+    clearTimeout(retry);
     client.disconnect();
     await hx.stop();
     await home.stop();

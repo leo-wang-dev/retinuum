@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { join } from "node:path";
+import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import { callbackListener, createGroupConnector, createXingyun, parseBigJson, parseEventText, parseQuote, stringifyBig, verifySignature } from "../src/index.ts";
@@ -63,9 +64,9 @@ describe("星云 protocol", () => {
 });
 
 let seq = 0;
-const ev = (o: { from?: bigint; content?: unknown[]; type?: number; age?: number; extra?: string; appInfo?: string; id?: number; syncKey?: number; content2?: object }) => ({
+const ev = (o: { from?: bigint; content?: unknown[]; type?: number; age?: number; extra?: string; appInfo?: string; id?: number; syncKey?: number; content2?: object; room?: bigint }) => ({
   id: BigInt(o.id ?? 1001900 + ++seq),
-  roomId: ROOM,
+  roomId: o.room ?? ROOM,
   messageType: 1,
   contentType: o.type ?? 0,
   fromUserId: o.from ?? ZHANG,
@@ -94,19 +95,19 @@ async function boot(brain: Brain, o: { data?: string; smart?: boolean; sync?: un
   gc = createGroupConnector({ home: h.home, data: h.data, sender: xy.sender, ownerId: String(OWNER), atSettleMs: 100, smartSettleMs: 200, smartGroups: o.smart ? [String(ROOM)] : [] });
   gc.start();
   await xy.start();
-  const server: Server = createServer(callbackListener({ xingyun: { onRequest: xy.onCallback } }));
+  const server: Server = createServer(callbackListener({ xingyun: { onRequest: xy.onCallback, checkHeaders: xy.checkHeaders } }));
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/xingyun/callback`;
-  const push = async (events: unknown[], o2: { secret?: string; sign?: boolean } = {}) => {
+  const push = async (events: unknown[], o2: { secret?: string; sign?: boolean; ts?: string } = {}) => {
     const body = stringifyBig({ instance_guid: "inst_1", events });
-    const ts = "1734490000";
+    const ts = o2.ts ?? String(Math.floor(Date.now() / 1000));
     const headers: Record<string, string> = o2.sign === false ? {} : { "x-nebula-timestamp": ts, "x-nebula-signature": createHmac("sha256", o2.secret ?? SECRET).update(`${ts}.`).update(body).digest("hex") };
     const r = await fetch(url, { method: "POST", body, headers });
     await xy.idle();
     return r.status;
   };
   const sends = () => calls.filter((c) => c.path.startsWith("/api/message/send"));
-  return { ...h, xy, gc, push, calls, sends, done: async () => (server.close(), xy.stop(), await gc.stop(), await h.home.stop()) };
+  return { ...h, xy, gc, push, url, calls, sends, done: async () => (server.close(), xy.stop(), await gc.stop(), await h.home.stop()) };
 }
 
 describe("星云 transport", () => {
@@ -196,8 +197,9 @@ describe("星云 transport", () => {
     const got: string[] = [];
     const xy = createXingyun({ apiKey: "k", instance: "i", callbackSecret: SECRET, base: "https://xy.example", data: h.data, fetch: f, retryMs: 30, onMessage: (m) => got.push(m.text) });
     const body = Buffer.from(stringifyBig({ events: [ev({ content: [{ type: 0, text: "第一条" }] })] }));
-    const sig = createHmac("sha256", SECRET).update("1.").update(body).digest("hex");
-    expect(xy.onCallback({ "x-nebula-timestamp": "1", "x-nebula-signature": sig }, body)).toBe(200);
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = createHmac("sha256", SECRET).update(`${ts}.`).update(body).digest("hex");
+    expect(xy.onCallback({ "x-nebula-timestamp": ts, "x-nebula-signature": sig }, body)).toBe(200);
     await until(() => got.length === 1);
     expect(got).toEqual(["第一条"]);
     xy.stop();
@@ -213,5 +215,67 @@ describe("星云 transport", () => {
     await until(() => b.sends().length === 1);
     expect(b.calls.find((c) => c.path === "/api/message/sync")!.body.syncKey).toBe(500);
     await b.done();
+  });
+  it("a correctly signed callback with a timestamp more than 5 minutes off is refused (a captured request can't be replayed later)", async () => {
+    const b = await boot(() => "好");
+    const at = ev({ content: [mention(SELF, "王旭"), { type: 0, text: "@王旭 在吗" }] });
+    const sec = Math.floor(Date.now() / 1000);
+    expect(await b.push([at], { ts: String(sec - 6 * 60) })).toBe(401);
+    expect(await b.push([at], { ts: String(sec + 6 * 60) })).toBe(401);
+    expect(await b.push([at], { ts: String((sec - 60) * 1000) })).toBe(200); // 毫秒也认
+    await until(() => b.sends().length === 1);
+    await b.done();
+  });
+
+  it("the callback route checks the signature headers before reading the body, and takes at most 1MB", async () => {
+    const b = await boot(() => "好");
+    const big = Buffer.alloc(2_000_000, 0x20);
+    // 没签名头：请求体还没发完就回 401
+    const early = await new Promise<number>((resolve, reject) => {
+      const req = request(b.url, { method: "POST" }, (res) => (resolve(res.statusCode!), req.destroy()));
+      req.on("error", reject);
+      req.write(big.subarray(0, 1000));
+    });
+    expect(early).toBe(401);
+    expect((await fetch(b.url, { method: "POST", body: big })).status).toBe(401);
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = createHmac("sha256", SECRET).update(`${ts}.`).update(big).digest("hex");
+    expect((await fetch(b.url, { method: "POST", body: big, headers: { "x-nebula-timestamp": ts, "x-nebula-signature": sig } })).status).toBe(413);
+    await b.done();
+  });
+
+  it("groups are handled side by side: a slow event in one group does not hold up another group", async () => {
+    const h = await homeOf(() => "x");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const OTHER = 20000000000000001n;
+    const { f } = fakeFetch({
+      "/api/personal/getInfo": () => `{"ok":true,"code":0,"data":{"uin":${SELF},"name":"王旭"}}`,
+      "/api/contact/getUserProfileDetail": async (b) => {
+        if (String(b.userIdList[0]) === String(OWNER)) await gate; // 慢：卡在 A 群
+        return { ok: true, code: 0, data: [] };
+      },
+    });
+    const got: string[] = [];
+    const xy = createXingyun({ apiKey: "k", instance: "i", callbackSecret: SECRET, base: "https://xy.example", data: h.data, fetch: f, onMessage: (m) => got.push(m.text) });
+    const send = (events: unknown[]) => {
+      const body = Buffer.from(stringifyBig({ events }));
+      const ts = String(Math.floor(Date.now() / 1000));
+      return xy.onCallback({ "x-nebula-timestamp": ts, "x-nebula-signature": createHmac("sha256", SECRET).update(`${ts}.`).update(body).digest("hex") }, body);
+    };
+    const state = () => readFile(join(h.data, "worktool", "xingyun.json"), "utf8").then((s) => JSON.parse(s).syncKey as number, () => undefined);
+    send([{ ...ev({ from: OWNER, content: [{ type: 0, text: "A 群慢的" }] }), syncKey: 10 }, { ...ev({ content: [{ type: 0, text: "A 群后一条" }] }), syncKey: 12 }]);
+    send([{ ...ev({ room: OTHER, content: [{ type: 0, text: "B 群的" }] }), syncKey: 11 }]);
+    await until(() => got.includes("B 群的"));
+    expect(got).toEqual(["B 群的"]);
+    // A 群的 10 还没处理完：syncKey 不能存过它（不然这时崩了，重启补收会跳过它）
+    expect(await state()).toBeUndefined();
+    release();
+    await until(() => got.length === 3);
+    expect(got).toEqual(["B 群的", "A 群慢的", "A 群后一条"]);
+    await xy.idle();
+    expect(await state()).toBe(12);
+    xy.stop();
+    await h.home.stop();
   });
 });
