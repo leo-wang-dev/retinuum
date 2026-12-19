@@ -216,6 +216,63 @@ function Personas({ gw, personas }) {
   </div>`;
 }
 
+/** 密钥仓库：录入（值只进不出）、列表（只有名字）、删（有吊销地址就顺带吊销）。 */
+function Vault({ gw, personas }) {
+  const [list, setList] = useState();
+  const [f, setF] = useState({ name: "", value: "", persona: "", url: "", method: "POST", headers: "" });
+  const [msg, setMsg] = useState("");
+  const load = () => gw.call({ type: "vault-list" }).then(setList, (e) => setMsg(e.message));
+  useEffect(() => void load(), []);
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+  const save = async (e) => {
+    e.preventDefault();
+    try {
+      const revoke = f.url ? { url: f.url, method: f.method, ...(f.headers.trim() ? { headers: JSON.parse(f.headers) } : {}) } : undefined;
+      await gw.call({ type: "vault-set", name: f.name.trim(), value: f.value, ...(f.persona ? { persona: f.persona } : {}), ...(revoke ? { revoke } : {}) });
+      setF({ name: "", value: "", persona: "", url: "", method: "POST", headers: "" });
+      setMsg("存好了");
+      load();
+    } catch (x) {
+      setMsg(x.message);
+    }
+  };
+  const del = async (name) => {
+    if (!confirm(`删掉 ${name}？有吊销地址的会先发吊销请求。`)) return;
+    try {
+      const r = await gw.call({ type: "vault-delete", name });
+      setMsg(r.revoke ?? (r.deleted ? "删了" : "没有这个"));
+      load();
+    } catch (x) {
+      setMsg(x.message);
+    }
+  };
+  return html`<div>
+    <p class="mute">分身在工具里写 {{vault:名字}} 用密钥，看不到值。${list ? `存在${list.backend === "keychain" ? "系统钥匙串" : "加密文件"}里。` : ""}</p>
+    <table>
+      <tr><th>名字</th><th>分身</th><th>录入</th><th></th></tr>
+      ${(list?.items ?? []).map(
+        (v) => html`<tr key=${v.name}><td>${v.name}</td><td>${v.persona ?? "都能用"}</td><td class="mute">${new Date(v.created).toLocaleString()}${v.revocable ? " · 能吊销" : ""}</td><td><button onClick=${() => del(v.name)}>删</button></td></tr>`,
+      )}
+    </table>
+    <form onSubmit=${save} style="display:grid;gap:8px;margin-top:16px" autocomplete="off">
+      <b>录入密钥</b>
+      <input value=${f.name} onInput=${set("name")} placeholder="名字（字母开头），如 github" />
+      <input type="password" autocomplete="new-password" value=${f.value} onInput=${set("value")} placeholder="值（存进去以后不再显示）" />
+      <select value=${f.persona} onChange=${set("persona")}>
+        <option value="">所有分身都能用</option>
+        ${personas.map((p) => html`<option value=${p.id}>只给 ${p.id}</option>`)}
+      </select>
+      <details><summary class="mute">删的时候调服务商的吊销接口（可不填）</summary>
+        <div style="display:grid;gap:6px;margin-top:6px">
+          <div class="row"><select value=${f.method} onChange=${set("method")} style="flex:0">${["POST", "DELETE", "GET"].map((m) => html`<option>${m}</option>`)}</select><input value=${f.url} onInput=${set("url")} placeholder="https://…（可写 {{vault:这个密钥的名字}}）" /></div>
+          <input value=${f.headers} onInput=${set("headers")} placeholder='请求头 JSON，如 {"Authorization":"Bearer {{vault:github}}"}' />
+        </div>
+      </details>
+      <div class="row"><button class="primary">存</button><span class="mute">${msg}</span></div>
+    </form>
+  </div>`;
+}
+
 function Spend({ gw, ready }) {
   const [s, setS] = useState();
   useEffect(() => void gw.call({ type: "status" }).then(setS), []);
@@ -292,6 +349,7 @@ function App() {
     ["approvals", `审批${pending.length ? ` (${pending.length})` : ""}`],
     ["threads", "线"],
     ["personas", "分身"],
+    ["vault", "密钥"],
     ["spend", "花费"],
   ];
   return html`<div>
@@ -311,6 +369,7 @@ function App() {
         ? html`<div><button onClick=${() => setView(undefined)}>← 返回</button> <span class="mute">${view.persona} / ${view.thread}（只读）</span><${Thread} gw=${gw} tkey=${{ ...view, trust: owner }} readOnly /></div>`
         : html`<${Threads} gw=${gw} open=${setView} />`)}
       ${tab === "personas" && html`<${Personas} gw=${gw} personas=${personas} />`}
+      ${tab === "vault" && html`<${Vault} gw=${gw} personas=${personas} />`}
       ${tab === "spend" && html`<${Spend} gw=${gw} ready=${st.ready} />`}
     </main>
   </div>`;

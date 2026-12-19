@@ -31,7 +31,11 @@ export type ClientMsg =
   /** 主人才能读写：分身的工具白名单和每天预算（set 不给就只读）。 */
   | { id: number; type: "persona-config"; persona: string; set?: { tools?: string[] | null; dailyUsd?: number | null } }
   /** 分身模板（控制台「新建分身」选一个，填进做法）。 */
-  | { id: number; type: "persona-templates" };
+  | { id: number; type: "persona-templates" }
+  /** 密钥仓库（主人才能用）：值只进不出——列表只有名字和时间，录入后不回显。 */
+  | { id: number; type: "vault-list" }
+  | { id: number; type: "vault-set"; name: string; value: string; persona?: string; revoke?: { url: string; method?: string; headers?: Record<string, string>; body?: string } }
+  | { id: number; type: "vault-delete"; name: string };
 
 export type ServerMsg =
   /** client：令牌的名字（网关给 adapter 的 msgId 加的前缀就是它）；scope：adapter 的范围（桥据此知道自己的线前缀）。 */
@@ -277,6 +281,20 @@ export async function serveGateway(
       return readHistory(home.dataDir, m.persona, m.thread, m.before, m.limit);
     }
     if (m.type === "persona-templates") return personaTemplates();
+    if (m.type === "vault-list" || m.type === "vault-set" || m.type === "vault-delete") {
+      const v = home.vault;
+      if (!v) throw new Error("这个网关没有密钥仓库");
+      if (m.type === "vault-list") return { backend: v.backend, items: v.list() };
+      if (typeof m.name !== "string") throw new Error(`${m.type} 要 name`);
+      if (m.type === "vault-delete") return v.delete(m.name);
+      // 出错信息里不带值
+      if (typeof m.value !== "string" || !m.value) throw new Error("vault-set 要 value");
+      if (m.persona !== undefined && !home.personas().some((p) => p.id === m.persona)) throw new Error(`没有分身 ${m.persona}`);
+      const r = m.revoke;
+      if (r !== undefined && (typeof r !== "object" || r === null || typeof r.url !== "string" || !/^https?:\/\//.test(r.url))) throw new Error("吊销请求要 url（http/https）");
+      v.set(m.name, { value: m.value, ...(r ? { revoke: { url: r.url, ...(r.method ? { method: String(r.method) } : {}), ...(r.headers ? { headers: r.headers } : {}), ...(r.body !== undefined ? { body: String(r.body) } : {}) } } : {}) }, m.persona);
+      return { name: m.name };
+    }
     if (m.type === "persona-config") {
       if (!home.personaConfig) throw new Error("这个网关不支持分身设置");
       if (typeof m.persona !== "string" || (m.set !== undefined && (typeof m.set !== "object" || m.set === null))) throw new Error("persona-config 要 persona（和可选的 set）");
