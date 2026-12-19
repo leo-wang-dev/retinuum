@@ -3,7 +3,7 @@
  * 终端程序在进程里直接用它；网关常驻跑它，再让客户端（终端、渠道）经 WebSocket 连进来。
  * 对外只有事件流和几个动作，怎么显示、往哪送由用它的人决定。
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { openJsonlEventLog, type HarnessEvent, type InboxSource, type LlmClient, type LlmDelta, type StopReason, type ThreadKey } from "@retinuum/core";
@@ -91,6 +91,40 @@ export interface Home {
   stop(): Promise<void>;
 }
 
+/**
+ * 一个数据目录同时只能有一家子在跑：两个进程写同一份日志，编号会撞、日志会坏
+ * （12-19 整体测试：硬杀的只是 npx 外壳，真正的网关还活着，重启的那个和它一起写）。
+ * 锁文件里是进程号；那个进程已经不在了（上次被硬杀）就接管。
+ */
+export function lockData(data: string): () => void {
+  const file = join(data, "home.lock");
+  for (let i = 0; i < 2; i++) {
+    try {
+      writeFileSync(file, String(process.pid), { flag: "wx" });
+      return () => {
+        try {
+          if (readFileSync(file, "utf8") === String(process.pid)) unlinkSync(file);
+        } catch {
+          // 已经没了
+        }
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const pid = Number(readFileSync(file, "utf8"));
+      let alive = false;
+      try {
+        process.kill(pid, 0);
+        alive = true;
+      } catch (e) {
+        alive = (e as NodeJS.ErrnoException).code === "EPERM";
+      }
+      if (alive) throw new Error(`数据目录 ${data} 已经有一个在跑（进程 ${pid}）；同一个数据目录只能开一个`);
+      unlinkSync(file); // 上次的进程已经不在了
+    }
+  }
+  throw new Error(`数据目录 ${data} 的锁拿不到`);
+}
+
 const same = (a: ThreadKey, b: ThreadKey) => a.persona === b.persona && a.thread === b.thread;
 
 /** 这条对话是什么（事实）：群聊、访客私聊里说话的不是主人，回复谁看得到；主人的记忆和技能在这里不提供。 */
@@ -105,6 +139,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
   const cwd = o.cwd ?? process.cwd();
   const personasRoot = join(o.data, "personas");
   await mkdir(o.data, { recursive: true });
+  const releaseLock = lockData(o.data);
   const listeners = new Set<(e: HomeEvent) => void>();
   const emit = (e: HomeEvent) => {
     // 一个订阅者出错（比如渠道写盘失败）不能连累发事件的那条线
@@ -292,6 +327,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       }
       await worker?.stop();
       await box?.stop();
+      releaseLock();
     },
   };
 }

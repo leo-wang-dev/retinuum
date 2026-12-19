@@ -48,6 +48,15 @@ importers:
         specifier: workspace:*
         version: link:../../packages/loop
 
+  apps/day-eval:
+    dependencies:
+      '@retinuum/channel-feishu':
+        specifier: workspace:*
+        version: link:../../packages/channel-feishu
+      '@retinuum/home':
+        specifier: workspace:*
+        version: link:../../packages/home
+
   apps/dingtalk:
     dependencies:
       '@retinuum/channel-dingtalk':

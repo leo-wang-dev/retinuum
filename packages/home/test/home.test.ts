@@ -94,3 +94,19 @@ describe("threadFacts", () => {
     expect(threadFacts({ persona: "main", thread: "feishu-dm-ou_1", trust: { kind: "visitor", id: "ou_1" } })).toContain("访客");
   });
 });
+
+describe("lockData", () => {
+  it("a second home on the same data dir is refused; a lock left by a dead process is taken over", async () => {
+    const { lockData } = await import("../src/index.ts");
+    const { mkdtemp, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const d = await mkdtemp(join(tmpdir(), "rt-lock-"));
+    const release = lockData(d);
+    expect(() => lockData(d)).toThrow("已经有一个在跑");
+    release();
+    lockData(d)();
+    await writeFile(join(d, "home.lock"), "999999"); // 不存在的进程
+    expect(() => lockData(d)).not.toThrow();
+  });
+});
