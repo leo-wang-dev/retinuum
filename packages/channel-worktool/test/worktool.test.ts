@@ -47,7 +47,7 @@ describe("WorkTool transport", () => {
     expect((await b.post(msg({ text: "@王旭 报个价" }))).status).toBe(200);
     await until(() => b.sends().length === 1);
     expect(b.sends()[0]).toEqual({ type: 203, titleList: ["采购群"], receivedContent: "报价马上发", atList: ["张姐"] });
-    expect(b.events[0]!.text).toContain("[张姐] 报个价");
+    expect(b.events[0]!.text).toContain("[张姐 · 采购群] 报个价");
     expect(b.events[0]).toMatchObject({ source: "channel", external: true });
     await b.done();
   });
@@ -117,7 +117,7 @@ describe("WorkTool transport", () => {
     expect(b.events).toHaveLength(0);
     await b.post(msg({ text: "@王旭 能做吗" }));
     await until(() => b.sends().length === 1);
-    expect(seen).toContain("[李哥] 明天要 200 件");
+    expect(seen).toContain("[李哥 · 采购群] 明天要 200 件");
     await b.done();
   });
 

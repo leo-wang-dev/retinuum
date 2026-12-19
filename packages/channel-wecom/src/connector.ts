@@ -17,7 +17,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
-import { approvalText, createChannel, type ChannelMessage, type ChannelOptions, type Target } from "@retinuum/channel";
+import { approvalText, createChannel, createInboundQueue, type ChannelMessage, type ChannelOptions, type Target } from "@retinuum/channel";
 import { downloadMedia } from "./media.ts";
 import { parseBody } from "./parse.ts";
 import { WecomError, type WecomFrame, type WecomSocket } from "./socket.ts";
@@ -41,6 +41,8 @@ export const CLOSED_NOTE = "（处理时间较长，结果好了另外发）";
 export const MERGED_NOTE = "（和后面的消息一起回复）";
 /** 只有文件、没有文字的一轮：气泡收尾成这句。 */
 export const FILES_NOTE = "（文件见下）";
+/** 这一轮没有要回的：气泡收尾成这句（不等 9 分钟）。 */
+export const NO_REPLY_NOTE = "（没有回复）";
 /** 上传分片：每片最多 512KB（base64 前），最多 100 片（官方 SDK）。 */
 const CHUNK = 512 * 1024;
 /** 企微临时素材的上限：图片 10MB（jpg/png），文件 20MB；都要大于 5 字节。 */
@@ -92,6 +94,21 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     );
   };
 
+  /** 回到这条消息时：从表里拿掉它，同一会话里它之前还在转的气泡（中途插进来的几条）收尾。返回这条。 */
+  async function settle(to: Target): Promise<Inbound | undefined> {
+    const key = to.messageId ? `${to.conversation}:${to.messageId}` : "";
+    const e = inbound.get(key);
+    if (!e) return undefined;
+    forget(key, e);
+    if (fresh(e))
+      for (const [k, x] of inbound)
+        if (x.conversation === e.conversation && x.streamId && !x.closed && x.at <= e.at) {
+          forget(k, x);
+          await close(x, MERGED_NOTE);
+        }
+    return e;
+  }
+
   /** 上传一个本地文件，主动发到会话（图片按图片发，其余按文件发）。不重试：超时、断线时不知道发没发出去。 */
   async function sendFile(to: Target | "owner", path: string) {
     const chatid = to === "owner" ? o.ownerUserId : to.conversation;
@@ -102,18 +119,9 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     if (size > MAX_FILE) throw new Error(`企微发不了 ${name}：超过 20MB`);
     const type = [".jpg", ".jpeg", ".png"].includes(extname(name).toLowerCase()) && size <= MAX_IMAGE ? "image" : "file";
     // 只有文件、没有文字的一轮：公共层不调 reply，气泡还在转，这里收尾
-    if (to !== "owner" && to.messageId) {
-      const key = `${to.conversation}:${to.messageId}`;
-      const e = inbound.get(key);
-      if (e) {
-        forget(key, e);
-        for (const [k, x] of inbound)
-          if (x.conversation === e.conversation && x.streamId && !x.closed && x.at <= e.at) {
-            forget(k, x);
-            await close(x, MERGED_NOTE);
-          }
-        if (fresh(e) && e.streamId) await close(e, FILES_NOTE);
-      }
+    if (to !== "owner") {
+      const e = await settle(to);
+      if (fresh(e) && e.streamId) await close(e, FILES_NOTE);
     }
     const data = await readFile(path);
     const chunks = Math.ceil(data.length / CHUNK);
@@ -129,16 +137,8 @@ export function createWecomConnector(o: WecomConnectorOptions) {
   }
 
   async function reply(to: Target, text: string) {
-    const key = to.messageId ? `${to.conversation}:${to.messageId}` : "";
-    const e = inbound.get(key);
-    if (e) forget(key, e);
+    const e = await settle(to);
     if (fresh(e)) {
-      // 这一轮前面几条消息的气泡跟着收尾
-      for (const [k, x] of inbound)
-        if (x.conversation === e.conversation && x.streamId && !x.closed && x.at <= e.at) {
-          forget(k, x);
-          await close(x, MERGED_NOTE);
-        }
       try {
         await stream(e, text, true);
         return;
@@ -160,6 +160,10 @@ export function createWecomConnector(o: WecomConnectorOptions) {
       maxText: WECOM_MAX_TEXT,
       reply,
       sendFile,
+      async noReply(to) {
+        const e = await settle(to);
+        if (fresh(e) && e.streamId) await close(e, NO_REPLY_NOTE);
+      },
       async toOwner(text) {
         await markdown(o.ownerUserId!, text);
       },
@@ -216,23 +220,21 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     }));
   }
 
-  async function files(media: ReturnType<typeof parseBody>["media"]): Promise<NonNullable<ChannelMessage["files"]>> {
-    // 下载地址 5 分钟就失效，而且真实文件名只在响应头里：收到就下载。一个一个下，合计不超过 maxMediaBytes（都在内存里）
+  function files(media: ReturnType<typeof parseBody>["media"]): NonNullable<ChannelMessage["files"]> {
+    // 公共层决定收这条之后才下载（它一个一个调 save）；合计不超过 maxMediaBytes（都在内存里）。
+    // 真实文件名只在下载的响应头里：save 返回它，公共层改名
     let left = o.maxMediaBytes ?? 30 * 1024 * 1024;
-    const out: NonNullable<ChannelMessage["files"]> = [];
-    for (const x of media) {
-      try {
+    return media.map((x) => ({
+      name: x.name,
+      kind: x.kind,
+      async save(dest: string) {
         if (left <= 0) throw new Error("这条消息的附件合计太大");
         const got = await downloadMedia(x.url, x.aeskey, { fetch: o.fetch, maxBytes: left });
         left -= got.data.length;
-        const name = !got.filename ? x.name : x.name.startsWith("quote-") ? `quote-${got.filename}` : got.filename;
-        out.push({ name, kind: x.kind, save: (dest: string) => writeFile(dest, got.data, { flag: "wx", mode: 0o600 }) });
-      } catch (err) {
-        const why = err instanceof Error ? err : new Error(String(err));
-        out.push({ name: x.name, kind: x.kind, save: () => Promise.reject(why) });
-      }
-    }
-    return out;
+        await writeFile(dest, got.data, { flag: "wx", mode: 0o600 });
+        return !got.filename ? undefined : x.name.startsWith("quote-") ? `quote-${got.filename}` : got.filename;
+      },
+    }));
   }
 
   /** 卡片按钮：只有主人点的算；答完把卡片改成结果（要在 5 秒内用这次事件的 req_id 改）。 */
@@ -251,14 +253,19 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     );
   }
 
-  /** 长连接推来的一帧（消息或事件）。 */
-  async function onFrame(f: WecomFrame): Promise<void> {
+  /** 长连接推来的一帧（消息或事件）。消息先落盘（返回前就写好了），交给网关失败的下次启动再投。 */
+  function onFrame(f: WecomFrame): Promise<void> {
     if (f.cmd === "aibot_event_callback") {
-      const type = f.body?.event?.eventtype;
-      if (type === "template_card_event") await onCardEvent(f);
-      return;
+      // 卡片按钮要在 5 秒内改卡，过后重放没有意义：不落盘
+      return f.body?.event?.eventtype === "template_card_event" ? onCardEvent(f) : Promise.resolve();
     }
-    if (f.cmd !== "aibot_msg_callback") return;
+    if (f.cmd !== "aibot_msg_callback") return Promise.resolve();
+    const id = f.body?.msgid ? String(f.body.msgid) : "";
+    return id ? queue.accept(id, { f, at: Date.now() }) : handle({ f, at: Date.now() });
+  }
+
+  /** 一条消息（at：收到的时间，重放时是原来的，过了回复窗口就不用它的 req_id）。 */
+  async function handle({ f, at }: { f: WecomFrame; at: number }): Promise<void> {
     const b = f.body ?? {};
     const reqId = f.headers?.req_id;
     const from = String(b.from?.userid ?? "");
@@ -277,12 +284,10 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     for (const [k, x] of inbound) if (now - x.at > windowMs + 60_000) forget(k, x);
     const key = `${conversation}:${messageId}`;
     // 平台重推的同一条：留第一次的 req_id（那边可能已经开了气泡）
-    if (!inbound.has(key)) inbound.set(key, { reqId, at: now, conversation });
+    if (!inbound.has(key)) inbound.set(key, { reqId, at, conversation });
     chatTypes.delete(conversation); // 重新放到最后：最久没动静的先被挤掉
     if (chatTypes.size >= MAX_CHATS) chatTypes.delete(chatTypes.keys().next().value!);
     chatTypes.set(conversation, group ? 2 : 1);
-    // 公共层肯定不收的（陌生人私聊而没开访客、没设主人、名单外的群）不下载附件：它只回一句或不理
-    const taken = group ? !o.listedGroupsOnly || !!o.groups?.[conversation] : !!o.ownerUserId && (from === o.ownerUserId || (!!o.allowVisitors && ID.test(from)));
 
     await channel.receive({
       conversation,
@@ -294,13 +299,19 @@ export function createWecomConnector(o: WecomConnectorOptions) {
       // 只引用、没写字（YOS：纯引用不能丢）：公共层没有正文就不投，补一句
       text: p.text || (p.quote ? "[引用了一条消息]" : ""),
       quote: p.quote,
-      files: taken ? await files(p.media) : [],
+      files: files(p.media),
     });
   }
 
+  const queue = createInboundQueue<{ f: WecomFrame; at: number }>({ data: o.data, name: "wecom", handle, log });
+
   return {
     onFrame,
-    start,
+    /** 长连接连上（第一次和每次重连）时调：补发没发出去的回复和审批卡，上次没交给网关的消息再投一遍。 */
+    async start() {
+      await start();
+      await queue.replay();
+    },
     async stop() {
       for (const x of inbound.values()) clearTimeout(x.timer);
       await restarting;

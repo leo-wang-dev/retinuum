@@ -7,6 +7,7 @@
  * - 同一个 req_id 的回复排队发：回执只认 req_id，同时发两条分不清是谁的回执。
  */
 import { randomUUID } from "node:crypto";
+import { rateLimitWait } from "@retinuum/channel";
 
 /** 浏览器式 WebSocket 的这几样（Node 22 自带的 WebSocket 就是；测试里换成假的）。 */
 export interface WsLike {
@@ -49,6 +50,8 @@ export interface WecomSocketOptions {
   timeoutMs?: number;
   heartbeatMs?: number;
   reconnectMs?: { min: number; max: number };
+  /** 被限流后第一次等多久再试（默认 1 秒，之后翻倍，最多试 3 次）。 */
+  rateLimitBaseMs?: number;
 }
 
 export interface WecomSocket {
@@ -60,6 +63,8 @@ export interface WecomSocket {
 }
 
 const OPEN = 1;
+/** 企微的限流错误码（接口调用超过限制、并发超过限制）：被拒了，肯定没发出去，可以等一会再试。 */
+const RATE_LIMITED = new Set([45009, 45033]);
 
 export function createWecomSocket(o: WecomSocketOptions): WecomSocket {
   const Ws = o.WebSocket ?? (globalThis.WebSocket as unknown as new (url: string) => WsLike);
@@ -211,7 +216,18 @@ export function createWecomSocket(o: WecomSocketOptions): WecomSocket {
     },
     request(cmd, body, reqId = `${cmd}_${randomUUID()}`) {
       const prev = queues.get(reqId) ?? Promise.resolve();
-      const next = prev.catch(() => {}).then(() => sendAndWait(cmd, body, reqId));
+      const attempt = async (tries: number): Promise<WecomFrame> => {
+        try {
+          return await sendAndWait(cmd, body, reqId);
+        } catch (err) {
+          const wait = err instanceof WecomError && RATE_LIMITED.has(err.code) ? rateLimitWait(tries, null, o.rateLimitBaseMs) : undefined;
+          if (wait === undefined) throw err;
+          log(`企微 ${cmd} 被限流，${wait}ms 后再试`);
+          await new Promise((r) => setTimeout(r, wait));
+          return attempt(tries + 1);
+        }
+      };
+      const next = prev.catch(() => {}).then(() => attempt(0));
       queues.set(reqId, next);
       void next
         .finally(() => {

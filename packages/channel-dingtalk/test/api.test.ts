@@ -169,4 +169,30 @@ describe("dingtalk api", () => {
       expect(reqs.length).toBe(before);
     });
   });
+
+  it("rate limited (429 QpsLimit, webhook 410100): waits and tries again; gives up after 3 retries with a plain error (no switching routes)", async () => {
+    let limited = 2;
+    let hookLimited = 1;
+    const { f, reqs } = fakeFetch((r) =>
+      tokenOk(r) ??
+      (r.url.includes("sendBySession")
+        ? hookLimited-- > 0
+          ? json({ errcode: 410100, errmsg: "send too fast" })
+          : json({ errcode: 0 })
+        : r.body?.openConversationId === "cidStuck"
+          ? json({ code: "Forbidden.AccessDenied.QpsLimitForApi", message: "qps" }, 429)
+          : limited-- > 0
+            ? new Response(JSON.stringify({ code: "Forbidden.AccessDenied.QpsLimitForAppkeyAndApi" }), { status: 429, headers: { "retry-after": "0" } })
+            : json({ processQueryKey: "k" })),
+    );
+    const api = createDingTalkApi({ ...opts, fetch: f, retryBaseMs: 1 });
+    await api.sendToGroup("cid1", "hi");
+    expect(reqs.filter((r) => r.url.includes("groupMessages"))).toHaveLength(3);
+    await api.replyWebhook("https://oapi.dingtalk.com/robot/sendBySession?session=s", "hi");
+    expect(reqs.filter((r) => r.url.includes("sendBySession"))).toHaveLength(2);
+    const err = await api.sendToGroup("cidStuck", "hi").catch((e) => e);
+    expect(err).not.toBeInstanceOf(DingTalkError);
+    expect(err.message).toContain("限流");
+    expect(reqs.filter((r) => r.body?.openConversationId === "cidStuck")).toHaveLength(4);
+  });
 });

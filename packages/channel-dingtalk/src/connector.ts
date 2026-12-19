@@ -10,7 +10,7 @@
  * 没有、过期了、或钉钉明确拒绝 → 机器人 OpenAPI。网络错误不换路重发。文件只走 OpenAPI。
  * 审批：钉钉的互动卡片要先在卡片平台建模板，这里不做，主人私聊里回 y 3 / a 3 / n 3（公共层处理）。
  */
-import { createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
+import { createChannel, createInboundQueue, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
 import { DingTalkError, trustedWebhook, type DingTalkApi } from "./api.ts";
 import { decodeId, encodeId, parseMessage, type DingTalkRobotMessage } from "./parse.ts";
 
@@ -44,8 +44,6 @@ export function createDingTalkConnector(o: DingTalkConnectorOptions) {
   const { api } = o;
   /** 会话 → 最近一条消息带来的 sessionWebhook（只在内存里：重启后走 OpenAPI）。 */
   const hooks = new Map<string, { url: string; until: number }>();
-  /** 群消息 → 谁问的（回复时 @ 他）。 */
-  const askers = new Map<string, string>();
 
   const channel = createChannel({
     ...o,
@@ -57,7 +55,10 @@ export function createDingTalkConnector(o: DingTalkConnectorOptions) {
       maxText: 4000,
       async reply(to, text) {
         const group = to.conversation.startsWith("g.");
-        const at = group && to.messageId && askers.has(to.messageId) ? [askers.get(to.messageId)!] : [];
+        // 群里 @ 提问的人：公共层记在这一轮的消息编号里（重启后补发也有）。sender 是 staffId，
+        // 没有 staffId 的（外部联系人）是钉钉内部 id（$:LWCP…），@ 不了
+        const asker = group && to.sender ? decodeId(to.sender) : "";
+        const at = asker && !asker.startsWith("$:") ? [asker] : [];
         const hook = hooks.get(to.conversation);
         if (hook && Date.now() < hook.until) {
           try {
@@ -82,7 +83,7 @@ export function createDingTalkConnector(o: DingTalkConnectorOptions) {
     },
   });
 
-  async function onMessage(m: DingTalkRobotMessage): Promise<void> {
+  async function handle(m: DingTalkRobotMessage): Promise<void> {
     if (typeof m.msgId !== "string" || !m.msgId || typeof m.conversationId !== "string" || !m.conversationId) return;
     // 自己发的不处理
     if (m.chatbotUserId && m.senderId === m.chatbotUserId) return;
@@ -95,7 +96,6 @@ export function createDingTalkConnector(o: DingTalkConnectorOptions) {
     const hook = trustedWebhook(m.sessionWebhook);
     if (hook) remember(hooks, conversation, { url: hook, until: Number(m.sessionWebhookExpiredTime) || Date.now() + 10 * 60_000 });
     else if (m.sessionWebhook) o.log?.("sessionWebhook 不是钉钉的地址，不用，回复走 OpenAPI");
-    if (group && m.senderStaffId) remember(askers, messageId, m.senderStaffId);
 
     const p = parseMessage(m);
     const msg: ChannelMessage = {
@@ -104,6 +104,7 @@ export function createDingTalkConnector(o: DingTalkConnectorOptions) {
       sender,
       senderName: m.senderNick,
       group,
+      groupName: group ? m.conversationTitle : undefined,
       mentioned: p.mentioned,
       text: p.text,
       quote: p.quote,
@@ -113,5 +114,18 @@ export function createDingTalkConnector(o: DingTalkConnectorOptions) {
     await channel.receive(msg);
   }
 
-  return { onMessage, start: channel.start, stop: channel.stop };
+  // Stream 收到就回执：回执之前先落盘（accept 返回前就写好了），交给网关失败的下次启动再投
+  const queue = createInboundQueue<DingTalkRobotMessage>({ data: o.data, name: "dingtalk", handle, log: o.log });
+  /** 一条机器人消息。返回前已经落盘；返回的 Promise 是交给网关的结果。 */
+  const onMessage = (m: DingTalkRobotMessage): Promise<void> => (typeof m.msgId === "string" && m.msgId ? queue.accept(m.msgId, m) : handle(m));
+
+  return {
+    onMessage,
+    /** 开始听一家子的事件；上次没交给网关的消息再投一遍。 */
+    start(): Promise<void> {
+      channel.start();
+      return queue.replay();
+    },
+    stop: channel.stop,
+  };
 }

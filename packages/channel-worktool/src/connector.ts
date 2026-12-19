@@ -25,6 +25,8 @@ export interface GroupMessage {
   files?: ChannelMessage["files"];
   /** 回复这条时 @ 谁（WorkTool 是昵称，星云是 userId）。 */
   at?: string;
+  /** 群名（WorkTool 的回调带着；星云没有）。 */
+  groupName?: string;
 }
 
 /** 传输要提供的：往群里发一段文字，可选 @ 一个人；能发文件的传输再给 sendFile（WorkTool 没有，见 worktool.ts）。 */

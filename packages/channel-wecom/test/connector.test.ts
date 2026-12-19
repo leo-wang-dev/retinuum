@@ -6,7 +6,7 @@ import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context
 import type { LlmClient } from "@retinuum/core";
 import { startHome, type Home } from "@retinuum/home";
 import { describe, expect, it } from "vitest";
-import { CLOSED_NOTE, createWecomConnector, FILES_NOTE, MERGED_NOTE, WecomError, WORKING_TEXT, type WecomFrame } from "../src/index.ts";
+import { CLOSED_NOTE, createWecomConnector, FILES_NOTE, MERGED_NOTE, NO_REPLY_NOTE, WecomError, WORKING_TEXT, type WecomFrame } from "../src/index.ts";
 
 const OWNER = "leo";
 const BOT = "aibot_x";
@@ -359,7 +359,7 @@ describe("wecom connector", () => {
     await until(() => pushes(b.reqs).some((r) => r.body.chatid === OWNER));
     expect(pushes(b.reqs).find((r) => r.body.chatid === OWNER)!.body.chat_type).toBe(1);
     await b.done();
-  });
+  }, 30000); // 1000 条消息，每条都先落盘（收件队列）
 
   /** 模型依次 send_file 这几个文件，再回 text。 */
   const sender = (paths: string[], text: string) => (ctx: Context) => {
@@ -454,5 +454,30 @@ describe("wecom connector", () => {
     expect(pushes(timingOut.reqs).filter((p) => p.body.msgtype === "file")).toHaveLength(1);
     expect(uploads(timingOut.reqs).filter((r) => r.cmd === "aibot_upload_media_init")).toHaveLength(1);
     await timingOut.done();
+  });
+
+  it("a turn that ends with nothing to say closes the bubble right away (not after 9 minutes)", async () => {
+    const b = await boot(() => "");
+    const f = msg({ from: "zs", group: "wrG", text: "@助理 大家好" });
+    await b.wc.onFrame(f);
+    await until(() => streams(b.reqs).some((s) => s.finish));
+    expect(streams(b.reqs).at(-1)).toMatchObject({ req: f.headers.req_id, finish: true, content: NO_REPLY_NOTE });
+    expect(pushes(b.reqs)).toHaveLength(0);
+    await b.done();
+  });
+
+  it("a message whose hand-over to the gateway failed is on disk and handed over when the connector starts again (with its original arrival time)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-wecom-"));
+    const home = await startHome({ data, llm: llmOf(() => "收到"), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 0 } });
+    const down = new Proxy(home, { get: (t, k) => (k === "send" ? async () => Promise.reject(new Error("和网关断开了")) : Reflect.get(t, k)) });
+    const a = await boot(() => "", { data, home: down, windowMs: 100 });
+    await expect(a.wc.onFrame(msg({ from: OWNER, text: "记一下车牌" }))).rejects.toThrow("断开");
+    await a.wc.stop();
+    await sleep(150); // 过了回复窗口：重放后不再用那条消息的 req_id，主动发
+    const b = await boot(() => "", { data, home, windowMs: 100 });
+    await b.wc.start();
+    await until(() => b.events.some((e) => e.text === "记一下车牌") && pushes(b.reqs).length === 1);
+    expect(streams(b.reqs)).toHaveLength(0);
+    await b.done();
   });
 });

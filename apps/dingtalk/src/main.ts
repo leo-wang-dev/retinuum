@@ -60,7 +60,7 @@ const dt = createDingTalkConnector({
   push: process.env.DINGTALK_PUSH !== "0",
   log,
 });
-dt.start();
+void dt.start(); // 上次没交给网关的消息先再投一遍
 const stream = startStream({ clientId, clientSecret, onMessage: dt.onMessage, log });
 console.log(`钉钉连接中 · 网关 ${values.gateway} · 主人 ${process.env.DINGTALK_OWNER_STAFF_ID ?? "（没设，私聊机器人看提示）"}`);
 

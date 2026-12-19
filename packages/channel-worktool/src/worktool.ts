@@ -112,6 +112,7 @@ export function createWorkTool(o: { api: string; robotId: string; robotName?: st
       text,
       mentioned,
       at: sender,
+      groupName,
       files: image ? [{ name: `image${imageExt(image)}`, kind: "图片", save: (dest: string) => writeFile(dest, image) }] : undefined,
     };
   }
