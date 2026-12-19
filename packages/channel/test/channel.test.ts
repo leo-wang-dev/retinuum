@@ -328,4 +328,22 @@ describe("channel", () => {
     await b.ch.stop();
     await home.stop();
   });
+
+  it("stop + start again on a brand-new channel still resends what failed in between", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const home = await homeOf(data, () => "答案");
+    let down = true;
+    const sent: string[] = [];
+    const ch = createChannel({ home, data, name: "test", ownerId: "u_owner", out: { reply: async (_to, t) => (down ? Promise.reject(new Error("断了")) : void sent.push(t)), toOwner: async () => {} } });
+    ch.start();
+    await ch.receive(dm("问"));
+    await until(() => home.recentTurns().length === 1);
+    await sleep(100);
+    await ch.stop();
+    down = false;
+    ch.start();
+    await until(() => sent.length === 1);
+    await ch.stop();
+    await home.stop();
+  });
 });

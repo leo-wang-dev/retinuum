@@ -137,7 +137,7 @@ export function createChannel(o: ChannelOptions) {
   const buffers = new Map<string, string[]>();
   const chains = new Map<string, Promise<unknown>>();
   const storeFile = join(o.data, "channels", `${name}.json`);
-  const fresh = !existsSync(storeFile);
+  let fresh = !existsSync(storeFile);
   // cards：审批编号 → 卡（handle 空 = 还在发）
   const store: { delivered: string[]; cards: Record<string, { handle: string; key: string; seq: number }> } = fresh ? { delivered: [], cards: {} } : JSON.parse(readFileSync(storeFile, "utf8"));
   const sending = new Set<string>();
@@ -352,6 +352,7 @@ export function createChannel(o: ChannelOptions) {
         // 第一次开这个渠道：之前的轮不补发
         store.delivered = home.recentTurns().map((t) => t.id);
         save();
+        fresh = false; // 只有第一次：之后再 start（重连后补发）照常补
       } else for (const t of home.recentTurns()) deliver(t);
       const pending = home.pending();
       for (const a of pending) sendApproval(a);
