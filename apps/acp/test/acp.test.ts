@@ -26,9 +26,9 @@ const until = async (cond: () => boolean, ms = 5000) => {
   expect(cond()).toBe(true);
 };
 
-async function boot(brain: Brain) {
+async function boot(brain: Brain, debounceMs = 0) {
   const data = await mkdtemp(join(tmpdir(), "rt-acp-"));
-  const home = await startHome({ data, llm: llmOf(brain), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 0 } });
+  const home = await startHome({ data, llm: llmOf(brain), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs } });
   const clients = openClients(data, "owner-token");
   const gw = await serveGateway(home, { token: "owner-token", clients });
   const token = clients.add("zed", "adapter", { threadPrefix: "acp-zed-", trust: "owner" });
@@ -92,6 +92,28 @@ describe("ACP bridge", () => {
       await ctx.notify(methods.agent.session.cancel, { sessionId });
       expect((await p).stopReason).toBe("cancelled");
       await until(() => b.home.recentTurns().some((t) => t.key.thread === sessionId && t.stop === "aborted"));
+    });
+    await b.gw.close();
+    await b.home.stop();
+  }, 30_000);
+
+  it("a prompt cancelled before its turn started doesn't hold up or leak into the next prompt", async () => {
+    const b = await boot(async (ctx, signal) => {
+      if (JSON.stringify(ctx.messages.at(-1)?.content).includes("第二条")) return "第二条的回答";
+      await new Promise((r) => signal?.addEventListener("abort", r));
+      return fauxAssistantMessage("", { stopReason: "aborted" });
+    }, 300); // 300 毫秒合并窗口：叫停时这一条还没开始
+    await editor(b, async (ctx, updates) => {
+      const { sessionId } = await ctx.request(methods.agent.session.new, { cwd: "/tmp", mcpServers: [] });
+      const p1 = ctx.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text: "第一条" }] });
+      await ctx.notify(methods.agent.session.cancel, { sessionId });
+      expect((await p1).stopReason).toBe("cancelled");
+      const p2 = ctx.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text: "第二条" }] });
+      const r2 = await Promise.race([p2, new Promise<undefined>((r) => setTimeout(r, 8000))]);
+      expect(r2?.stopReason).toBe("end_turn");
+      expect(chunks(updates)).toBe("第二条的回答");
+      const turns = b.home.recentTurns().filter((t) => t.key.thread === sessionId);
+      expect(turns.map((t) => [t.msgIds.length, t.stop])).toEqual([[1, "aborted"], [1, "done"]]);
     });
     await b.gw.close();
     await b.home.stop();

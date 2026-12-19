@@ -28,12 +28,22 @@ export interface ClientRecord {
 }
 
 const NAME = /^[a-z][\w.-]{0,63}$/i;
+/**
+ * 别人在用的线前缀，adapter 的前缀不能和它们重叠：主人令牌走 OpenAI / A2A 接口时的线（openai-…、a2a-…）、
+ * 主人私聊 owner-dm、各渠道的访客线和群线（<渠道>-dm-…、<渠道>-g-…）。
+ */
+export const RESERVED_PREFIXES = ["owner-", "openai-", "a2a-", "feishu-", "wecom-", "wechat-", "dingtalk-", "email-", "e2s-", "hxa-", "worktool-"];
+/** 两个前缀重叠（一个是另一个的开头）：较短的那个就能碰较长那个的线。 */
+export const overlaps = (a: string, b: string) => a.startsWith(b) || b.startsWith(a);
 const hashOf = (token: string) => createHash("sha256").update(token).digest("hex");
 const same = (a: string, b: string) => {
   const x = Buffer.from(a, "hex");
   const y = Buffer.from(b, "hex");
   return x.length === y.length && timingSafeEqual(x, y);
 };
+
+/** 这把令牌已经吊销（或换了新的）：all 里没有同名同哈希的了。owner（gateway.token）不在表里，不算。 */
+export const revoked = (all: ClientRecord[], c: ClientRecord) => c.name !== "owner" && !all.some((r) => r.name === c.name && r.hash === c.hash);
 
 export interface Clients {
   /** 建一把令牌（同名的会被换掉），返回明文令牌：只这一次。 */
@@ -70,6 +80,8 @@ export function openClients(data: string, ownerToken?: string): Clients {
       if (role === "adapter" && !scope) throw new Error("adapter 要给范围（threadPrefix、trust）");
       if (scope && !/^[a-z][\w.-]{0,40}-$/i.test(scope.threadPrefix)) throw new Error(`线的前缀要以字母开头、以 - 结尾：${scope.threadPrefix}`);
       load();
+      const clash = scope && [...RESERVED_PREFIXES, ...records.flatMap((r) => (r.name !== name && r.scope ? [r.scope.threadPrefix] : []))].find((p) => overlaps(p, scope.threadPrefix));
+      if (clash) throw new Error(`线的前缀 ${scope!.threadPrefix} 和已经在用的 ${clash} 重叠（一个是另一个的开头）：换一个`);
       const token = randomBytes(24).toString("base64url");
       records = records.filter((r) => r.name !== name);
       records.push({ name, hash: hashOf(token), role, ...(scope ? { scope } : {}), created: new Date().toISOString() });

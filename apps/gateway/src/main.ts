@@ -9,7 +9,7 @@
  *   pnpm gateway hooks add <名字> --persona main --signature github|standard|bearer [--events push,issues]
  *   pnpm gateway hooks list | remove <名字>
  * HTTP 接口（同一个端口，令牌用上面 clients 建的）：/hooks/<名字>、/v1/models、/v1/chat/completions（OpenAI 兼容）、
- *   /.well-known/agent-card.json + /a2a（A2A；对端建成访客：clients add peerX --prefix a2a-peerX- --trust visitor）
+ *   /.well-known/agent-card.json + /a2a（A2A；对端建成访客：clients add peerX --prefix peerX- --trust visitor）
  * 同一个数据目录只能开一个（data/home.lock）。交给守护进程（pm2、systemd）时让它直接跑 node/tsx，
  * 不要经过 pnpm/npx：只杀到外壳的话真正的网关还活着。
  */

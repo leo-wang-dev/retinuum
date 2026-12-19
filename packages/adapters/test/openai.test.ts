@@ -2,9 +2,9 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, type Context } from "@earendil-works/pi-ai";
-import { openClients, serveGateway, startHome } from "@retinuum/home";
+import { openClients, serveGateway, startHome, type Home } from "@retinuum/home";
 import { describe, expect, it } from "vitest";
-import { openaiRoute } from "../src/index.ts";
+import { a2aRoute, openaiRoute } from "../src/index.ts";
 
 const until = async (cond: () => boolean, ms = 5000) => {
   const end = Date.now() + ms;
@@ -29,11 +29,25 @@ async function boot(brain: (ctx: Context, signal?: AbortSignal) => string | Prom
     },
   });
   const clients = openClients(data, "owner-token");
-  const gw = await serveGateway(home, { token: "owner-token", clients, routes: [openaiRoute(o)] });
+  const gw = await serveGateway(home, { token: "owner-token", clients, routes: [openaiRoute(o), a2aRoute()] });
   const base = `http://127.0.0.1:${gw.port}`;
   const post = (token: string, body: unknown, headers: Record<string, string> = {}) =>
     fetch(`${base}/v1/chat/completions`, { method: "POST", body: JSON.stringify(body), headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers } });
   return { home, clients, base, post, calls: () => calls, done: async () => (await gw.close(), await home.stop()) };
+}
+/** 跑 201 个别的轮（10 条线并着跑，快一些），把最近做完的轮（留 200 个）挤满。 */
+async function crowdOut(home: Home) {
+  const run = async (thread: string, n: number) => {
+    const key = { persona: "main", thread, trust: home.ownerDm("main").trust };
+    for (let i = 0; i < n; i++) {
+      const done = new Promise<void>((ok) => {
+        const off = home.subscribe((e) => e.type === "turn-done" && e.turn.key.thread === thread && (off(), ok()));
+      });
+      await home.send(key, `第 ${i} 件`, { source: "owner" });
+      await done;
+    }
+  };
+  await Promise.all(Array.from({ length: 10 }, (_, i) => run(`crowd-${i}`, i ? 20 : 21)));
 }
 const ask = (text: string, extra: Record<string, unknown> = {}) => ({ model: "retinuum/main", messages: [{ role: "user", content: "旧的一句" }, { role: "assistant", content: "旧回答" }, { role: "user", content: text }], ...extra });
 
@@ -68,11 +82,11 @@ describe("openai-compatible", () => {
 
   it("visitor-scoped token → visitor trust under its own prefix, counted as an outside channel message", async () => {
     const b = await boot(() => "你好访客");
-    const tok = b.clients.add("plat", "adapter", { threadPrefix: "openai-plat-", trust: "visitor" });
+    const tok = b.clients.add("plat", "adapter", { threadPrefix: "plat-", trust: "visitor" });
     const r = await b.post(tok, ask("你是谁"));
     expect((await r.json()).choices[0].message.content).toBe("你好访客");
     const t = b.home.recentTurns()[0]!;
-    expect(t.key.thread).toBe("openai-plat-default");
+    expect(t.key.thread).toBe("plat-default");
     expect(t.key.trust).toEqual({ kind: "visitor", id: "plat:default" });
     expect(t.sources).toEqual(["channel"]);
     // owner-scoped adapter: owner trust but tainted (event), not owner's words
@@ -114,6 +128,43 @@ describe("openai-compatible", () => {
     expect(other.choices[0].message.content).toBe("第2次");
     expect(b.calls()).toBe(2);
     expect((await b.post("owner-token", ask("x"), { "idempotency-key": "bad key!" })).status).toBe(400);
+    await b.done();
+  });
+
+  it("a retry after the original turn left recentTurns (200 later) answers from the thread's log, promptly and without a new turn (OpenAI and A2A)", async () => {
+    let n = 0;
+    const b = await boot(() => `第${++n}次`, { waitMs: 3000 });
+    const first = await (await b.post("owner-token", ask("算一下"), { "idempotency-key": "k-old" })).json();
+    expect(first.choices[0].message.content).toBe("第1次");
+    const a2a = (id: string) => fetch(`${b.base}/a2a`, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id, method: "message/send", params: { message: { messageId: "old-1", parts: [{ kind: "text", text: "你好" }] } } }), headers: { authorization: "Bearer owner-token" } }).then((r) => r.json());
+    expect((await a2a("1")).result.status).toMatchObject({ state: "completed", message: { parts: [{ text: "第2次" }] } });
+    await crowdOut(b.home);
+    expect(b.home.recentTurns().some((t) => t.msgIds.includes("owner:openai:k-old") || t.msgIds.includes("owner:a2a:old-1"))).toBe(false);
+    const calls = b.calls();
+    const again = await b.post("owner-token", ask("算一下"), { "idempotency-key": "k-old" });
+    expect(again.status).toBe(200);
+    expect((await again.json()).choices[0].message.content).toBe("第1次");
+    expect((await a2a("2")).result.status).toMatchObject({ state: "completed", message: { parts: [{ text: "第2次" }] } });
+    expect(b.calls()).toBe(calls);
+    await b.done();
+  }, 60_000);
+
+  it("a token revoked while its request waits gets 401, not the answer (stream: an error event)", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const b = await boot(async () => (await gate, "机密回答"));
+    const tok = b.clients.add("plat", "adapter", { threadPrefix: "plat-", trust: "visitor" });
+    const r = b.post(tok, ask("问", { user: "a" }));
+    const s = b.post(tok, ask("问", { user: "b", stream: true }));
+    await until(() => b.calls() === 2);
+    b.clients.revoke("plat");
+    release();
+    const res = await r;
+    expect(res.status).toBe(401);
+    expect(await res.text()).not.toContain("机密回答");
+    const body = await (await s).text();
+    expect(body).not.toContain("机密回答");
+    expect(body).toContain("invalid_api_key");
     await b.done();
   });
 
@@ -167,7 +218,7 @@ describe("openai-compatible", () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const b = await boot(async (_ctx, signal) => (await Promise.race([gate, new Promise((r) => signal?.addEventListener("abort", r))]), "做完了"));
-    const tok = b.clients.add("plat", "adapter", { threadPrefix: "openai-plat-", trust: "visitor" });
+    const tok = b.clients.add("plat", "adapter", { threadPrefix: "plat-", trust: "visitor" });
     const ac1 = new AbortController();
     const vis = fetch(`${b.base}/v1/chat/completions`, { method: "POST", signal: ac1.signal, body: JSON.stringify(ask("访客的活", { user: "v2" })), headers: { authorization: `Bearer ${tok}` } }).catch(() => undefined);
     const ac2 = new AbortController();
@@ -176,8 +227,8 @@ describe("openai-compatible", () => {
     ac1.abort();
     ac2.abort();
     await Promise.all([vis, own]);
-    await until(() => b.home.recentTurns().some((t) => t.key.thread === "openai-plat-v2"));
-    expect(b.home.recentTurns().find((t) => t.key.thread === "openai-plat-v2")!.stop).toBe("aborted");
+    await until(() => b.home.recentTurns().some((t) => t.key.thread === "plat-v2"));
+    expect(b.home.recentTurns().find((t) => t.key.thread === "plat-v2")!.stop).toBe("aborted");
     release();
     await until(() => b.home.recentTurns().some((t) => t.key.thread === "openai-default"));
     expect(b.home.recentTurns().find((t) => t.key.thread === "openai-default")!).toMatchObject({ stop: "done", text: "做完了" });

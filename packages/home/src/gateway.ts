@@ -15,8 +15,8 @@ import type { Persona } from "@retinuum/persona";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { join, resolve } from "node:path";
 import { gatewayToken } from "./boot.ts";
-import { openClients, type ClientRecord, type ClientRole, type ClientScope, type Clients } from "./clients.ts";
-import { keepTurn, type AnswerResult, type Approval, type Home, type HomeEvent, type TurnDone } from "./index.ts";
+import { openClients, RESERVED_PREFIXES, revoked, type ClientRecord, type ClientRole, type ClientScope, type Clients } from "./clients.ts";
+import { keepTurn, turnOf, type AnswerResult, type Approval, type Home, type HomeEvent, type TurnDone } from "./index.ts";
 
 export type ClientMsg =
   | { type: "hello"; token: string }
@@ -44,6 +44,8 @@ const isKey = (k: unknown): k is ThreadKey => {
   return !!x && typeof x.persona === "string" && typeof x.thread === "string" && !!x.trust && typeof x.trust.kind === "string" && typeof x.trust.id === "string";
 };
 const ID = /^[\w.@-]{1,128}$/;
+/** adapter 送来的 msgId（会进日志、拼进回执）。 */
+const MSG_ID = /^[\w.:-]{1,128}$/;
 /** 客户端落后太多（不读、被挂起）：先不给它发流式片段，再多就断开它，网关的内存不跟着涨。 */
 const SKIP_DELTAS_BYTES = 1 << 20;
 const DROP_CLIENT_BYTES = 32 << 20;
@@ -55,8 +57,10 @@ export interface HttpCtx {
   res: ServerResponse;
   url: URL;
   home: Home;
-  /** Authorization: Bearer <令牌> 对应的客户端；不对时记一次失败（限流）。 */
+  /** Authorization: Bearer <令牌> 对应的客户端；不对时记一次失败（限流）。对的令牌超了限也认。 */
   auth(): ClientRecord | undefined;
+  /** 全部 adapter 的令牌记录（keyAs 据此认线归谁）。 */
+  clients(): ClientRecord[];
   /** 别的认证（webhook 签名等）没过：记一次失败，和令牌错一起限流。 */
   fail(): void;
   /** 读请求体，超过 limit 字节就抛错（并回 413）。 */
@@ -65,8 +69,10 @@ export interface HttpCtx {
 }
 
 /**
- * 认证失败限流：同一个来源 60 秒内错 20 次，之后 60 秒都拒绝（429）。本机来的也算：
- * 经过 Tailscale Serve 之类的代理，所有请求看起来都是 127.0.0.1。
+ * 认证失败限流：同一个来源 60 秒内错 20 次，之后 60 秒里没过认证的一律 429（回 401 的改成 429）。本机来的也算：
+ * 经过 Tailscale Serve 之类的代理，所有请求看起来都是 127.0.0.1——所以带对的令牌、签名对的 webhook 超了限照样放行，
+ * 不然 20 个垃圾请求就把主人自己也锁在外面。令牌是 192 位随机数，猜不中；限流只为挡噪音、省 CPU。
+ * 来源太多时挤掉最早的那个（不整个清空：换着 IP 来的不能借此把计数清零）。
  */
 function failGate() {
   const fails = new Map<string, { n: number; since: number }>();
@@ -81,17 +87,20 @@ function failGate() {
       const f = fails.get(ip);
       if (!f || Date.now() - f.since > 60_000) fails.set(ip, { n: 1, since: Date.now() });
       else f.n++;
-      if (fails.size > 10_000) fails.clear();
+      if (fails.size > 10_000) fails.delete(fails.keys().next().value!);
     },
   };
 }
 
-/** adapter 收得到的事件：只有自己那几条线的；审批只给一句「在等主人批」，不带参数（带线：一个桥开着好几条线时知道是哪条）。 */
-function forAdapter(e: HomeEvent, mine: (k: ThreadKey) => boolean): HomeEvent | undefined {
+/**
+ * adapter 收得到的事件（白名单）：只有自己那几条线的做完的轮、流式文字、一句「在等主人批」（不带参数；带线：一个桥开着好几条线时知道是哪条）。
+ * 主人域的再加工具调用和结果（是主人自己的工具，ACP 要显示）。快照（系统提示词、家里的事实、路径）、记忆、模型请求、思考一律不给。
+ */
+function forAdapter(e: HomeEvent, mine: (k: ThreadKey) => boolean, owner: boolean): HomeEvent | undefined {
   if (e.type === "turn-done") return mine(e.turn.key) ? e : undefined;
   if (e.type === "approval") return mine(e.approval.key) ? { type: "notice", text: `这一步在等主人批（#${e.approval.n}）`, key: e.approval.key } : undefined;
-  if (e.type === "event") return mine(e.key) && !e.event.type.startsWith("approval/") ? e : undefined;
-  if (e.type === "delta" || e.type === "resuming") return mine(e.key) ? e : undefined;
+  if (e.type === "delta") return mine(e.key) && e.delta.kind === "text" ? e : undefined;
+  if (e.type === "event") return owner && mine(e.key) && (e.event.type === "tool/call" || e.event.type === "tool/result") ? e : undefined;
   return undefined; // notice：全家的提醒，可能带别处的事
 }
 
@@ -107,7 +116,9 @@ export async function serveGateway(
   const route = async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? "/", "http://gateway");
     const ip = ipOf(req);
+    const over = gate.blocked(ip); // 进来时已经超了限：这次再没过认证就回 429
     const json = (code: number, value: unknown, headers: Record<string, string> = {}) => {
+      if (code === 401 && over) return void res.writeHead(429, { "content-type": "application/json; charset=utf-8", "retry-after": "60" }).end(JSON.stringify({ error: "认证失败太多次，过一分钟再试" }));
       res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers }).end(JSON.stringify(value));
     };
     const ctx: HttpCtx = {
@@ -117,9 +128,10 @@ export async function serveGateway(
       home,
       json,
       fail: () => gate.fail(ip),
+      clients: () => clients.list(),
       auth() {
         const m = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "");
-        const c = m && !gate.blocked(ip) ? clients.check(m[1]!) : undefined;
+        const c = m ? clients.check(m[1]!) : undefined;
         if (!c) gate.fail(ip);
         return c;
       },
@@ -143,14 +155,12 @@ export async function serveGateway(
         return Buffer.concat(chunks);
       },
     };
-    if (gate.blocked(ip)) return json(429, { error: "认证失败太多次，过一分钟再试" }, { "retry-after": "60" });
     for (const r of o.routes ?? []) if (await r(ctx)) return;
     json(404, { error: "没有这个地址" });
   };
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20 });
   server.on("upgrade", (req, socket, head) => {
-    if (gate.blocked(ipOf(req))) return socket.destroy();
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
   });
   await new Promise<void>((ok, fail) => server.once("error", fail).listen(o.port ?? 0, o.host ?? "127.0.0.1", () => ok()));
@@ -179,7 +189,7 @@ export async function serveGateway(
   // （每次都比：同一进程里吊销的，文件的修改时间已经被自己记下，看不出「变了」）
   const sweep = setInterval(() => {
     clients.reload();
-    for (const [ws, c] of who) if (c.name !== "owner" && !clients.list().some((r) => r.name === c.name && r.hash === c.hash)) ws.close(4003, "revoked");
+    for (const [ws, c] of who) if (revoked(clients.list(), c)) ws.close(4003, "revoked");
   }, 2000);
   sweep.unref();
 
@@ -207,7 +217,7 @@ export async function serveGateway(
       }
       if (!m || typeof m !== "object") return ws.close(4000, "bad message");
       if (!client) {
-        const c = m.type === "hello" && !gate.blocked(ipOf(req)) ? clients.check(m.token) : undefined;
+        const c = m.type === "hello" ? clients.check(m.token) : undefined;
         if (!c) {
           gate.fail(ipOf(req));
           return ws.close(4003, "bad token");
@@ -217,7 +227,7 @@ export async function serveGateway(
         clearTimeout(timer);
         const owner = c.role === "owner";
         unsub = home.subscribe((event) => {
-          const e = owner ? event : c.role === "adapter" ? forAdapter(event, mine) : undefined;
+          const e = owner ? event : c.role === "adapter" ? forAdapter(event, mine, c.scope?.trust === "owner") : undefined;
           if (e) send(ws, { type: "home", event: e });
         });
         send(ws, {
@@ -278,9 +288,10 @@ export async function serveGateway(
     const k = m as { key?: Partial<ThreadKey> };
     if (m.type === "send") {
       if (typeof m.text !== "string") throw new Error("send 要 text");
-      return sendAs(home, c, String(k.key?.persona), String(k.key?.thread), m.text, typeof m.opts?.msgId === "string" ? m.opts.msgId : undefined);
+      if (m.opts?.msgId !== undefined && (typeof m.opts.msgId !== "string" || !MSG_ID.test(m.opts.msgId))) throw new Error("msgId 只能是 1-128 个字母、数字、_ . : -");
+      return sendAs(home, c, String(k.key?.persona), String(k.key?.thread), m.text, m.opts?.msgId, clients.list());
     }
-    if (m.type === "abort") return void (await home.abort(keyAs(home, c, String(k.key?.persona), String(k.key?.thread))));
+    if (m.type === "abort") return void (await home.abort(keyAs(home, c, String(k.key?.persona), String(k.key?.thread), clients.list())));
     throw new Error(`${c.role} 不能 ${m.type}`);
   };
 
@@ -301,11 +312,16 @@ export async function serveGateway(
 /**
  * 某个客户端能用的线：adapter 只能用自己前缀下的；主人（没有范围）的协议调用走 owner 域。
  * trust 由网关定：主人域的给主人的 trust，访客域的是 <客户端名>:<前缀后面那段>。
+ * all：全部令牌记录。一条线归前缀最长的那个客户端（clients.json 里有旧版本留下的重叠前缀时，短的碰不了长的那些线）；
+ * adapter 也碰不了保留的线（主人令牌的 openai-/a2a-、主人私聊、渠道的线）。
  */
-export function keyAs(home: Home, c: ClientRecord, persona: string, thread: string): ThreadKey {
+export function keyAs(home: Home, c: ClientRecord, persona: string, thread: string, all: ClientRecord[] = []): ThreadKey {
   const prefix = c.scope?.threadPrefix ?? "";
   if (c.role === "node") throw new Error("设备节点不能发消息");
   if (!ID.test(thread) || !thread.startsWith(prefix)) throw new Error(`只能用 ${prefix} 开头的线`);
+  if (c.role === "adapter" && RESERVED_PREFIXES.some((p) => thread.startsWith(p))) throw new Error(`${thread} 是保留的线`);
+  const owner = all.find((r) => r.name !== c.name && r.scope && thread.startsWith(r.scope.threadPrefix) && r.scope.threadPrefix.length >= prefix.length);
+  if (owner) throw new Error(`${thread} 归 ${owner.name} 管`);
   if (!home.personas().some((p) => p.id === persona)) throw new Error(`没有分身 ${persona}`);
   if (c.role === "adapter" && thread === "owner-dm") throw new Error("不能用主人私聊");
   const trust = !c.scope || c.scope.trust === "owner" ? home.ownerDm(persona).trust : { kind: "visitor" as const, id: `${c.name}:${thread.slice(prefix.length)}` };
@@ -317,8 +333,8 @@ export function keyAs(home: Home, c: ClientRecord, persona: string, thread: stri
  * 但它可能刚读过恶意内容：这一轮往外发要主人批），asOwner 时算主人原话；访客域算渠道来的外人。
  * 一律 followUp（不插进正在跑的一轮）。msgId 加上客户端名做前缀，不会和别家的撞。
  */
-export function sendAs(home: Home, c: ClientRecord, persona: string, thread: string, text: string, msgId?: string): Promise<boolean> {
-  const key = keyAs(home, c, persona, thread);
+export function sendAs(home: Home, c: ClientRecord, persona: string, thread: string, text: string, msgId?: string, all: ClientRecord[] = []): Promise<boolean> {
+  const key = keyAs(home, c, persona, thread, all);
   const owner = !c.scope || c.scope.trust === "owner";
   const asOwner = c.role === "owner" || (owner && !!c.scope?.asOwner);
   return home.send(key, text, { source: asOwner ? "owner" : owner ? "event" : "channel", external: !asOwner, mode: "followUp", ...(msgId ? { msgId: `${c.name}:${msgId}` } : {}) });
@@ -346,6 +362,36 @@ export function waitTurn(home: Home, msgId: string, ms: number, signal?: AbortSi
   });
 }
 
+/**
+ * 重发（收件箱说见过这个 msgId）时那一轮的下落：做完的轮早被挤出 recentTurns（只留 200 个）也能从线的日志里找回来。
+ * 返回做完的轮；"pending"：还排着或还在跑（接着等）；undefined：日志里没有（说不清，别干等）。
+ */
+export function findTurn(home: Home, key: ThreadKey, msgId: string): TurnDone | "pending" | undefined {
+  const done = home.recentTurns().find((t) => t.msgIds.includes(msgId) && t.key.persona === key.persona && t.key.thread === key.thread);
+  if (done) return done;
+  const all = readLog(home.dataDir, key.persona, key.thread);
+  const q = all.findLast((e) => e.type === "inbox/queued" && e.msgId === msgId);
+  if (!q) return undefined;
+  const r = all.find((e) => e.type === "inbox/received" && e.queuedSeq === q.seq);
+  const end = r && all.find((e): e is Extract<HarnessEvent, { type: "turn/end" }> => e.type === "turn/end" && e.turn === r.turn);
+  return end ? turnOf(key, end, all) : "pending";
+}
+
+/** 一条线的整份日志（只读；写到一半的最后一行跳过）。 */
+function readLog(data: string | undefined, persona: string, thread: string): HarnessEvent[] {
+  const file = data && join(data, "threads", persona, `${thread}.jsonl`);
+  if (!file || !existsSync(file)) return [];
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .flatMap((line) => {
+      try {
+        return line ? [JSON.parse(line) as HarnessEvent] : [];
+      } catch {
+        return [];
+      }
+    });
+}
+
 /** 有哪些线：data/threads/<分身>/<线>.jsonl，按最近改动排。 */
 export function listThreads(data: string | undefined): { persona: string; thread: string; updated: string }[] {
   if (!data) return [];
@@ -362,19 +408,7 @@ export function listThreads(data: string | undefined): { persona: string; thread
 
 /** 一条线的日志（只读）：seq 小于 before 的最后 limit 条（最多 500）。 */
 export function readHistory(data: string | undefined, persona: string, thread: string, before?: number, limit = 200): HarnessEvent[] {
-  if (!data) return [];
-  const file = join(data, "threads", persona, `${thread}.jsonl`);
-  if (!existsSync(file)) return [];
-  const events: HarnessEvent[] = [];
-  for (const line of readFileSync(file, "utf8").split("\n")) {
-    if (!line) continue;
-    try {
-      const e = JSON.parse(line) as HarnessEvent;
-      if (before === undefined || e.seq < before) events.push(e);
-    } catch {
-      // 写到一半的最后一行
-    }
-  }
+  const events = readLog(data, persona, thread).filter((e) => before === undefined || e.seq < before);
   return events.slice(-Math.min(Math.max(1, limit), 500));
 }
 

@@ -5,7 +5,7 @@
  * 这一轮往外发东西要主人批）。不做模板：JSON 原文给模型，怎么读是模型的事。
  * 返回 202 只表示「收下了、落了盘」，不等这一轮做完。
  */
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { readJsonFile, writeJsonFile } from "@retinuum/core";
 import type { Route } from "@retinuum/home";
@@ -85,10 +85,15 @@ export function webhookRoute(data: string): Route {
       ctx.fail();
       return ctx.json(401, { error: "签名不对" }), true;
     }
+    if (!ctx.home.personas().some((p) => p.id === hook.persona)) {
+      ctx.fail();
+      return ctx.json(404, { error: `没有分身 ${hook.persona}` }), true;
+    }
     const event = (ctx.req.headers["x-github-event"] as string | undefined) ?? undefined;
     if (hook.events && event && !hook.events.includes(event)) return ctx.json(202, { accepted: false, reason: "这个事件不收" }), true;
     const delivery = (ctx.req.headers["x-github-delivery"] ?? ctx.req.headers["webhook-id"] ?? ctx.req.headers["idempotency-key"]) as string | undefined;
-    const id = delivery && /^[\w.:-]{1,128}$/.test(delivery) ? delivery : createHash("sha256").update(body).digest("hex").slice(0, 32);
+    // 只按发送方给的投递编号去重（平台重投）；没给就不去重：门铃、重复的告警，内容一样也是又一次
+    const id = !delivery ? randomUUID() : /^[\w.:-]{1,128}$/.test(delivery) ? delivery : createHash("sha256").update(delivery).digest("hex").slice(0, 32);
     const raw = body.toString("utf8");
     const text = `webhook ${hook.name}${event ? ` 事件 ${event}` : ""}\n${raw.length > MAX_TEXT ? raw.slice(0, MAX_TEXT) + `\n…（后面还有 ${raw.length - MAX_TEXT} 字没放进来）` : raw}`;
     const fresh = await ctx.home.send(ctx.home.ownerDm(hook.persona), text, { source: "event", external: true, mode: "followUp", msgId: `hook:${hook.name}:${id}` });

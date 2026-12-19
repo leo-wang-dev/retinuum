@@ -10,12 +10,12 @@ import { describe, expect, it } from "vitest";
 import { createMcpBridge } from "../src/bridge.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
-const llmOf = (brain: (ctx: Context) => string | AssistantMessage | Promise<string | AssistantMessage>): LlmClient => ({
+const llmOf = (brain: (ctx: Context, signal?: AbortSignal) => string | AssistantMessage | Promise<string | AssistantMessage>): LlmClient => ({
   modelId: "fake",
   contextWindow: 100_000,
   maxOutput: 1000,
-  async call(ctx) {
-    const r = await brain(ctx);
+  async call(ctx, { signal }) {
+    const r = await brain(ctx, signal);
     return typeof r === "string" ? fauxAssistantMessage(r) : r;
   },
 });
@@ -32,10 +32,10 @@ async function boot(brain: Parameters<typeof llmOf>[0], debounceMs = 0) {
 }
 
 /** 桥在本进程里跑，MCP 客户端走内存传输（等待时间可以调短）。 */
-async function inProcess(b: Awaited<ReturnType<typeof boot>>, waitMs: number) {
+async function inProcess(b: Awaited<ReturnType<typeof boot>>, waitMs: number, ticketMs?: number) {
   const gw = await connectGateway(b.url, b.token);
   const [ct, st] = InMemoryTransport.createLinkedPair();
-  await createMcpBridge(gw, { waitMs })().connect(st as never);
+  await createMcpBridge(gw, { waitMs, ...(ticketMs ? { ticketMs } : {}) })().connect(st as never);
   const client = new Client({ name: "test", version: "0" });
   await client.connect(ct);
   return { client, stop: async () => (await client.close(), await gw.stop()) };
@@ -73,6 +73,44 @@ describe("MCP bridge", () => {
     expect([textOf(r1), textOf(r2)]).toEqual(["答一", "答二"]);
     const turns = b.home.recentTurns().filter((x) => x.key.thread === "mcp-claude-main");
     expect(turns.map((x) => x.msgIds.length)).toEqual([1, 1]);
+    await stop();
+    await b.done();
+  }, 20_000);
+
+  it("a cancelled ask stops its turn and doesn't hold the queue", async () => {
+    let started = false;
+    const b = await boot(async (ctx, signal) => {
+      if (lastText(ctx).includes("二")) return "答二";
+      started = true;
+      await new Promise((r) => signal?.addEventListener("abort", r));
+      return fauxAssistantMessage("", { stopReason: "aborted" });
+    });
+    const { client, stop } = await inProcess(b, 10_000);
+    const ac = new AbortController();
+    const first = client.callTool({ name: "ask", arguments: { text: "问题一" } }, { signal: ac.signal }).catch(() => "cancelled");
+    const end = Date.now() + 5000;
+    while (!started && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    ac.abort();
+    expect(await first).toBe("cancelled");
+    const t0 = Date.now();
+    expect(textOf(await client.callTool({ name: "ask", arguments: { text: "问题二" } }))).toBe("答二");
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(b.home.recentTurns().find((t) => t.key.thread === "mcp-claude-main")!.stop).toBe("aborted");
+    await stop();
+    await b.done();
+  }, 30_000);
+
+  it("a ticket nobody comes back for expires", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const b = await boot(async () => (await gate, "晚了"));
+    const { client, stop } = await inProcess(b, 50, 200);
+    const ticket = /"ticket":"([^"]+)"/.exec(textOf(await client.callTool({ name: "ask", arguments: { text: "慢活" } })))![1]!;
+    await new Promise((r) => setTimeout(r, 300));
+    const r = await client.callTool({ name: "wait", arguments: { ticket } });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("没有这个 ticket");
+    release();
     await stop();
     await b.done();
   }, 20_000);

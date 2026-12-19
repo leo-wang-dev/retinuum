@@ -10,18 +10,24 @@ import type { GatewayHome, TurnDone } from "@retinuum/home";
 import { z } from "zod";
 
 interface Job {
+  persona: string;
   done: Promise<TurnDone>;
+  /** 调用方取消了这次 ask（MCP 的 notifications/cancelled）：还没轮到就不投，正在跑就叫停。 */
+  cancelled?: boolean;
   turn?: TurnDone;
+  /** 给出 ticket 的时间：过了 ticketMs 没人来取就作废（jobs 不会一直涨）。 */
+  at?: number;
   /** 这一轮里「在等主人批」的提醒。 */
   waits: string[];
 }
 
 /**
  * 一个桥进程只用一条线（<前缀>main），问题排队一个一个问：同一条线上同时来的几条会被收件箱合成一轮。
- * waitMs：一次工具调用最多等多久（客户端的工具调用超时多在一两分钟），没做完就给 ticket。
+ * waitMs：一次工具调用最多等多久（客户端的工具调用超时多在一两分钟），没做完就给 ticket；ticketMs：ticket 多久没人取就作废（默认 30 分钟）。
  */
-export function createMcpBridge(home: GatewayHome, o: { waitMs?: number } = {}): () => McpServer {
+export function createMcpBridge(home: GatewayHome, o: { waitMs?: number; ticketMs?: number } = {}): () => McpServer {
   const waitMs = o.waitMs ?? 50_000;
+  const ticketMs = o.ticketMs ?? 30 * 60_000;
   if (!home.scope) throw new Error("要用 adapter 令牌（pnpm gateway clients add <名字> --prefix mcp-<名字>- --trust owner）");
   const thread = `${home.scope.threadPrefix}main`;
   const jobs = new Map<string, Job>();
@@ -36,8 +42,9 @@ export function createMcpBridge(home: GatewayHome, o: { waitMs?: number } = {}):
   });
 
   const ask = (persona: string, text: string): Job => {
-    const job = { waits: [] as string[] } as Job;
+    const job = { persona, waits: [] as string[] } as Job;
     const run = async () => {
+      if (job.cancelled) throw new Error("调用方取消了");
       current = job;
       const msgId = randomUUID();
       const full = `${home.client}:${msgId}`;
@@ -69,6 +76,12 @@ export function createMcpBridge(home: GatewayHome, o: { waitMs?: number } = {}):
     return parts.join("\n\n");
   };
 
+  /** 调用方取消了 ask：不再占着队列。正在跑的叫停（这一轮以 aborted 结束，后面的接着问）。 */
+  const cancel = (job: Job) => {
+    job.cancelled = true;
+    if (current === job) void home.abort({ persona: job.persona, thread, trust: home.ownerDm(job.persona).trust }).catch(() => {});
+  };
+
   /** 等到做完或超时；超时给 ticket。等的时候每 10 秒发一次进度（支持「有进度就续期」的客户端不会超时）。 */
   const settle = async (ticket: string, job: Job, ctx: ServerContext) => {
     const token = ctx.mcpReq._meta?.progressToken;
@@ -84,6 +97,8 @@ export function createMcpBridge(home: GatewayHome, o: { waitMs?: number } = {}):
         jobs.delete(ticket);
         return { content: [{ type: "text" as const, text: answer(t, job.waits) }], isError: t.stop === "error" };
       }
+      for (const [k, j] of jobs) if (Date.now() - j.at! > ticketMs) jobs.delete(k);
+      job.at = Date.now();
       jobs.set(ticket, job);
       const waiting = job.waits.length ? `正在等主人在他的渠道里批 ${job.waits.join("、")}。` : "";
       return { content: [{ type: "text" as const, text: `分身还没做完。${waiting}过一会儿调用 wait，参数 {"ticket":"${ticket}"} 接着等结果。` }] };
@@ -104,7 +119,9 @@ export function createMcpBridge(home: GatewayHome, o: { waitMs?: number } = {}):
       async ({ text, persona }, ctx) => {
         const p = persona ?? "main";
         if (!home.personas().some((x) => x.id === p)) return { content: [{ type: "text", text: `没有分身 ${p}` }], isError: true };
-        return settle(randomUUID().slice(0, 8), ask(p, text), ctx);
+        const job = ask(p, text);
+        ctx.mcpReq.signal.addEventListener("abort", () => cancel(job), { once: true });
+        return settle(randomUUID().slice(0, 8), job, ctx);
       },
     );
     server.registerTool(
@@ -112,7 +129,8 @@ export function createMcpBridge(home: GatewayHome, o: { waitMs?: number } = {}):
       { description: "接着等 ask 返回的 ticket 的结果。", inputSchema: z.object({ ticket: z.string() }) },
       async ({ ticket }, ctx) => {
         const job = jobs.get(ticket);
-        if (!job) return { content: [{ type: "text", text: `没有这个 ticket（或已经取过结果）：${ticket}` }], isError: true };
+        if (job && Date.now() - job.at! > ticketMs) jobs.delete(ticket);
+        if (!job || !jobs.has(ticket)) return { content: [{ type: "text", text: `没有这个 ticket（或已经取过结果）：${ticket}` }], isError: true };
         return settle(ticket, job, ctx);
       },
     );
