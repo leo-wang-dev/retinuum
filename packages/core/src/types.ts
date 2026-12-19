@@ -11,7 +11,8 @@ export type StopReason = "done" | "budget" | "max_steps" | "loop_detected" | "er
 
 export type ApprovalChoice = "once" | "always" | "deny" | "expired" | "aborted";
 
-export type InboxSource = "owner" | "schedule" | "event" | "persona" | "approval";
+/** channel：渠道里不是主人的人说的（群成员、访客）。主人从渠道说的话还是 owner。 */
+export type InboxSource = "owner" | "schedule" | "event" | "persona" | "approval" | "channel";
 
 export type EventBody =
   /** 一件到达收件箱：先落盘再处理。不属于任何一轮，不进上下文；msgId 是渠道的消息编号，用来去重。 */
@@ -54,3 +55,9 @@ export type EventBody =
     };
 
 export type HarnessEvent = EventBody & ThreadKey & { seq: number; ts: string; turn?: number; step?: number };
+
+/** 一条线的工作目录：<workRoot>/<分身>/<线>/。线的 id 来自外面（群名等），每段转义，`..`、`/` 出不了 workRoot。 */
+export function threadWorkDir(workRoot: string, key: ThreadKey): string {
+  const seg = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, (c) => "%" + c.charCodeAt(0).toString(16));
+  return `${workRoot}/${seg(key.persona)}/${seg(key.thread)}`;
+}

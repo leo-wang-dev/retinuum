@@ -1,0 +1,10 @@
+{
+  "name": "@retinuum/wecom",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@retinuum/channel-wecom": "workspace:*",
+    "@retinuum/home": "workspace:*"
+  }
+}

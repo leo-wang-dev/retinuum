@@ -1,0 +1,262 @@
+/**
+ * 企微智能机器人渠道：长连接推来的消息 → 公共渠道（@retinuum/channel），公共渠道要发的 → 企微。
+ * 往哪条线、回复给谁、推送、审批都在公共渠道里；这里只管企微的收发。
+ *
+ * 回复：企微的「回复」是用收到那条消息的 req_id 发流式消息（stream）。流式消息开了 10 分钟内必须结束
+ * （YOS 11-30 燕麦实测硬上限，过了报 expired 也续不上），超过就只能主动发（aibot_send_msg）。所以：
+ * - 收到要处理的消息：先回一个「正在处理…」的流式气泡（working）。
+ * - 这一轮结束、离收到不到 9 分钟：把气泡改成最终回复并结束；企微拒了（过期等）就主动发。
+ * - 到 9 分钟还没结束：先把气泡收尾（不然一直转圈，YOS 7348dd8），结果出来后主动发（YOS ff5c1f0）。
+ * - 中途插进来的几条各有一个气泡，回复只回最后一条：前面的气泡跟着收尾。
+ * - 渠道重启后不知道 req_id 了：主动发。
+ * 主动发要对方先给机器人发过消息（企微的规定）；主人私聊推送、审批也是主动发。
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { approvalText, createChannel, type ChannelMessage, type ChannelOptions, type Target } from "@retinuum/channel";
+import { downloadMedia } from "./media.ts";
+import { parseBody } from "./parse.ts";
+import { WecomError, type WecomFrame, type WecomSocket } from "./socket.ts";
+
+export interface WecomConnectorOptions extends Omit<ChannelOptions, "name" | "out" | "ownerId" | "ownerHint"> {
+  socket: Pick<WecomSocket, "request">;
+  botId: string;
+  /** 主人在企微里的 userid（机器人看到的那个；没设时私聊机器人它会告诉你）。 */
+  ownerUserId?: string;
+  fetch?: typeof fetch;
+  /** 回复窗口：收到消息多久内还能用流式气泡回，默认 9 分钟（企微上限 10 分钟）。 */
+  replyWindowMs?: number;
+  /** 一条消息的附件合计最多多少字节（默认 30MB）。 */
+  maxMediaBytes?: number;
+}
+
+/** 一段最多多少字：流式和 markdown 都是最多 20480 字节，一个 UTF-16 单元最多 3 字节。 */
+export const WECOM_MAX_TEXT = 6000;
+export const WORKING_TEXT = "正在处理…";
+export const CLOSED_NOTE = "（处理时间较长，结果好了另外发）";
+export const MERGED_NOTE = "（和后面的消息一起回复）";
+/** 记住多少个会话是单聊还是群（最久没动静的先忘）。 */
+export const MAX_CHATS = 1000;
+
+const ID = /^[\w.@-]{1,128}$/;
+/** 消息 id 不是字母数字的（企微有的 msgid 带 / + =）：换成它的哈希，去重照样认。 */
+const safeId = (id: string) => (ID.test(id) ? id : `h${createHash("sha256").update(id).digest("hex").slice(0, 40)}`);
+
+interface Inbound {
+  reqId: string;
+  at: number;
+  conversation: string;
+  streamId?: string;
+  closed?: boolean;
+  timer?: NodeJS.Timeout;
+}
+
+export function createWecomConnector(o: WecomConnectorOptions) {
+  const { socket } = o;
+  const log = o.log ?? (() => {});
+  const windowMs = o.replyWindowMs ?? 9 * 60_000;
+  const inbound = new Map<string, Inbound>();
+  const chatTypes = new Map<string, 1 | 2>();
+
+  const fresh = (e: Inbound | undefined): e is Inbound => !!e && !e.closed && Date.now() - e.at < windowMs;
+  const stream = (e: Inbound, content: string, finish: boolean) =>
+    socket.request("aibot_respond_msg", { msgtype: "stream", stream: { id: (e.streamId ??= `s${randomUUID().replace(/-/g, "")}`), finish, content } }, e.reqId);
+  // chat_type 1 单聊 2 群；不给时企微先按群找（官方文档建议写上，YOS 没写）
+  const send = (chatid: string, body: object) => {
+    const t = chatid === o.ownerUserId ? 1 : chatTypes.get(chatid);
+    return socket.request("aibot_send_msg", { chatid, ...(t ? { chat_type: t } : {}), ...body });
+  };
+  const markdown = (chatid: string, content: string) => send(chatid, { msgtype: "markdown", markdown: { content } });
+  const forget = (key: string, e: Inbound) => {
+    clearTimeout(e.timer);
+    inbound.delete(key);
+  };
+  /** 收尾一个还在转的气泡（失败只记一笔：气泡 10 分钟后企微自己会结束）。 */
+  const close = (e: Inbound, note: string) => {
+    e.closed = true;
+    clearTimeout(e.timer);
+    return stream(e, note, true).then(
+      () => {},
+      (err) => log(`气泡收尾失败：${err instanceof Error ? err.message : err}`),
+    );
+  };
+
+  async function reply(to: Target, text: string) {
+    const key = to.messageId ? `${to.conversation}:${to.messageId}` : "";
+    const e = inbound.get(key);
+    if (e) forget(key, e);
+    if (fresh(e)) {
+      // 这一轮前面几条消息的气泡跟着收尾
+      for (const [k, x] of inbound)
+        if (x.conversation === e.conversation && x.streamId && !x.closed && x.at <= e.at) {
+          forget(k, x);
+          await close(x, MERGED_NOTE);
+        }
+      try {
+        await stream(e, text, true);
+        return;
+      } catch (err) {
+        // 企微明确拒了（过期之类）：主动发。超时、断线不知道发没发出去，不重发
+        if (!(err instanceof WecomError)) throw err;
+        log(`回复被拒，改主动发：${err.message}`);
+      }
+    }
+    await markdown(to.conversation, text);
+  }
+
+  const make = () => createChannel({
+    ...o,
+    name: "wecom",
+    ownerId: o.ownerUserId,
+    ownerHint: (id) => `还没设置主人。是你的话，把 WECOM_OWNER_USERID 设成 ${id} 后重启企微连接器。`,
+    out: {
+      maxText: WECOM_MAX_TEXT,
+      reply,
+      async toOwner(text) {
+        await markdown(o.ownerUserId!, text);
+      },
+      async approvalCard(a, how) {
+        // 详情发一条 markdown（卡片的字段放不下写文件的整段内容），按钮另一张卡；卡片发不出去时文字照样能批
+        await markdown(o.ownerUserId!, `需要你确认 #${a.n}\n${approvalText(a)}\n${how}`);
+        const key = (c: string) => `rt_approve:${a.n}:${c}`;
+        await send(o.ownerUserId!, {
+          msgtype: "template_card",
+          template_card: {
+            card_type: "button_interaction",
+            main_title: { title: `需要你确认 #${a.n}`, desc: a.name },
+            task_id: `rt_${a.n}_${randomUUID().slice(0, 8)}`,
+            button_list: [
+              { text: "允许这次", key: key("once") },
+              { text: "以后都允许", key: key("always") },
+              { text: "拒绝", key: key("deny"), style: 2 },
+            ],
+          },
+        }).catch((err) => log(`审批卡片没发出去（回文字也能批）：${err instanceof Error ? err.message : err}`));
+        return undefined;
+      },
+      async working(to) {
+        const key = `${to.conversation}:${to.messageId}`;
+        const e = inbound.get(key);
+        if (!fresh(e) || e.streamId) return;
+        const sent = stream(e, WORKING_TEXT, false);
+        // 到 9 分钟还没回：先收尾，结果出来后主动发
+        e.timer = setTimeout(() => void close(e, CLOSED_NOTE), Math.max(0, e.at + windowMs - Date.now()));
+        e.timer.unref?.();
+        await sent;
+      },
+    },
+  });
+  let channel = make();
+  let started = false;
+  let restarting = Promise.resolve();
+
+  /**
+   * 长连接连上（第一次和每次重连）时调：开始听家里的事件，补发没发出去的回复和审批卡。
+   * 再调时换一个新的公共渠道：它只在创建时看「是不是第一次开这个渠道」，第一次开的那个进程里
+   * 重新 start 会把断线期间没发出去的当成旧的跳过。
+   */
+  function start(): Promise<void> {
+    if (!started) {
+      started = true;
+      channel.start();
+      return Promise.resolve();
+    }
+    return (restarting = restarting.then(async () => {
+      await channel.stop();
+      channel = make();
+      channel.start();
+    }));
+  }
+
+  async function files(media: ReturnType<typeof parseBody>["media"]): Promise<NonNullable<ChannelMessage["files"]>> {
+    // 下载地址 5 分钟就失效，而且真实文件名只在响应头里：收到就下载。一个一个下，合计不超过 maxMediaBytes（都在内存里）
+    let left = o.maxMediaBytes ?? 30 * 1024 * 1024;
+    const out: NonNullable<ChannelMessage["files"]> = [];
+    for (const x of media) {
+      try {
+        if (left <= 0) throw new Error("这条消息的附件合计太大");
+        const got = await downloadMedia(x.url, x.aeskey, { fetch: o.fetch, maxBytes: left });
+        left -= got.data.length;
+        const name = !got.filename ? x.name : x.name.startsWith("quote-") ? `quote-${got.filename}` : got.filename;
+        out.push({ name, kind: x.kind, save: (dest: string) => writeFile(dest, got.data, { flag: "wx", mode: 0o600 }) });
+      } catch (err) {
+        const why = err instanceof Error ? err : new Error(String(err));
+        out.push({ name: x.name, kind: x.kind, save: () => Promise.reject(why) });
+      }
+    }
+    return out;
+  }
+
+  /** 卡片按钮：只有主人点的算；答完把卡片改成结果（要在 5 秒内用这次事件的 req_id 改）。 */
+  async function onCardEvent(f: WecomFrame) {
+    const ev = f.body?.event ?? {};
+    const key = String(ev.event_key ?? ev.template_card_event?.event_key ?? "");
+    const task = String(ev.task_id ?? ev.template_card_event?.task_id ?? "");
+    const m = /^rt_approve:(\d+):(once|always|deny)$/.exec(key);
+    if (!m) return;
+    const r = channel.answer(Number(m[1]), m[2] as "once" | "always" | "deny", String(f.body?.from?.userid ?? ""));
+    if (r.text === "只有主人能批") return;
+    await socket.request(
+      "aibot_respond_update_msg",
+      { response_type: "update_template_card", template_card: { card_type: "text_notice", main_title: { title: `需要你确认 #${m[1]}`, desc: r.text }, task_id: task } },
+      f.headers.req_id,
+    );
+  }
+
+  /** 长连接推来的一帧（消息或事件）。 */
+  async function onFrame(f: WecomFrame): Promise<void> {
+    if (f.cmd === "aibot_event_callback") {
+      const type = f.body?.event?.eventtype;
+      if (type === "template_card_event") await onCardEvent(f);
+      return;
+    }
+    if (f.cmd !== "aibot_msg_callback") return;
+    const b = f.body ?? {};
+    const reqId = f.headers?.req_id;
+    const from = String(b.from?.userid ?? "");
+    const rawId = String(b.msgid ?? "");
+    if (!reqId || !from || !rawId) return;
+    if (from === o.botId) return; // 自己发的不处理
+    const group = b.chattype === "group";
+    // 私聊的回调没有 chatid：会话就是对方的 userid（主动发时 chatid 也填 userid）
+    const conversation = group ? String(b.chatid ?? "") : from;
+    if (!ID.test(conversation)) return;
+    const messageId = safeId(rawId);
+    const p = parseBody(b);
+    if (!p.text && !p.quote && !p.media.length) return;
+
+    const now = Date.now();
+    for (const [k, x] of inbound) if (now - x.at > windowMs + 60_000) forget(k, x);
+    const key = `${conversation}:${messageId}`;
+    // 平台重推的同一条：留第一次的 req_id（那边可能已经开了气泡）
+    if (!inbound.has(key)) inbound.set(key, { reqId, at: now, conversation });
+    chatTypes.delete(conversation); // 重新放到最后：最久没动静的先被挤掉
+    if (chatTypes.size >= MAX_CHATS) chatTypes.delete(chatTypes.keys().next().value!);
+    chatTypes.set(conversation, group ? 2 : 1);
+    // 公共层肯定不收的（陌生人私聊而没开访客、没设主人、名单外的群）不下载附件：它只回一句或不理
+    const taken = group ? !o.listedGroupsOnly || !!o.groups?.[conversation] : !!o.ownerUserId && (from === o.ownerUserId || (!!o.allowVisitors && ID.test(from)));
+
+    await channel.receive({
+      conversation,
+      messageId,
+      sender: from,
+      group,
+      // 群里只有 @ 了机器人的消息才会推过来
+      mentioned: group,
+      // 只引用、没写字（YOS：纯引用不能丢）：公共层没有正文就不投，补一句
+      text: p.text || (p.quote ? "[引用了一条消息]" : ""),
+      quote: p.quote,
+      files: taken ? await files(p.media) : [],
+    });
+  }
+
+  return {
+    onFrame,
+    start,
+    async stop() {
+      for (const x of inbound.values()) clearTimeout(x.timer);
+      await restarting;
+      await channel.stop();
+    },
+  };
+}

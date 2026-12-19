@@ -19,7 +19,7 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { createLlmClient, loadModels, resolveModel, type HarnessEvent, type ThreadKey } from "@retinuum/core";
-import { bootOptions, connectGateway, gatewayToken, startHome, type HomeEvent } from "@retinuum/home";
+import { bootOptions, connectGateway, gatewayToken, startHome, type Approval, type HomeEvent } from "@retinuum/home";
 import { MAIN } from "@retinuum/persona";
 
 const { values } = parseArgs({
@@ -48,7 +48,6 @@ let current = MAIN; // 现在和哪个分身说话
 const busy = new Set<string>(); // 正在跑一轮的线
 // 在等主人回答的审批。每张卡有编号；只有一张时回 y/a/n，好几张时要写编号（y 2），免得批错线
 const pendingApprovals: { key: ThreadKey; seq: number; n: number }[] = [];
-let cardNo = 0;
 let midLine = false;
 const print = (s: string) => {
   if (midLine) process.stdout.write("\n");
@@ -79,15 +78,6 @@ function show(k: ThreadKey, e: HarnessEvent) {
     case "inbox/received":
       if (e.source !== "owner") print(dim(`${p}[${e.source === "schedule" ? "定时任务到点" : `收到 ${e.source}`}] ${clip(e.text)}`));
       break;
-    case "approval/requested": {
-      const n = ++cardNo;
-      pendingApprovals.push({ key: k, seq: e.seq, n });
-      // 写文件的卡整段给主人看：写的可能是分身的做法（AGENT.md），会成为它长期的提示词
-      const args = e.name === "write" || e.name === "edit" ? JSON.stringify(e.args, null, 2) : clip(JSON.stringify(e.args), 200);
-      const how = pendingApprovals.length > 1 ? `现在有 ${pendingApprovals.length} 张卡在等，回 y ${n} / a ${n} / n ${n}` : "回 y 这次允许 / a 以后都允许 / n 拒绝";
-      print(yellow(`${p}[需要你确认 #${n}] ${e.name} ${args}\n  原因：${e.reason}\n  ${how}`));
-      break;
-    }
     case "approval/answered": {
       const i = pendingApprovals.findIndex((a) => label(a.key) === label(k) && a.seq === e.requestSeq);
       if (i >= 0) pendingApprovals.splice(i, 1);
@@ -124,9 +114,18 @@ const home = await (values.connect
   process.exit(1);
 });
 // 连网关时，之前就在等的审批补成卡片
-for (const a of home.pending()) show(a.key, { type: "approval/requested", seq: a.seq, name: a.name, args: a.args, reason: a.reason } as HarnessEvent);
+function card(a: Approval) {
+  pendingApprovals.push({ key: a.key, seq: a.seq, n: a.n });
+  // 写文件的卡整段给主人看：写的可能是分身的做法（AGENT.md），会成为它长期的提示词
+  const args = a.name === "write" || a.name === "edit" ? JSON.stringify(a.args, null, 2) : clip(JSON.stringify(a.args), 200);
+  const how = pendingApprovals.length > 1 ? `现在有 ${pendingApprovals.length} 张卡在等，回 y ${a.n} / a ${a.n} / n ${a.n}` : "回 y 这次允许 / a 以后都允许 / n 拒绝";
+  print(yellow(`${tag(a.key)}[需要你确认 #${a.n}] ${a.name} ${args}\n  原因：${a.reason}\n  ${how}`));
+}
+for (const a of home.pending()) card(a);
 const onHome = (e: HomeEvent) => {
   if (e.type === "notice") print(yellow(`[提醒] ${e.text}`));
+  else if (e.type === "approval") card(e.approval);
+  else if (e.type === "turn-done") return;
   else if (e.type === "resuming") print(dim(`${tag(e.key)}[上次有一轮没跑完，先接着跑完]`));
   else if (e.type === "delta") {
     if (e.delta.kind === "text" && isCurrent(e.key)) {

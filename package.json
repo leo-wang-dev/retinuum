@@ -8,7 +8,15 @@
     "rt-trace": "tsx packages/core/bin/trace.ts",
     "compact-eval": "tsx apps/compact-eval/src/main.ts",
     "chat": "tsx apps/chat/src/main.ts",
-    "gateway": "tsx apps/gateway/src/main.ts"
+    "gateway": "tsx apps/gateway/src/main.ts",
+    "feishu": "tsx apps/feishu/src/main.ts",
+    "dingtalk": "tsx apps/dingtalk/src/main.ts",
+    "wecom": "tsx apps/wecom/src/main.ts",
+    "email": "tsx apps/email/src/main.ts",
+    "wechat": "tsx apps/wechat/src/main.ts",
+    "worktool": "tsx apps/worktool/src/main.ts",
+    "hxa": "tsx apps/hxa/src/main.ts",
+    "e2s": "tsx apps/e2s/src/main.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

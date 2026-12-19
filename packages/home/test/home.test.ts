@@ -85,3 +85,12 @@ describe("home", () => {
     await home.stop();
   });
 });
+
+describe("threadFacts", () => {
+  it("says what kind of chat it is for group and visitor threads, nothing for the owner's", async () => {
+    const { threadFacts } = await import("../src/index.ts");
+    expect(threadFacts({ persona: "main", thread: "owner-dm", trust: { kind: "owner", id: "leo" } })).toBe("");
+    expect(threadFacts({ persona: "main", thread: "feishu-oc_1", trust: { kind: "group", id: "oc_1" } })).toContain("不是主人");
+    expect(threadFacts({ persona: "main", thread: "feishu-dm-ou_1", trust: { kind: "visitor", id: "ou_1" } })).toContain("访客");
+  });
+});

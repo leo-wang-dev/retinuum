@@ -1,0 +1,10 @@
+{
+  "name": "@retinuum/dingtalk",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@retinuum/channel-dingtalk": "workspace:*",
+    "@retinuum/home": "workspace:*"
+  }
+}

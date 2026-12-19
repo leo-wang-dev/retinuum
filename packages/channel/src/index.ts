@@ -1,0 +1,370 @@
+/**
+ * 渠道的公共部分：各渠道（飞书、钉钉、企微、邮箱……）只管把消息收进来、把文字发出去，
+ * 往哪条线、回复给谁、推什么给主人、审批怎么批，都在这里。接的是 Home（本进程的，或经网关连上的）。
+ *
+ * 往哪条线：
+ * - 主人私聊 → main 和主人的私聊（和终端是同一条线）；来源 owner。
+ * - 别人私聊 → 默认不接（回一句只服务主人）；allowVisitors 时进这个人的访客线，来源 channel、按外部内容。
+ * - 群里 @ 机器人 → 这个群的线（默认归 main，groups 可指定分身）；不是主人说的来源 channel、按外部内容。
+ *   没 @ 的群消息先攒着（每个群最多 20 条），下次有人 @ 时作为前情单独投一件。
+ * - 被引用的消息单独投一件、按外部内容（不算进主人的原话）。
+ *
+ * 回复发到哪：消息编号写成 <渠道>:<会话>:<消息>，Home 每轮结束给出这一轮收到了哪些消息和最终回复（turn-done），
+ * 渠道据此回到这一轮最后一条本渠道的消息。不在内存里记：网关或渠道重启后，没发出去的回复据 recentTurns 补发，
+ * 发过的记在 <data>/channels/<渠道>.json。
+ * - 这一轮没有任何渠道来的消息、但有定时任务或别的分身来信 → 推到主人私聊（push 的渠道才推；同时开几个渠道时只让一个推）。
+ * - 只有主人在终端说的话 → 不推。
+ *
+ * 审批（push 的渠道）：发到主人私聊，带编号；有卡片按钮的渠道用按钮，都能回 `y 3` / `a 3` / `n 3`（编号必须带：
+ * 单回一个 y 可能是在回答模型的「要继续吗」）。编号由 Home 统一编、存盘，终端和各渠道是同一个号。
+ */
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { threadWorkDir, type ApprovalChoice, type ThreadKey } from "@retinuum/core";
+import type { Approval, Home, HomeEvent, TurnDone } from "@retinuum/home";
+
+/** 渠道收到的一条消息（已经解析成文字）。 */
+export interface ChannelMessage {
+  /** 会话 id（群或私聊）；只能是字母数字和 _-.@，否则不处理。 */
+  conversation: string;
+  messageId: string;
+  sender: string;
+  senderName?: string;
+  group: boolean;
+  /** 群里是否 @ 了机器人。 */
+  mentioned?: boolean;
+  text: string;
+  /** 被引用的那条消息的文字。 */
+  quote?: string;
+  /** 附件：渠道给出下载办法，这里决定存哪（这条线的工作目录下的 files/）。 */
+  files?: { name: string; kind: "图片" | "文件" | "语音" | "视频"; save(dest: string): Promise<void> }[];
+}
+
+/** 回到哪：会话 +（可选）回复哪条消息。 */
+export interface Target {
+  conversation: string;
+  messageId?: string;
+}
+
+/** 各渠道要提供的：怎么发。 */
+export interface ChannelOutbound {
+  /** 在会话里回一段文字（已按 maxText 切好）。回复不了那条消息时渠道自己退回在会话里新发。 */
+  reply(to: Target, text: string): Promise<void>;
+  /** 发到主人私聊。 */
+  toOwner(text: string): Promise<void>;
+  /** 一段最多多少字，默认 4000。 */
+  maxText?: number;
+  /** 有卡片按钮的渠道：发审批卡，返回以后改卡用的编号。按钮回来时调 channel.answer(n, choice, 谁点的)。 */
+  approvalCard?(a: Approval, howToAnswer: string): Promise<string | undefined>;
+  /** 审批答完了，把卡改成结果。 */
+  approvalDone?(handle: string, a: Pick<Approval, "n">, result: string): Promise<void>;
+  /** 收到要处理的消息时给个「在处理」的提示（飞书点表情、钉钉/企微的输入中……）。 */
+  working?(to: Target): Promise<void>;
+}
+
+export interface ChannelOptions {
+  home: Home;
+  /** 渠道名：feishu、dingtalk……（只能字母数字）。 */
+  name: string;
+  /** 数据目录：附件存到线的工作目录下，发过的回复记在 channels/<name>.json。 */
+  data: string;
+  out: ChannelOutbound;
+  /** 主人在这个渠道的 id。没设时私聊只回一句怎么设。 */
+  ownerId?: string;
+  /** 没设主人时回给私聊的人的话（告诉他怎么设，比如「把 FEISHU_OWNER_OPEN_ID 设成 …」）。 */
+  ownerHint?: (sender: string) => string;
+  /** 群 → 分身；没列的群归 main。 */
+  groups?: Record<string, string>;
+  /** 只接 groups 里列了的群（默认任何把机器人拉进去的群都接）。 */
+  listedGroupsOnly?: boolean;
+  /** 群里只在被 @ 时回，默认 true。 */
+  requireMention?: boolean;
+  /** 接不接陌生人私聊，默认不接。 */
+  allowVisitors?: boolean;
+  /** 主人私聊的推送、提醒、审批走不走这个渠道，默认走。同时开几个渠道时只让一个推。 */
+  push?: boolean;
+  log?: (s: string) => void;
+}
+
+const BUFFER_LINES = 20;
+const ID = /^[\w.@-]{1,128}$/;
+const keyStr = (k: ThreadKey) => `${k.persona}/${k.thread}`;
+export const CHOICE_TEXT: Record<ApprovalChoice, string> = { once: "已允许这一次", always: "已允许，以后都不再问", deny: "已拒绝", expired: "超时没回，按拒绝处理", aborted: "这一轮被中断了" };
+const STOP_TEXT: Partial<Record<TurnDone["stop"], string>> = {
+  budget: "今天的预算用完了，这件事没做完。",
+  error: "出错了，这件事没做完。",
+  max_steps: "步数到上限了，这件事没做完。",
+  loop_detected: "原地打转了，先停下。",
+  context_full: "对话太长了，这件事没做完。",
+};
+
+/** 长文按段切开；尽量在换行处切，不把 emoji 切成两半。 */
+export function chunks(text: string, max = 4000): string[] {
+  const out: string[] = [];
+  let rest = text;
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf("\n", max);
+    if (cut < max * 0.55) cut = max;
+    const code = rest.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut--;
+    out.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\n/, "");
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+/** 审批卡上的文字（有按钮的渠道也用它做正文）。 */
+export function approvalText(a: Approval): string {
+  const where = a.key.thread === "owner-dm" ? a.key.persona : `${a.key.persona} · ${a.key.thread}`;
+  // 写文件的卡整段给主人看：写的可能是分身的做法（AGENT.md），会成为它长期的提示词
+  const args = JSON.stringify(a.args, null, 2);
+  const shown = a.name === "write" || a.name === "edit" ? args : args.length > 600 ? args.slice(0, 600) + "…" : args;
+  return `**${a.name}**（${where}）\n\`\`\`\n${shown}\n\`\`\`\n原因：${a.reason}`;
+}
+
+const safeName = (s: string) => s.replace(/[^\w.\u4e00-\u9fff-]/g, "_").replace(/^\.+/, "_").slice(0, 80) || "file";
+// 别人的名字和话里冒充主人的标记去掉（主人说的话单独投、不包外部标记）
+const unOwner = (s: string) => s.replace(/[\u200b-\u200f\u2060\ufeff]/g, "").replace(/[（(【\[]\s*主\s*人\s*[）)】\]]/g, "");
+
+export function createChannel(o: ChannelOptions) {
+  const { home, out, name } = o;
+  if (!/^[a-z0-9]+$/.test(name)) throw new Error(`渠道名只能是小写字母和数字：${name}`);
+  const log = o.log ?? (() => {});
+  const push = o.push ?? true;
+  const requireMention = o.requireMention ?? true;
+  const max = out.maxText ?? 4000;
+  const buffers = new Map<string, string[]>();
+  const chains = new Map<string, Promise<unknown>>();
+  const storeFile = join(o.data, "channels", `${name}.json`);
+  let fresh = !existsSync(storeFile);
+  // cards：审批编号 → 卡（handle 空 = 还在发）
+  const store: { delivered: string[]; cards: Record<string, { handle: string; key: string; seq: number }> } = fresh ? { delivered: [], cards: {} } : JSON.parse(readFileSync(storeFile, "utf8"));
+  const sending = new Set<string>();
+  const save = () => {
+    try {
+      mkdirSync(join(o.data, "channels"), { recursive: true });
+      if (store.delivered.length > 500) store.delivered.splice(0, store.delivered.length - 500);
+      writeFileSync(storeFile, JSON.stringify(store));
+    } catch (err) {
+      log(`渠道记录没存上：${err instanceof Error ? err.message : err}`);
+    }
+  };
+
+  /** 同一条线的发送排队，保证先后。结果：发出去了没有。 */
+  const serial = (k: string, job: () => Promise<unknown>): Promise<boolean> => {
+    const next = (chains.get(k) ?? Promise.resolve(true)).then(job).then(
+      () => true,
+      (err) => (log(`发送出错：${err instanceof Error ? err.message : err}`), false),
+    );
+    chains.set(k, next);
+    void next.then(() => chains.get(k) === next && chains.delete(k)); // 排空了就不留着
+    return next;
+  };
+  const replyAll = async (to: Target, text: string) => {
+    for (const [i, p] of chunks(text, max).entries()) await out.reply(i === 0 ? to : { conversation: to.conversation }, p);
+  };
+  const ownerAll = async (text: string) => {
+    for (const p of chunks(text, max)) await out.toOwner(p);
+  };
+  const msgIdOf = (m: Pick<ChannelMessage, "conversation" | "messageId">) => `${name}:${m.conversation}:${m.messageId}`;
+
+  async function saveFiles(key: ThreadKey, m: ChannelMessage): Promise<string[]> {
+    const lines: string[] = [];
+    for (const [i, f] of (m.files ?? []).entries()) {
+      const base = threadWorkDir(join(o.data, "work"), key);
+      const dir = join(base, "files");
+      const dest = join(dir, `${safeName(m.messageId)}-${i}-${safeName(f.name)}`);
+      try {
+        mkdirSync(dir, { recursive: true });
+        // files/ 在这条线能写的地方：被换成指向别处的链接时不写（否则附件能写到工作目录外面）
+        if (realpathSync(dir) !== join(realpathSync(base), "files")) throw new Error("附件目录不对");
+        // 同一条消息又推了一次：文件已经在了，不再下
+        if (!existsSync(dest)) await f.save(dest);
+        lines.push(`[${f.kind} ${f.name}，已存到 ${dest}]`);
+      } catch (err) {
+        log(`附件没下载下来：${err instanceof Error ? err.message : err}`);
+        lines.push(`[${f.kind} ${f.name}（没下载下来）]`);
+      }
+    }
+    return lines;
+  }
+
+  async function deliverTo(key: ThreadKey, m: ChannelMessage, text: string, opts: { owner: boolean; withBacklog?: boolean }) {
+    const files = await saveFiles(key, m);
+    const body = [text, ...files].filter(Boolean).join("\n") || (m.quote ? "[只引用了一条消息，没写别的]" : "");
+    if (!body) return;
+    const msgId = msgIdOf(m);
+    if (m.quote) await home.send(key, `被引用的消息：${m.quote.slice(0, 1000)}`, { source: "channel", external: true, msgId: `${msgId}#quote` });
+    // 带着引用或前情时不插进正在跑的一轮（插进去的只有主人的话，引用会落到下一轮，回两遍），和它们一起排到下一轮
+    const mode = m.quote || opts.withBacklog ? ("followUp" as const) : undefined;
+    const accepted = await home.send(key, body, opts.owner ? { source: "owner", msgId, mode } : { source: "channel", external: true, msgId, mode });
+    if (accepted && out.working) void out.working({ conversation: m.conversation, messageId: m.messageId }).catch(() => {});
+  }
+
+  /** 渠道收到一条消息。 */
+  async function receive(m: ChannelMessage): Promise<void> {
+    if (!ID.test(m.conversation) || !ID.test(m.messageId)) return;
+    const isOwner = !!o.ownerId && m.sender === o.ownerId;
+    const who = isOwner ? m.senderName ?? "主人" : unOwner(m.senderName ?? m.sender.slice(-6));
+    const to = { conversation: m.conversation, messageId: m.messageId };
+
+    if (!m.group) {
+      if (!o.ownerId) {
+        log(`还没设主人：给机器人发私聊的人 id 是 ${m.sender}`);
+        await out.reply(to, o.ownerHint?.(m.sender) ?? `还没设置主人。是你的话，把主人 id 设成 ${m.sender} 后重启。`);
+        return;
+      }
+      if (isOwner) {
+        if (push && (await textApproval(m.text, to))) return;
+        await deliverTo(home.ownerDm("main"), m, m.text, { owner: true });
+        return;
+      }
+      if (!o.allowVisitors || !ID.test(m.sender)) {
+        await out.reply(to, "我是私人助理，只服务我的主人。");
+        return;
+      }
+      // 访客线 <渠道>-dm-…，群线 <渠道>-g-…：两种 id 撞不上
+      const key: ThreadKey = { persona: "main", thread: `${name}-dm-${m.sender}`, trust: { kind: "visitor", id: `${name}:${m.sender}` } };
+      await deliverTo(key, m, `[${who}] ${unOwner(m.text)}`, { owner: false });
+      return;
+    }
+
+    if (o.listedGroupsOnly && !o.groups?.[m.conversation]) return;
+    const persona = o.groups?.[m.conversation] ?? "main";
+    if (requireMention && !m.mentioned) {
+      const b = buffers.get(m.conversation) ?? [];
+      buffers.delete(m.conversation); // 重新放到最后：最久没动静的群先被挤掉
+      if (buffers.size >= 500) buffers.delete(buffers.keys().next().value!);
+      const files = (m.files ?? []).map((f) => `[${f.kind} ${f.name}]`).join(" "); // 没 @ 的不下载附件，只记有过
+      const line = `${isOwner ? m.text : unOwner(m.text)}${files ? " " + files : ""}`;
+      b.push(`[${who}${isOwner ? "（主人）" : ""}] ${line.length > 1000 ? line.slice(0, 1000) + "…" : line}`);
+      if (b.length > BUFFER_LINES) b.shift();
+      buffers.set(m.conversation, b);
+      return;
+    }
+    const key: ThreadKey = { persona, thread: `${name}-g-${m.conversation}`, trust: { kind: "group", id: `${name}:${m.conversation}` } };
+    const before = buffers.get(m.conversation) ?? [];
+    buffers.delete(m.conversation);
+    // 前情单独投一件（按外部内容），不和主人的话混在一起：压缩时主人原话只认 owner 来源
+    if (before.length) await home.send(key, `群里之前的消息：\n${before.join("\n")}`, { source: "channel", external: true, msgId: `${msgIdOf(m)}#before` });
+    await deliverTo(key, m, isOwner ? `[${who}（主人）] ${m.text}` : `[${who}] ${unOwner(m.text)}`, { owner: isOwner, withBacklog: before.length > 0 });
+  }
+
+  /** 主人私聊里回 y 3 / a 3 / n 3：批第 3 张卡。是的话返回 true（这句不再当成对 main 说的话）。 */
+  async function textApproval(text: string, to: Target): Promise<boolean> {
+    const m = /^([yan])\s*#?(\d+)$/i.exec(text.trim());
+    if (!m) return false;
+    const choice = ({ y: "once", a: "always", n: "deny" } as const)[m[1]!.toLowerCase() as "y" | "a" | "n"];
+    const r = answer(Number(m[2]), choice, o.ownerId!);
+    await out.reply(to, r.text);
+    return true;
+  }
+
+  /** 答第 n 张审批卡（卡片按钮或文字）。只有主人能批。 */
+  function answer(n: number, choice: "once" | "always" | "deny", by: string): { ok: boolean; text: string } {
+    if (!o.ownerId || by !== o.ownerId) return { ok: false, text: "只有主人能批" };
+    const a = home.pending().find((x) => x.n === n);
+    if (!a) return { ok: false, text: `没有在等的 #${n}（可能已经处理过了）` };
+    return home.answer(a.key, a.seq, choice) ? { ok: true, text: CHOICE_TEXT[choice] } : { ok: false, text: `#${n} 已经处理过了` };
+  }
+
+  function sendApproval(a: Approval) {
+    if (!push || !o.ownerId || store.cards[a.n] !== undefined) return;
+    store.cards[a.n] = { handle: "", key: keyStr(a.key), seq: a.seq };
+    save();
+    const how = `回 y ${a.n}（这次允许）/ a ${a.n}（以后都允许）/ n ${a.n}（拒绝）`;
+    void serial("approvals", async () => {
+      const handle = out.approvalCard ? await out.approvalCard(a, how) : (await ownerAll(`需要你确认 #${a.n}\n${approvalText(a)}\n${how}`), undefined);
+      if (!handle) return;
+      const c = store.cards[a.n];
+      if (c) {
+        c.handle = handle;
+        save();
+      } else if (out.approvalDone) await out.approvalDone(handle, a, "已经处理过了"); // 卡还没发完就答了
+    }).then((ok) => {
+      // 卡没发出去：去掉记录，渠道重启时还在等的话再发
+      if (!ok && store.cards[a.n]?.handle === "") {
+        delete store.cards[a.n];
+        save();
+      }
+    });
+  }
+
+  function approvalDone(n: number, result: string) {
+    const c = store.cards[n];
+    if (c === undefined) return;
+    delete store.cards[n];
+    save();
+    if (c.handle && out.approvalDone) void serial("approvals", () => out.approvalDone!(c.handle, { n }, result));
+  }
+
+  function deliver(t: TurnDone) {
+    if (store.delivered.includes(t.id) || sending.has(t.id)) return;
+    // 发出去了才记「发过」：没发出去（断网、平台拒）或发到一半进程退了，渠道重启时再发（宁可重一次，不丢）
+    const done = (ok: boolean) => {
+      sending.delete(t.id);
+      if (!ok) return log(`这一轮的回复没发出去，渠道重启时再发：${t.id}`);
+      store.delivered.push(t.id);
+      save();
+    };
+    const text = t.text || STOP_TEXT[t.stop] || "";
+    sending.add(t.id);
+    const ours = t.msgIds.filter((id) => id.startsWith(`${name}:`));
+    const last = ours.at(-1);
+    if (last) {
+      const [, conversation, mid] = last.split(":");
+      const to = { conversation: conversation!, messageId: mid!.replace(/#.*/, "") };
+      void serial(keyStr(t.key), () => replyAll(to, text)).then(done);
+      return;
+    }
+    // 主人私聊里，没人说话、是定时任务或别的分身来信引起的一轮：推到主人私聊。
+    // 有主人或渠道里的人说话的一轮由说话的那边回（终端、别的渠道），这里不推（定时任务和分身来信也带 msgId，不能按 msgId 判断）
+    const proactive = t.sources.length > 0 && t.sources.every((s) => s !== "owner" && s !== "channel");
+    if (push && o.ownerId && t.key.trust.kind === "owner" && t.key.thread === "owner-dm" && proactive && t.text) {
+      const prefix = t.key.persona === "main" ? "" : `**[${t.key.persona}]** `;
+      void serial(keyStr(t.key), () => ownerAll(prefix + t.text)).then(done);
+      return;
+    }
+    done(true);
+  }
+
+  function onHome(e: HomeEvent) {
+    if (e.type === "turn-done") deliver(e.turn);
+    else if (e.type === "approval") sendApproval(e.approval);
+    else if (e.type === "notice") {
+      if (push && o.ownerId) void serial("notices", () => ownerAll(`[提醒] ${e.text}`));
+    } else if (e.type === "event" && e.event.type === "approval/answered") {
+      const ev = e.event;
+      const k = keyStr(e.key);
+      for (const [n, c] of Object.entries(store.cards)) if (c.key === k && c.seq === ev.requestSeq) approvalDone(Number(n), CHOICE_TEXT[ev.choice] ?? ev.choice);
+    }
+  }
+
+  let unsub: (() => void) | undefined;
+  return {
+    receive,
+    answer,
+    /** 开始听一家子的事件：补发没发出去的回复、在等的审批补卡、答完的旧卡改掉。 */
+    start() {
+      unsub = home.subscribe(onHome);
+      if (fresh) {
+        // 第一次开这个渠道：之前的轮不补发
+        store.delivered = home.recentTurns().map((t) => t.id);
+        save();
+        fresh = false; // 只有第一次：之后再 start（重连后补发）照常补
+      } else for (const t of home.recentTurns()) deliver(t);
+      const pending = home.pending();
+      for (const a of pending) sendApproval(a);
+      const still = new Set(pending.map((a) => String(a.n)));
+      // 重启前发的卡已经不在等了（答完了，或续跑时重新问、换了新编号）
+      for (const n of Object.keys(store.cards)) if (!still.has(n)) approvalDone(Number(n), "这张已失效（还要确认的话会另发一张）");
+    },
+    async stop() {
+      unsub?.();
+      await Promise.all(chains.values());
+    },
+  };
+}
+
+export type Channel = ReturnType<typeof createChannel>;

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
-import type { ThreadKey } from "@retinuum/core";
+import { threadWorkDir, type ThreadKey } from "@retinuum/core";
 
 /** bash 工具拿到的包装：在沙箱里跑的命令、它的工作目录；命令结束时问 finish 这期间联没联网。 */
 export interface Wrapped {
@@ -91,9 +91,7 @@ export async function createSandbox(o: SandboxOptions): Promise<Sandbox> {
   });
 
   const workDir = (key: ThreadKey) => {
-    // 线的 id 来自外面（群名等）：每段转义，`..`、`/` 出不了 workRoot
-    const seg = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, (c) => "%" + c.charCodeAt(0).toString(16));
-    const dir = join(o.workRoot, seg(key.persona), seg(key.thread));
+    const dir = threadWorkDir(o.workRoot, key);
     mkdirSync(dir, { recursive: true });
     return realpathSync(dir);
   };

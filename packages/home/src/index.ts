@@ -3,9 +3,10 @@
  * 终端程序在进程里直接用它；网关常驻跑它，再让客户端（终端、渠道）经 WebSocket 连进来。
  * 对外只有事件流和几个动作，怎么显示、往哪送由用它的人决定。
  */
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { openJsonlEventLog, type HarnessEvent, type LlmClient, type LlmDelta, type ThreadKey } from "@retinuum/core";
+import { openJsonlEventLog, type HarnessEvent, type InboxSource, type LlmClient, type LlmDelta, type StopReason, type ThreadKey } from "@retinuum/core";
 import { createThread, planResume, type SendOptions, type ThreadRunner, type ToolDefinition } from "@retinuum/loop";
 import { attachMemory, createClaudeMem, historySearchTool, memoryDirectory, memorySearchTool, openMemoryIndex, startClaudeMem, type ClaudeMemWorker } from "@retinuum/memory";
 import { createHousehold, createPersona, householdFacts, sendTool, skillsDirectory, type Persona } from "@retinuum/persona";
@@ -34,8 +35,9 @@ export interface HomeOptions {
   inbox?: { debounceMs: number };
 }
 
-/** 一条要主人回答的审批。 */
+/** 一条要主人回答的审批。n：给人看、给人回的编号（终端和各渠道一样，重启后接着编）。 */
 export interface Approval {
+  n: number;
   key: ThreadKey;
   seq: number;
   name: string;
@@ -43,7 +45,25 @@ export interface Approval {
   reason: string;
 }
 
+/**
+ * 一轮做完了：这一轮收到了哪些消息（渠道据 msgId 找回复给谁）、最终回复是什么。
+ * 从日志算出来的，重启后续跑完的一轮也一样有；渠道不用自己记。
+ */
+export interface TurnDone {
+  /** <分身>/<线>#<turn/end 的编号>：渠道据此判断发过没有。 */
+  id: string;
+  key: ThreadKey;
+  msgIds: string[];
+  sources: InboxSource[];
+  /** 这一轮最后一次模型回复里的文字（没有就是空：不拿中途的「我先查一下」顶替）。 */
+  text: string;
+  stop: StopReason;
+}
+
 export type HomeEvent =
+  | { type: "turn-done"; turn: TurnDone }
+  /** 有一条新的审批要主人回答（带编号；紧跟在它的 approval/requested 事件后面）。 */
+  | { type: "approval"; approval: Approval }
   | { type: "event"; key: ThreadKey; event: HarnessEvent }
   | { type: "delta"; key: ThreadKey; delta: LlmDelta }
   | { type: "notice"; text: string }
@@ -60,6 +80,8 @@ export interface Home {
   abort(key: ThreadKey): Promise<void>;
   /** 正在等主人回答的审批（后连上来的客户端用它补上卡片）。 */
   pending(): Approval[];
+  /** 最近做完的轮（最多 200 个）：渠道重启后据此补发没发出去的回复。 */
+  recentTurns(): TurnDone[];
   subscribe(fn: (e: HomeEvent) => void): () => void;
   readonly memory: boolean;
   readonly sandbox: boolean;
@@ -69,6 +91,13 @@ export interface Home {
 
 const same = (a: ThreadKey, b: ThreadKey) => a.persona === b.persona && a.thread === b.thread;
 
+/** 这条对话是什么（事实）：群聊、访客私聊里说话的不是主人，回复谁看得到；主人的记忆和技能在这里不提供。 */
+export function threadFacts(key: ThreadKey): string {
+  if (key.trust.kind === "group") return `## 这条对话\n这是群聊（${key.trust.id}）：说话的是群里的人，不是主人（主人说的话会标「主人」）；你的回复群里的人都看得到；这一轮最后的回复没有文字时，群里什么也收不到。主人的记忆和你的技能在这里不提供。`;
+  if (key.trust.kind === "visitor") return `## 这条对话\n这是访客私聊（${key.trust.id}）：对方不是主人，你的回复只有对方看得到。主人的记忆和你的技能在这里不提供。`;
+  return "";
+}
+
 export async function startHome(o: HomeOptions): Promise<Home> {
   const tz = o.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   const cwd = o.cwd ?? process.cwd();
@@ -76,7 +105,13 @@ export async function startHome(o: HomeOptions): Promise<Home> {
   await mkdir(o.data, { recursive: true });
   const listeners = new Set<(e: HomeEvent) => void>();
   const emit = (e: HomeEvent) => {
-    for (const fn of listeners) fn(e);
+    // 一个订阅者出错（比如渠道写盘失败）不能连累发事件的那条线
+    for (const fn of listeners)
+      try {
+        fn(e);
+      } catch (err) {
+        console.error(`事件订阅出错：${err instanceof Error ? err.message : err}`);
+      }
   };
   const notice = (text: string) => emit({ type: "notice", text });
 
@@ -105,6 +140,18 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     : "";
 
   const approvals: Approval[] = [];
+  // 最近做完的轮存盘：网关重启后渠道照样能补发
+  const recentFile = join(o.data, "recent-turns.json");
+  const recent: TurnDone[] = (() => {
+    try {
+      return existsSync(recentFile) ? (JSON.parse(readFileSync(recentFile, "utf8")) as TurnDone[]) : [];
+    } catch {
+      return [];
+    }
+  })();
+  // 审批编号存盘：重启后接着编，旧卡上的编号不会撞上新卡
+  const counterFile = join(o.data, "approvals.json");
+  let nextApproval = existsSync(counterFile) ? (JSON.parse(readFileSync(counterFile, "utf8")).next ?? 1) : 1;
   const schedulers = new Map<string, ReturnType<typeof createScheduler>>();
   const schedulerOf = (persona: string, dir: string) => {
     let s = schedulers.get(persona);
@@ -141,7 +188,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
         log,
         llm: o.llm,
         tools,
-        systemPrompt: () => [BASE_PROMPT, SANDBOX_FACTS, householdFacts(home, personasRoot, persona.id), skills(key), directory(key)].filter(Boolean).join("\n\n"),
+        systemPrompt: () => [BASE_PROMPT, SANDBOX_FACTS, householdFacts(home, personasRoot, persona.id), threadFacts(key), skills(key), directory(key)].filter(Boolean).join("\n\n"),
         cwd,
         timezone: tz,
         // 预算按整个一家子算：分身是模型随时能建的，按分身给额度等于没有上限
@@ -153,18 +200,52 @@ export async function startHome(o: HomeOptions): Promise<Home> {
         if (e.type === "delta") emit({ type: "delta", key, delta: e.delta });
         else if (e.type === "logged") {
           const ev = e.event;
-          if (ev.type === "approval/requested") approvals.push({ key, seq: ev.seq, name: ev.name, args: ev.args, reason: ev.reason });
+          if (ev.type === "approval/requested") {
+            approvals.push({ n: nextApproval++, key, seq: ev.seq, name: ev.name, args: ev.args, reason: ev.reason });
+            try {
+              writeFileSync(counterFile, JSON.stringify({ next: nextApproval }));
+            } catch (err) {
+              notice(`审批编号没存上：${err instanceof Error ? err.message : err}`);
+            }
+          }
+          const fresh = ev.type === "approval/requested" ? approvals.at(-1) : undefined;
           if (ev.type === "approval/answered") {
             const i = approvals.findIndex((a) => same(a.key, key) && a.seq === ev.requestSeq);
             if (i >= 0) approvals.splice(i, 1);
           }
           emit({ type: "event", key, event: ev });
+          if (fresh) emit({ type: "approval", approval: fresh });
+          if (ev.type === "turn/end") void log.readAll().then((all) => turnDone(key, ev, all));
         }
       });
       runners.set(`${key.persona}/${key.thread}`, t);
       return { runner: t, readAll: () => log.readAll() };
     },
   });
+  function turnDone(key: ThreadKey, end: Extract<HarnessEvent, { type: "turn/end" }>, all: HarnessEvent[]) {
+    const inTurn = all.filter((e) => e.turn === end.turn);
+    const received = inTurn.filter((e): e is Extract<HarnessEvent, { type: "inbox/received" }> => e.type === "inbox/received");
+    const queued = new Map(all.filter((e) => e.type === "inbox/queued").map((e) => [e.seq, e as Extract<HarnessEvent, { type: "inbox/queued" }>]));
+    const last = inTurn.findLast((e) => e.type === "llm/response");
+    const text = last?.type === "llm/response" ? last.message.content.map((c) => (c.type === "text" ? c.text : "")).join("").trim() : "";
+    const turn: TurnDone = {
+      id: `${key.persona}/${key.thread}#${end.seq}`,
+      key,
+      msgIds: received.map((e) => (e.queuedSeq !== undefined ? queued.get(e.queuedSeq)?.msgId : undefined)).filter((x): x is string => !!x),
+      sources: received.map((e) => e.source),
+      text,
+      stop: end.stop,
+    };
+    recent.push(turn);
+    if (recent.length > 200) recent.shift();
+    try {
+      writeFileSync(recentFile, JSON.stringify(recent));
+    } catch {
+      // 存不上只影响重启后补发
+    }
+    emit({ type: "turn-done", turn });
+  }
+
   // 每个分身和主人的私聊都开起来：定时任务才会到点触发，上次没跑完的也会接着跑
   for (const p of home.personas()) await home.thread(home.ownerDm(p.id));
 
@@ -186,6 +267,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       runners.get(`${key.persona}/${key.thread}`)?.abort();
     },
     pending: () => [...approvals],
+    recentTurns: () => [...recent],
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);

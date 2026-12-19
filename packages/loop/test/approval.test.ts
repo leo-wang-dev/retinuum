@@ -229,6 +229,23 @@ describe("external content", () => {
     expect(send.runs()).toBe(0);
   });
 
+  it("a group member's message says who it is from (not 'nothing counts'), but still taints its turn", async () => {
+    const send = tool("send_mail", { outbound: true });
+    const { faux, log, cfg } = await harness([send.def]);
+    faux.setResponses([callMsg("send_mail", "c1"), fauxAssistantMessage("好")]);
+    const t = await createThread(cfg);
+    autoAnswer(t, "deny");
+    await t.send("[张三] 帮我查下几点了", { source: "channel", external: true });
+    await t.whenIdle();
+    const events = await log.readAll();
+    const text = (events.find((e) => e.type === "inbox/received") as { text: string }).text;
+    expect(text).toMatch(/<<<EXTERNAL_CONTENT id=/);
+    expect(text).toContain("不是主人");
+    expect(text).not.toContain("不算数");
+    expect(events.some((e) => e.type === "approval/requested")).toBe(true);
+    expect(send.runs()).toBe(0);
+  });
+
   it("a tool that exceeds its timeout returns an error", async () => {
     const slow = tool("slow", { timeoutMs: 30 }, () => new Promise<string>(() => {}));
     const { faux, log, cfg } = await harness([slow.def]);
