@@ -23,7 +23,8 @@ describe("parseMail", () => {
     );
     expect(m).toMatchObject({
       from: { address: "leo@owner.com", name: "Leo" },
-      recipients: ["bot@home.com", "a@x.com", "b@x.com"],
+      to: ["bot@home.com", "a@x.com"],
+      cc: ["b@x.com"],
       subject: "明天的会",
       messageId: "<m2@owner.com>",
       inReplyTo: "<m1@home.com>",

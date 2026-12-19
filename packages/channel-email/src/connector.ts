@@ -14,9 +14,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
-import { dkimOwnerPass, dkimRetryable, verifyDkim, type Dkim, type VerifyDkim } from "./auth.ts";
+import { dkimRetryable, ownerSignature, verifyDkim, type Dkim, type VerifyDkim } from "./auth.ts";
 import type { Mailbox } from "./mailbox.ts";
-import { convOf, mailHash, parseMail, replySubject, splitQuoted } from "./parse.ts";
+import { convOf, mailHash, parseMail, replySubject, splitQuoted, type Mail } from "./parse.ts";
 
 /** 发出去的一封信（字段和 nodemailer 的 sendMail 一致，可以直接把 transport 传进来）。 */
 export interface OutMail {
@@ -57,18 +57,23 @@ interface Thread {
 interface State {
   uidValidity?: string;
   lastUid: number;
-  /** 消息编号 → 回信要的东西（收件人、主题、邮件串）。 */
+  /** 「会话 id/消息编号」→ 回信要的东西（收件人、主题、邮件串）。带会话：Message-ID 谁都能写，名单里的人抄主人信的 Message-ID 不能把主人的回信引到自己那儿。 */
   mails: Record<string, Thread>;
   /** 会话 id → 地址。 */
   convs: Record<string, string>;
   /** 助理发出去的信的 Message-ID：回它的信里引用的旧信就是助理自己说过的，不再投。 */
   sent: string[];
+  /** 处理过的主人信的签名（b= 的哈希）：同一封信原样再发一次（哪怕改了没签的 Message-ID）不再处理。 */
+  sigs: string[];
+  /** 主人的信暂时验不了签（查不到公钥）：UID → 已经等了几轮。只压这几封，后面的信照收。 */
+  held: Record<string, number>;
 }
 
 // 公共渠道认主人靠 sender === ownerId：用一个不可能是地址、也不可能是 convOf 结果的值，伪造的信怎么写都撞不上
 const OWNER = "!owner";
 const MAX_BODY = 10_000;
 const DKIM_RETRIES = 3;
+const MAX_SIGS = 2000;
 const SPOOF_NOTICE_MS = 60 * 60 * 1000;
 
 const kindOf = (type: string) => (type.startsWith("image/") ? "图片" : type.startsWith("audio/") ? "语音" : type.startsWith("video/") ? "视频" : "文件");
@@ -87,12 +92,13 @@ export function createEmailConnector(o: EmailConnectorOptions) {
   const from = o.fromName ? `"${o.fromName.replace(/["\\]/g, "")}" <${self}>` : self;
 
   const file = join(o.data, "channels", "email-mail.json");
-  const state: State = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { lastUid: 0, mails: {}, convs: {}, sent: [] };
+  const state: State = { lastUid: 0, mails: {}, convs: {}, sent: [], sigs: [], held: {}, ...(existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}) };
   const save = () => {
     const trim = (r: Record<string, unknown>, n: number) => Object.keys(r).slice(0, -n).forEach((k) => delete r[k]);
     trim(state.mails, 500);
     trim(state.convs, 500);
     if (state.sent.length > 200) state.sent.splice(0, state.sent.length - 200);
+    if (state.sigs.length > MAX_SIGS) state.sigs.splice(0, state.sigs.length - MAX_SIGS);
     mkdirSync(join(o.data, "channels"), { recursive: true });
     writeFileSync(file, JSON.stringify(state));
   };
@@ -125,7 +131,7 @@ export function createEmailConnector(o: EmailConnectorOptions) {
       // 一封信写得下，不切成几封
       maxText: 100_000,
       async reply(to, text) {
-        const t = to.messageId ? state.mails[to.messageId] : undefined;
+        const t = to.messageId ? state.mails[`${to.conversation}/${to.messageId}`] : undefined;
         const addr = t?.to ?? state.convs[to.conversation];
         if (!addr) throw new Error(`不知道会话 ${to.conversation} 是谁`);
         if (!t) return send({ to: addr, subject: subjectOf(text), text, headers: { "Auto-Submitted": "auto-replied" } });
@@ -153,10 +159,16 @@ export function createEmailConnector(o: EmailConnectorOptions) {
     }).catch((err) => log(`冒充提醒没发出去：${err instanceof Error ? err.message : err}`));
   }
 
-  const dkimTries = new Map<number, number>();
-  /** 处理一封信。"retry"：主人的信暂时验不了签，这封和后面的下一轮再来。 */
+  /** 处理一封信。"retry"：主人的信暂时验不了签，这封下一轮再来（后面的信照收）。 */
   async function handle(uid: number, raw: Buffer): Promise<"done" | "retry"> {
-    const mail = await parseMail(raw);
+    let mail: Mail;
+    try {
+      mail = await parseMail(raw);
+    } catch (err) {
+      // 解析不了的信再试也一样：跳过，免得堵住后面所有的信
+      log(`UID ${uid} 的信解析不了，跳过：${err instanceof Error ? err.message : err}`);
+      return "done";
+    }
     const addr = mail.from.address;
     if (!addr.includes("@") || addr === self) return "done";
     if (mail.automatic) {
@@ -164,6 +176,7 @@ export function createEmailConnector(o: EmailConnectorOptions) {
       return "done";
     }
     let isOwner = false;
+    let sig: string | undefined;
     if (addr === owner) {
       let dkim: Dkim | undefined;
       try {
@@ -171,20 +184,26 @@ export function createEmailConnector(o: EmailConnectorOptions) {
       } catch (err) {
         log(`验签出错：${err instanceof Error ? err.message : err}`);
       }
-      const tries = dkimTries.get(uid) ?? 0;
+      const tries = state.held[uid] ?? 0;
       if (dkimRetryable(dkim) && tries < DKIM_RETRIES) {
-        // 限次数：伪造一个查不到的 selector 也只能拖几轮
-        dkimTries.set(uid, tries + 1);
+        // 限次数：伪造一个查不到的 selector 也只能拖几轮，而且只拖它自己
+        state.held[uid] = tries + 1;
         log(`主人的信暂时验不了签（${tries + 1}/${DKIM_RETRIES}），下一轮再验`);
         return "retry";
       }
-      dkimTries.delete(uid);
-      isOwner = dkimOwnerPass(dkim, owner) && mail.recipients.includes(self);
-      if (!isOwner) {
+      const b = ownerSignature(dkim, { ownerEmail: owner, self, raw, to: mail.to, cc: mail.cc });
+      if (!b) {
         log(`自称主人 ${addr} 但没通过认证，不处理`);
         await spoofNotice(mail.subject);
         return "done";
       }
+      sig = mailHash(b);
+      if (state.sigs.includes(sig)) {
+        // 签名一模一样：同一封信又来了一次（重投或有人原样转寄）。主人的这封已经处理过，不提醒
+        log(`主人的信签名已经见过，按重复的不处理`);
+        return "done";
+      }
+      isOwner = true;
     } else if (!allow.has(addr)) {
       log(`不在名单里的来信，不回：${addr}`);
       return "done";
@@ -216,10 +235,12 @@ export function createEmailConnector(o: EmailConnectorOptions) {
       })),
     };
     if (!msg.text && !msg.files?.length) return "done";
-    state.mails[messageId] = { to: addr, subject: mail.subject, messageId: mail.messageId, references: mail.references };
+    state.mails[`${conversation}/${messageId}`] = { to: addr, subject: mail.subject, messageId: mail.messageId, references: mail.references };
     state.convs[conversation] = addr;
     save();
     await channel.receive(msg);
+    // 交进去了才记签名（调用方随后存盘）：交的时候出错（网关断了）下一轮还要再处理这封
+    if (sig) state.sigs.push(sig);
     return "done";
   }
 
@@ -233,16 +254,19 @@ export function createEmailConnector(o: EmailConnectorOptions) {
           // 第一次开，或邮箱重建过：从现在起算，原有的信不处理
           state.uidValidity = box.uidValidity;
           state.lastUid = box.uidNext - 1;
+          state.held = {};
           save();
           log(`从 UID ${box.uidNext} 起收信`);
           return;
         }
-        for (const uid of await o.mailbox.newUids(state.lastUid)) {
+        // 先看上几轮压着的（暂时验不了签的主人信），再看新来的
+        for (const uid of [...Object.keys(state.held).map(Number), ...(await o.mailbox.newUids(state.lastUid))]) {
           const raw = await o.mailbox.source(uid);
-          if (raw && (await handle(uid, raw)) === "retry") break;
-          state.lastUid = uid;
+          const r = raw ? await handle(uid, raw) : "done";
+          if (r === "done") delete state.held[uid];
+          state.lastUid = Math.max(state.lastUid, uid);
           save();
-          await o.mailbox.markSeen(uid).catch(() => {});
+          if (r === "done") await o.mailbox.markSeen(uid).catch(() => {});
         }
       } catch (err) {
         log(`收信出错：${err instanceof Error ? err.message : err}`);

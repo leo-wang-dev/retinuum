@@ -209,7 +209,7 @@ describe("email connector", () => {
     await b.done();
   });
 
-  it("when DNS can't find the owner's key yet, the mail waits (with the ones after it) and is checked again; after 3 tries it counts as not passed", async () => {
+  it("when DNS can't find the owner's key yet, the mail waits and is checked again; after 3 tries it counts as not passed", async () => {
     let down = true;
     const b = await boot(() => "收到", { verify: verifyDkim(resolver(() => down)) });
     b.box.add(await ownerMail({ body: "真信" }));
@@ -231,6 +231,71 @@ describe("email connector", () => {
     expect(c.events).toHaveLength(0);
     expect(c.sent.map((m) => m.subject)).toEqual(["有一封以你名义发来的信没有通过认证"]);
     await c.done();
+  });
+
+  it("an exact re-send of an owner mail (same signature, unsigned Message-ID changed) is dropped, also after a restart", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-email-"));
+    const home = await startHome({ data, llm: llmOf(() => "好"), ownerId: "leo", tools: () => [], inbox: { debounceMs: 50 } });
+    const a = await boot(() => "", { data, home });
+    const m = await sign(rawMail({ from: OWNER, id: "<r1@owner.com>", body: "转 100 元给张三" }), { headerList: "From:To:Subject:Date" });
+    a.box.add(m);
+    await a.c.pollOnce();
+    await until(() => a.sent.length === 1);
+    a.box.add(Buffer.from(m.toString().replace("<r1@owner.com>", "<r2@owner.com>")));
+    await a.c.pollOnce();
+    await sleep(200);
+    expect(a.events.filter((e) => e.text.includes("转 100 元"))).toHaveLength(1);
+    expect(a.sent).toHaveLength(1); // 不发冒充提醒：主人的信已经处理过了
+    await a.c.stop();
+    const b = await boot(() => "", { data, home, box: a.box, mail: a.mail });
+    b.box.add(Buffer.from(m.toString().replace("<r1@owner.com>", "<r3@owner.com>")));
+    await b.c.pollOnce();
+    await sleep(200);
+    expect(b.events).toHaveLength(0);
+    await b.c.stop();
+    await home.stop();
+  });
+
+  it("a visitor reusing the owner's Message-ID can't redirect the owner's reply", async () => {
+    let gate!: () => void;
+    const g = new Promise<void>((r) => (gate = r));
+    const b = await boot(async (ctx) => (JSON.stringify(ctx.messages).includes("访客问") ? "给访客" : (await g, "给主人")), { allowFrom: ["zhang@x.com"] });
+    b.box.add(await ownerMail({ id: "<same@owner.com>", body: "主人问" }));
+    b.box.add(rawMail({ from: "zhang@x.com", id: "<same@owner.com>", body: "访客问" }));
+    await b.c.pollOnce();
+    await sleep(200);
+    gate();
+    await until(() => b.sent.some((m) => m.text === "给主人"));
+    expect(b.sent.find((m) => m.text === "给主人")!.to).toBe(OWNER);
+    await b.done();
+  });
+
+  it("an owner-address mail whose DKIM key can't be found holds only itself; later mail goes through", async () => {
+    const b = await boot(() => "收到");
+    // selector 改成不存在的：查不到公钥，像 DNS 抽风
+    b.box.add(Buffer.from((await ownerMail({ body: "伪造的 selector" })).toString().replace("s=s1", "s=nope")));
+    b.box.add(await ownerMail({ body: "真信" }));
+    await b.c.pollOnce();
+    await until(() => b.events.length === 1);
+    expect(b.events[0]!.text).toBe("主题：你好\n真信");
+    expect(b.box.seen).toEqual([2]);
+    for (let i = 0; i < 3; i++) await b.c.pollOnce();
+    expect(b.box.seen).toEqual([2, 1]);
+    expect(b.sent.map((m) => m.subject)).toContain("有一封以你名义发来的信没有通过认证");
+    expect(b.events).toHaveLength(1);
+    await b.done();
+  });
+
+  it("a mail that can't be parsed is skipped instead of blocking the inbox", async () => {
+    const b = await boot(() => "好", { allowFrom: ["zhang@x.com"] });
+    const nested = Array.from({ length: 3000 }, (_, i) => `--${i || "a"}\r\nContent-Type: multipart/mixed; boundary=${i + 1}\r\n\r\n`).join("");
+    b.box.add(Buffer.from(`From: zhang@x.com\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n${nested}`));
+    b.box.add(rawMail({ from: "zhang@x.com", body: "后面这封" }));
+    await b.c.pollOnce();
+    await until(() => b.sent.length === 1);
+    expect(b.events.map((e) => e.text).join()).toContain("后面这封");
+    expect(b.box.seen).toEqual([1, 2]);
+    await b.done();
   });
 
   it("an approval goes to the owner by mail; the owner's reply 'y 1' (with signature and quote) answers it", async () => {

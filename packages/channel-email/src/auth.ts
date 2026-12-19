@@ -14,23 +14,52 @@ export const verifyDkim = (resolver?: DNSResolver): VerifyDkim => (raw) => dkimV
 
 const domainOf = (a: string) => a.split("@").pop()!.toLowerCase();
 
+/** 这些头在最上层出现两次就不认：解析器把两份合起来或取其一，DKIM 验的是最下面那份，两边看到的不是同一封信。 */
+const SINGLE = ["from", "to", "cc", "subject", "date", "message-id", "reply-to"];
+
+/** 最上层头块（第一行空行之前、不含正文和附件里的头）里出现不止一次的头。 */
+export function repeatedHeaders(raw: Buffer): string[] {
+  const text = raw.toString("latin1");
+  const end = text.search(/\r?\n\r?\n/);
+  const names = (end === -1 ? text : text.slice(0, end)).split(/\r?\n/).map((l) => /^([^\s:]+)[ \t]*:/.exec(l)?.[1]?.toLowerCase());
+  return SINGLE.filter((h) => names.filter((n) => n === h).length > 1);
+}
+
+export interface OwnerCheck {
+  ownerEmail: string;
+  /** 助理自己的地址：得在签名签过的收件人头里。 */
+  self: string;
+  raw: Buffer;
+  /** To / Cc 里的地址（小写），分开给：签名可能只签了其中一个。 */
+  to: string[];
+  cc: string[];
+}
+
 /**
- * 算主人：只有一个 From；某个签名 pass、mailauth 判定它和 From 对齐、对齐的域是主人邮箱的域（或其上下级）；
- * 签了全部正文（没有 l= 截断，否则能在后面接上任意内容）；不是测试密钥；签名覆盖了 To 或 Cc
- * （否则主人签过名、发给别人的旧信，原样转寄给助理也能过——YOS 9bec5c8；收件人里得有助理由调用方核对）。
+ * 算主人就返回通过的那个签名的 b= 值（调用方记下来防原样重发），不算返回 undefined。要同时满足：
+ * - 只有一个 From，最上层 From/To/Cc/Subject/Date/Message-ID/Reply-To 都不重复（否则在信头上面加一行 To: 助理，
+ *   解析器合并两份 To、DKIM 只验最下面那份，主人发给别人的信就能转寄过来重放）；
+ * - 某个签名 pass、mailauth 判定它和 From 对齐、对齐的域是主人邮箱的域（或其上下级）；签了全部正文（没有 l= 截断，
+ *   否则能在后面接上任意内容）；不是测试密钥；
+ * - 这个签名签了 Subject（否则主题能换成任意的话，主题会进正文）；
+ * - 助理在这个签名签过的收件人头里：签了 to 就看 To、签了 cc 就看 Cc（YOS 9bec5c8）。签名列了、签的时候没有的头
+ *   （DKIM 的空头）事后加上签名就不过，不用另外管。
  */
-export function dkimOwnerPass(dkim: Dkim | undefined, ownerEmail: string): boolean {
-  if (!dkim || dkim.fromFields !== 1) return false;
-  const owner = domainOf(ownerEmail);
-  return dkim.results.some((r) => {
+export function ownerSignature(dkim: Dkim | undefined, c: OwnerCheck): string | undefined {
+  if (!dkim || dkim.fromFields !== 1 || repeatedHeaders(c.raw).length) return undefined;
+  const owner = domainOf(c.ownerEmail);
+  const self = c.self.toLowerCase();
+  const ok = dkim.results.find((r) => {
     const st = r.status;
-    if (st.result !== "pass" || st.testing || (st.underSized ?? 0) > 0 || !st.aligned) return false;
+    if (st.result !== "pass" || st.testing || (st.underSized ?? 0) > 0 || !st.aligned || !r.signature) return false;
     // mailauth 给的是 "Date: Subject: To: From"
     const signed = (r.signingHeaders?.keys ?? "").toLowerCase().split(/[:\s]+/);
-    if (!signed.includes("to") && !signed.includes("cc")) return false;
+    if (!signed.includes("subject")) return false;
+    if (!((signed.includes("to") && c.to.includes(self)) || (signed.includes("cc") && c.cc.includes(self)))) return false;
     const d = st.aligned.toLowerCase();
     return d === owner || owner.endsWith(`.${d}`) || d.endsWith(`.${owner}`);
   });
+  return ok?.signature;
 }
 
 /**
