@@ -19,7 +19,10 @@
     "e2s": "tsx apps/e2s/src/main.ts",
     "mcp": "tsx apps/mcp/src/main.ts",
     "acp": "tsx apps/acp/src/main.ts",
-    "day-eval": "tsx apps/day-eval/src/main.ts"
+    "day-eval": "tsx apps/day-eval/src/main.ts",
+    "desktop:dev": "pnpm --filter @retinuum/desktop dev",
+    "desktop:build": "pnpm --filter @retinuum/desktop build",
+    "typecheck:mobile": "pnpm --filter @retinuum/mobile typecheck"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

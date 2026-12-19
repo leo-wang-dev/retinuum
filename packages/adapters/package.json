@@ -9,9 +9,11 @@
   "dependencies": {
     "@retinuum/channel": "workspace:*",
     "@retinuum/core": "workspace:*",
-    "@retinuum/home": "workspace:*"
+    "@retinuum/home": "workspace:*",
+    "web-push": "4.0.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.8.0"
+    "@earendil-works/pi-ai": "1.8.0",
+    "@types/web-push": "^3.6.4"
   }
 }

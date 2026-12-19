@@ -175,10 +175,17 @@ export function createChannel(o: ChannelOptions) {
   };
 
   /** 同一条线的发送排队，保证先后。结果：发出去了没有。 */
+  // 报给网关的状态（经网关连的才收得到；凭证不在里面）
+  const status = { channel: name, push, owner: !!o.ownerId };
   const serial = (k: string, job: () => Promise<unknown>): Promise<boolean> => {
     const next = (chains.get(k) ?? Promise.resolve(true)).then(job).then(
       () => true,
-      (err) => (log(`发送出错：${err instanceof Error ? err.message : err}`), false),
+      (err) => {
+        const error = `发送出错：${err instanceof Error ? err.message : err}`;
+        log(error);
+        home.channelStatus?.({ ...status, error }); // 控制台「渠道」页看得到最近一次出错
+        return false;
+      },
     );
     chains.set(k, next);
     void next.then(() => chains.get(k) === next && chains.delete(k)); // 排空了就不留着
@@ -412,6 +419,7 @@ export function createChannel(o: ChannelOptions) {
     answer,
     /** 开始听一家子的事件：补发没发出去的回复、在等的审批补卡、答完的旧卡改掉。 */
     start() {
+      home.channelStatus?.(status);
       unsub = home.subscribe(onHome);
       if (before && !existsSync(storeFile)) {
         store.delivered = before;

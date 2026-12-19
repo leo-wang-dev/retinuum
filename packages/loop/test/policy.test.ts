@@ -64,6 +64,13 @@ describe("decide", () => {
     expect(decide(all, { ...send, tainted: false }).kind).toBe("allow");
     expect(decide(all, call("read", {}, { tainted: true })).kind).toBe("allow");
   });
+
+  it("outbound can depend on the arguments (a vault ref, a POST): only those calls ask in a tainted turn", () => {
+    const d = def("web_fetch", { outbound: (a: { method?: string }) => a.method === "POST" });
+    expect(decide(all, call("web_fetch", { method: "POST" }, { def: d, tainted: true }))).toMatchObject({ kind: "ask" });
+    expect(decide(all, call("web_fetch", { method: "GET" }, { def: d, tainted: true })).kind).toBe("allow");
+    expect(decide(all, call("web_fetch", { method: "POST" }, { def: d })).kind).toBe("allow");
+  });
 });
 
 describe("wrapExternal", () => {

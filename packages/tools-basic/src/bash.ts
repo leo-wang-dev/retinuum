@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { int, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import { int, map, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import type { ThreadKey } from "@retinuum/core";
 import { wrapExternal, type ToolDefinition, type ToolOutput } from "@retinuum/loop";
 import { HeadTail, fail, ok } from "./util.ts";
@@ -7,6 +7,7 @@ import { HeadTail, fail, ok } from "./util.ts";
 const params = obj({
   command: str({ description: "在工作目录下用 bash 执行的命令" }),
   timeout_ms: opt(int({ description: "超时毫秒数，默认 120000", minimum: 1 })),
+  env: opt(map(str(), { description: "给这条命令加的环境变量（命令里用 $名字）" })),
 });
 
 /** 沙箱包装（见 @retinuum/sandbox）：命令换成在沙箱里跑的样子；结束时告诉我们这期间联没联网。 */
@@ -17,13 +18,13 @@ export function bashTool(o: { wrap?: BashWrap } = {}): ToolDefinition<Static<typ
     tool: { name: "bash", description: "执行 shell 命令，返回合并后的 stdout/stderr。", parameters: params },
     idempotent: false,
     outbound: true, // 命令能联网、能改系统：本轮读过外部内容后要先问主人
-    async execute({ command, timeout_ms = 120_000 }, ctx) {
+    async execute({ command, timeout_ms = 120_000, env }, ctx) {
       // detached 让子进程自成一个进程组，超时/中断时能连它派生的孙进程一起杀掉
       const startedAt = Date.now();
       const w = o.wrap ? await o.wrap(command, ctx.key, ctx.cwd) : undefined;
       const child = w
-        ? spawn("bash", ["-c", w.command], { cwd: w.cwd ?? ctx.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] })
-        : spawn("bash", ["-lc", command], { cwd: ctx.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+        ? spawn("bash", ["-c", w.command], { cwd: w.cwd ?? ctx.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], ...(env ? { env: { ...process.env, ...env } } : {}) })
+        : spawn("bash", ["-lc", command], { cwd: ctx.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], ...(env ? { env: { ...process.env, ...env } } : {}) });
       const result = new Promise<ToolOutput>((done) => {
         // 边收边截，命令输出再多内存也有上限；按 utf8 解码，多字节字符不会被块边界切坏
         const out = new HeadTail();

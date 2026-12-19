@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
 import type { LlmClient } from "@retinuum/core";
 import { describe, expect, it } from "vitest";
-import { connectGateway, openClients, serveGateway, startHome, type HomeEvent, type Route } from "../src/index.ts";
+import type { IncomingMessage } from "node:http";
+import { clientIp, connectGateway, openClients, serveGateway, startHome, type HomeEvent, type Route } from "../src/index.ts";
 
 const call = (name: string, args: Record<string, string>) => fauxAssistantMessage(fauxToolCall(name, args, { id: `c${Math.random()}` }), { stopReason: "toolUse" });
 const llmOf = (brain: (ctx: Context) => string | AssistantMessage): LlmClient => ({
@@ -117,7 +118,7 @@ describe("gateway roles", () => {
     b.clients.add("shop", "adapter", { threadPrefix: "shop-", trust: "visitor" });
     for (const p of ["shop-", "shop-b-", "a2a-", "a2a-peer-", "openai-x-", "owner-", "feishu-", "wecom-dm-"]) expect(() => b.clients.add("x", "adapter", { threadPrefix: p, trust: "visitor" }), p).toThrow("前缀");
     b.clients.add("shopb", "adapter", { threadPrefix: "shopb-", trust: "visitor" });
-    b.clients.add("shop", "adapter", { threadPrefix: "shop-", trust: "owner" }); // 换掉自己那把不算撞
+    b.clients.add("shop", "adapter", { threadPrefix: "shop-", trust: "owner" }, { replace: true }); // 换掉自己那把不算撞
     await b.done();
   });
 
@@ -221,5 +222,41 @@ describe("gateway roles", () => {
     await expect(connectGateway(b.url, "wrong")).rejects.toThrow();
     await owner.stop();
     await b.done();
+  });
+
+  it("behind a reverse proxy (RETINUUM_TRUST_PROXY=1) the limit is per right-most X-Forwarded-For hop; a forged left hop does not dodge it", async () => {
+    const route: Route = (ctx) => {
+      if (ctx.url.pathname !== "/whoami") return false;
+      ctx.json(ctx.auth() ? 200 : 401, {});
+      return true;
+    };
+    process.env.RETINUUM_TRUST_PROXY = "1";
+    const b = await boot(() => "好", [route]);
+    try {
+      const base = `http://127.0.0.1:${b.gw.port}/whoami`;
+      const as = (xff: string, token = "wrong") => fetch(base, { headers: { authorization: `Bearer ${token}`, "x-forwarded-for": xff } });
+      for (let i = 0; i < 20; i++) expect((await as(`10.9.9.${i}, 100.64.0.7`)).status).toBe(401);
+      // 超限后错的令牌一律 429（换左边那段也躲不掉），对的令牌照样能进（第 11 块评审：限流不锁对的令牌）
+      expect((await as("1.2.3.4, 100.64.0.7")).status).toBe(429);
+      expect((await as("100.64.0.7", "owner-token")).status).toBe(200);
+      expect((await as("100.64.0.8")).status).toBe(401);
+    } finally {
+      delete process.env.RETINUUM_TRUST_PROXY;
+      await b.done();
+    }
+  });
+  it("X-Forwarded-For counts only when the socket peer is loopback (the proxy on this machine); otherwise it's the socket address", () => {
+    const req = (remoteAddress: string, xff?: string) => ({ headers: xff ? { "x-forwarded-for": xff } : {}, socket: { remoteAddress } }) as unknown as IncomingMessage;
+    process.env.RETINUUM_TRUST_PROXY = "1";
+    try {
+      expect(clientIp(req("127.0.0.1", "1.2.3.4, 100.64.0.7"))).toBe("100.64.0.7");
+      expect(clientIp(req("::1", "100.64.0.7"))).toBe("100.64.0.7");
+      expect(clientIp(req("::ffff:127.0.0.1", "100.64.0.7"))).toBe("100.64.0.7");
+      expect(clientIp(req("192.168.1.20", "100.64.0.7"))).toBe("192.168.1.20"); // 直接连进来的（gateway --host 0.0.0.0）：头是它自己写的
+      expect(clientIp(req("127.0.0.1"))).toBe("127.0.0.1");
+    } finally {
+      delete process.env.RETINUUM_TRUST_PROXY;
+    }
+    expect(clientIp(req("127.0.0.1", "100.64.0.7"))).toBe("127.0.0.1");
   });
 });

@@ -5,23 +5,41 @@
  * 口令：环境变量 RETINUUM_GATEWAY_TOKEN，没有就用 data/gateway.token（第一次生成）。默认只听本机。
  * 管令牌和 webhook（网关开着也能改，立刻生效）：
  *   pnpm gateway clients add <名字> --role adapter --prefix mcp- --trust owner|visitor [--as-owner] [--data ./data]
+ *   pnpm gateway clients add phone --role node   设备节点（手机 App 也能在设置里自己要一把）
  *   pnpm gateway clients list | revoke <名字>
  *   pnpm gateway hooks add <名字> --persona main --signature github|standard|bearer [--events push,issues]
  *   pnpm gateway hooks list | remove <名字>
+ *   pnpm gateway pair --name iphone [--url https://<主机>]   一次性配对链接（10 分钟、用一次），手机或浏览器打开就配好
  * HTTP 接口（同一个端口，令牌用上面 clients 建的）：/hooks/<名字>、/v1/models、/v1/chat/completions（OpenAI 兼容）、
  *   /.well-known/agent-card.json + /a2a（A2A；对端建成访客：clients add peerX --prefix peerX- --trust visitor）
+ * 手机 App（apps/mobile）的通知走 APNs 直连：RETINUUM_APNS_KEY_FILE/_KEY_ID/_TEAM_ID/_TOPIC（+ _ENV=production），见 docs/block12-decisions.md。
+ * 控制台：网关在 / 提供（apps/console/public）。手机用要 HTTPS：tailscale serve --bg --https=443 http://127.0.0.1:7421
  * 同一个数据目录只能开一个（data/home.lock）。交给守护进程（pm2、systemd）时让它直接跑 node/tsx，
  * 不要经过 pnpm/npx：只杀到外壳的话真正的网关还活着。
  */
 import { mkdirSync } from "node:fs";
 import { createServer } from "node:net";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { createLlmClient, loadModels, resolveModel } from "@retinuum/core";
-import { a2aRoute, addHook, openaiRoute, readHooks, removeHook, webhookRoute, type HookSignature } from "@retinuum/adapters";
-import { bootOptions, gatewayToken, openClients, serveGateway, startHome, type ClientRole } from "@retinuum/home";
+import { a2aRoute, addHook, apnsConfigFromEnv, openaiRoute, readHooks, removeHook, startApns, startPush, staticRoute, webhookRoute, type HookSignature } from "@retinuum/adapters";
+import { bootOptions, createDevices, createPairing, gatewayToken, openClients, pairRoute, serveGateway, startHome, type ClientRole } from "@retinuum/home";
+import qrcode from "qrcode-terminal";
 
 const [cmd, sub, name] = process.argv.slice(2);
+if (cmd === "pair") {
+  const { values: v } = parseArgs({ args: process.argv.slice(3), options: { data: { type: "string", default: "./data" }, name: { type: "string" }, url: { type: "string" } } });
+  if (!v.name) {
+    console.error("要 --name <设备名>");
+    process.exit(1);
+  }
+  const data = resolve(v.data);
+  mkdirSync(data, { recursive: true });
+  const link = `${(v.url ?? `http://127.0.0.1:${process.env.RETINUUM_GATEWAY_PORT ?? 7421}`).replace(/\/$/, "")}/pair#${createPairing(data, v.name)}`;
+  console.log(`给 ${v.name} 的配对链接（10 分钟内、只能用一次）：\n${link}`);
+  qrcode.generate(link, { small: true }, (q) => console.log(q));
+  process.exit(0);
+}
 if (cmd === "clients" || cmd === "hooks") {
   const { values: v } = parseArgs({
     args: process.argv.slice(4 + (name && !name.startsWith("--") ? 1 : 0)),
@@ -73,7 +91,9 @@ await new Promise<void>((ok) => {
     .listen(Number(values.port), values.host, () => probe.close(() => ok()));
 });
 const models = loadModels();
-const home = await startHome({ data, llm: createLlmClient(models, resolveModel(models, values.model)), ...bootOptions({ noClaudeMem: values["no-claude-mem"], sandbox: values.sandbox }) }).catch((err) => {
+// 设备节点（手机 App 开「设备节点」后连上来）：主人域的线上有 device 工具
+const devices = createDevices();
+const home = await startHome({ data, devices, llm: createLlmClient(models, resolveModel(models, values.model)), ...bootOptions({ noClaudeMem: values["no-claude-mem"], sandbox: values.sandbox }) }).catch((err) => {
   console.error(`起不来：${err instanceof Error ? err.message : err}`);
   process.exit(1);
 });
@@ -82,7 +102,14 @@ home.subscribe((e) => {
   else if (e.type === "event" && (e.event.type === "turn/end" || e.event.type === "approval/requested")) console.log(`[${e.key.persona}/${e.key.thread}] ${e.event.type}`);
 });
 const token = gatewayToken(data);
-const gw = await serveGateway(home, { token, port: Number(values.port), host: values.host, clients: openClients(data, token), routes: [webhookRoute(data), openaiRoute(), a2aRoute()] });
+const clients = openClients(data, token);
+const consoleDir = join(import.meta.dirname, "../../console/public");
+// 推送：Web Push 一直开（没订阅就什么都不发）；ntfy 配了主题才发
+const push = startPush(home, { data, subject: process.env.RETINUUM_PUSH_SUBJECT, ntfyUrl: process.env.RETINUUM_NTFY_URL, consoleUrl: process.env.RETINUUM_CONSOLE_URL, log: (s) => console.error(s) });
+// APNs（手机 App 的通知）：配了 RETINUUM_APNS_* 才开；路由要排在 push.route 前面（它接管 /push/ 下其余的地址）
+const apnsConfig = apnsConfigFromEnv();
+const apns = apnsConfig && startApns(home, { ...apnsConfig, data, sign: push.sign, log: (s) => console.error(s) });
+const gw = await serveGateway(home, { token, port: Number(values.port), host: values.host, clients, devices, routes: [webhookRoute(data), openaiRoute(), a2aRoute(), pairRoute(data, clients), ...(apns ? [apns.route] : []), push.route, staticRoute(consoleDir)] });
 console.log(`Retinuum 网关 · ${values.model} · 数据 ${data} · ws://${values.host}:${gw.port} · 长期记忆 ${home.memory ? "开" : "关"} · 沙箱 ${home.sandbox ? "开" : "关"}`);
 
 let stopping = false;

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Retinuum</title>
+<style>
+  body { font: 15px/1.6 -apple-system, "PingFang SC", sans-serif; background: #1f2328; color: #e6e6e6; display: grid; place-items: center; height: 100vh; margin: 0; }
+  form { width: min(480px, 90vw); }
+  input { width: 100%; box-sizing: border-box; padding: 8px 10px; font: inherit; border-radius: 6px; border: 1px solid #555; background: #111; color: inherit; }
+  button { margin-top: 12px; padding: 8px 18px; font: inherit; border-radius: 6px; border: 0; background: #e6e6e6; color: #1f2328; cursor: pointer; }
+  .mute { color: #999; font-size: 13px; }
+  #err { color: #ff8080; }
+</style>
+<script type="module" src="setup.js"></script>
+</head>
+<body>
+<form id="f">
+  <h2>连接网关</h2>
+  <p class="mute">填网关地址；也可以直接贴 <code>pnpm gateway pair --name 这台电脑</code> 打出来的配对链接，一步配好。</p>
+  <input id="url" value="http://127.0.0.1:7421" autofocus spellcheck="false">
+  <button>连接</button>
+  <p id="err"></p>
+  <p class="mute">以后要换：托盘图标 → 更换网关。</p>
+</form>
+</body>
+</html>

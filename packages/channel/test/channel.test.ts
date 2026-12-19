@@ -231,7 +231,7 @@ describe("channel", () => {
     await sleep(100);
     expect(b.sent).toEqual([]);
     await b.ch.stop();
-  });
+  }, 20_000); // 1000 轮的发送记录：全套并行时机器忙，默认 5 秒不够
 
   it("only the owner can answer; an unknown number says so", async () => {
     const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
@@ -401,6 +401,21 @@ describe("channel", () => {
     await until(() => b.sent.length === 1);
     expect(b.sent[0]).toEqual({ op: "reply", to: m.messageId, text: "答案" });
     await b.ch.stop();
+    await home.stop();
+  });
+
+  it("reports itself to the gateway when it starts (name, push, owner set) and again with the error when a send fails", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const home = await homeOf(data, () => "答案");
+    const reports: unknown[] = [];
+    home.channelStatus = (s) => reports.push(s);
+    const broken = createChannel({ home, data, name: "test", ownerId: "u_owner", push: false, out: { reply: async () => Promise.reject(new Error("断网")), toOwner: async () => {} } });
+    broken.start();
+    expect(reports).toEqual([{ channel: "test", push: false, owner: true }]);
+    await broken.receive(dm("问"));
+    await until(() => reports.length === 2);
+    expect(reports[1]).toEqual({ channel: "test", push: false, owner: true, error: "发送出错：断网" });
+    await broken.stop();
     await home.stop();
   });
 

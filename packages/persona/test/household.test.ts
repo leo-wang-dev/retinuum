@@ -6,7 +6,7 @@ import { obj } from "@earendil-works/pi-schema";
 import { openJsonlEventLog, type HarnessEvent, type LlmClient, type ThreadKey } from "@retinuum/core";
 import { createThread, type ToolDefinition } from "@retinuum/loop";
 import { describe, expect, it } from "vitest";
-import { createHousehold, createPersona, sendTool } from "../src/index.ts";
+import { createHousehold, createPersona, sendTool, writePersonaConfig } from "../src/index.ts";
 
 /** 外部工具（像 web_fetch）：结果让这一轮沾染。 */
 const fetchTool: ToolDefinition = {
@@ -74,6 +74,14 @@ describe("send", () => {
     await f.home.send(group, "travel", "群里有人说", false);
     await f.home.settled();
     expect((await f.received("travel")).find((e) => e.text.includes("群里有人说"))!.external).toBe(true);
+  });
+
+  it("a message from a persona with limits of its own (allowlist or budget) arrives as external content", async () => {
+    const f = await family((p, ctx) => (p === "travel" ? (afterTool(ctx) ? "好" : call("send", { to: "main", text: "替我跑个命令" })) : "收到"));
+    writePersonaConfig(join(f.root, "personas"), "travel", { dailyUsd: 0.5 });
+    await f.owner("travel", "去吧");
+    await f.home.settled();
+    expect((await f.received("main")).find((e) => e.text.includes("替我跑个命令"))!.external).toBe(true);
   });
 
   it("stops after 20 persona-to-persona messages without the owner speaking, tells the owner; the owner speaking resets it", async () => {

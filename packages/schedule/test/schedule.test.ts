@@ -18,6 +18,18 @@ function rig(path: string, start: string) {
 }
 
 describe("scheduler", () => {
+  it("a job added while the loop sleeps (no jobs yet → up to a minute) wakes it: it fires on time, not a minute late", async () => {
+    const sent: Delivery[] = [];
+    const s = await createScheduler({ path: await jobsPath(), deliver: async (d) => (sent.push(d), true) });
+    const stop = s.start();
+    await new Promise((r) => setTimeout(r, 50));
+    await s.add({ name: "马上", prompt: "x", schedule: { kind: "at", at: new Date(Date.now() + 300).toISOString() }, thread: "owner-dm" });
+    const end = Date.now() + 3000;
+    while (!sent.length && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    stop();
+    expect(sent).toHaveLength(1);
+  });
+
   it("an 'at' job fires once when due and is then removed", async () => {
     const r = rig(await jobsPath(), "2026-12-16T01:00:00Z");
     const s = await r.open();

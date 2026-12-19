@@ -46,6 +46,20 @@ describe("gates", () => {
     expect((await log.readAll()).filter((e) => e.type === "llm/request")).toHaveLength(1);
   });
 
+  it("several budgets (household + persona): the first one that is spent stops the turn", async () => {
+    const { faux, log, cfg } = await harness();
+    cfg.llm = withCost(cfg.llm, 0.006);
+    cfg.budget = [
+      { dailyUsd: 100, timezone: "Asia/Shanghai", spentToday: () => 0 },
+      { dailyUsd: 0.01, timezone: "Asia/Shanghai" },
+    ];
+    faux.setResponses([echo("c1", "a"), echo("c2", "b"), fauxAssistantMessage("never")]);
+    const thread = await createThread(cfg);
+    await thread.send("go");
+    expect(await thread.whenIdle()).toBe("budget");
+    expect((await log.readAll()).filter((e) => e.type === "llm/request")).toHaveLength(2);
+  });
+
   it("budget resets at local midnight", () => {
     // 上海 23:59 = UTC 15:59；上海 00:01 = UTC 16:01
     const events = [charged("2026-12-07T15:59:00.000Z", 1), charged("2026-12-07T16:01:00.000Z", 2)];
