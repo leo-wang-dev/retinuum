@@ -96,7 +96,7 @@ Anthropic 的 `@anthropic-ai/sandbox-runtime`，固定 0.0.83，Apache-2.0。
 
 - **落到文件里的网上内容不再标外部**：第一轮 `git clone`、`curl -o x` 标了外部；第二轮 `cat README` 或 read 工具读它，就是普通内容。按来源判断只管命令的输出，不管它留下的文件。这是近似归因的代价。
 - **Linux**：没在 Linux 上跑过。srt 在 Linux 用 bubblewrap，进程号空间是隔开的；读别的进程的 /proc/…/environ 这条路要到时候实测。
-- **confine 的检查和真正读写之间有一小段时间**：群的命令在这段时间里把目录换成符号链接，理论上能骗过。要做到严格得让文件工具也进沙箱，先不做。
+- **confine 的检查和真正读写之间有一小段时间**：群的命令在这段时间里把目录换成符号链接，理论上能骗过。要做到严格得让文件工具也进沙箱，先不做。（12-19 文件工具这边已收口，见文末「第 10 块：安全收口」）
 
 ## 测试
 
@@ -145,3 +145,22 @@ Anthropic 的 `@anthropic-ai/sandbox-runtime`，固定 0.0.83，Apache-2.0。
 变异检查：不换口令、主人能写数据目录、密钥名单用快照、群能碰临时目录、线 id 不转义、confine 不解链接、confine 不限目录，都被抓到。「找不到口令就不执行」这一条现在的 srt 触发不了，是防以后升级的，测试抓不到。
 
 审查确认没问题的：命令被包装后进程组号还对（孤儿清理照常），finish 在正常结束 / 超时 / 出错都会调，代理在本进程里、退出时不留孤儿，明文 HTTP 不换真值，main.ts 的接线和「起不来就不启动」。
+
+## 第 10 块：安全收口（12-19）
+
+| 问题 | 处理 | 测试 |
+|---|---|---|
+| web_fetch 的 DNS rebinding：先解析检查，连接时再解析一次，第二次可能给内网地址 | 不再先查后连。web_fetch 用自己的 undici `Agent`，连接的 `lookup` 换成「解析一次 → 每个地址都查 → 就把这几个地址交给连接」，连的就是查过的地址。主机名照旧，TLS 的 SNI、证书校验和 Host 头不变。每一跳跳转都是新连接，都走这个 lookup。IP 字面量不经过 lookup，连接前直接查。被拒时报「不能访问本机或内网地址：主机（地址）」 | 假解析器第一次给公网地址、之后都给 127.0.0.1：本地服务器一个请求都没收到，解析只调了一次。解析成 127.0.0.1 直接拒。放行的主机连到解析器给的地址，Host 头还是原名。另外用真网络手动试过 https://example.com，SNI 和证书都正常 |
+| confine 的 TOCTOU：confine 解开链接做完检查，read / write / edit 过一会儿才按路径打开，这中间群的命令能把一段目录换成指向外面的符号链接 | 非主人的线换用 pinned 版文件工具，按 confine 给的真实路径打开，路径里一段符号链接都不许有。macOS 用 `O_NOFOLLOW_ANY`，内核打开的同时判断整条路径。Linux 用 `O_NOFOLLOW` 管最后一段，打开后读 `/proc/self/fd/N` 指向的真实路径，和给的路径不一样就关掉报错。打开以后的读写都在这个 fd 上：write 先打开再截断，edit 读和写是同一个 fd。主人的线不变 | 假 confine 在返回前把 `sub` 换成指向外面的链接，或者把文件本身换成链接：read / write / edit / send_file 四个都报错，外面的文件内容没变。不换的时候照常能用：新建多层目录、覆盖、edit、send_file。Linux 这条在 Docker（node:22-alpine）里另跑过 |
+| send_file 自己的检查和最后发出去的不是同一个文件（先 realpath 再 stat，中间能换） | 非主人的线不再自己解析，按 confine 给的路径做 pinned 打开（加 `O_NONBLOCK`，碰到管道也不会卡住），查的是打开的那个 fd（fstat）。主人的线还是先 realpath，再打开查 fd。渠道层发送时还会再检查一次 realpath 和是不是普通文件（packages/channel） | 同上表中的 send_file 两条 |
+
+变异检查（都被抓到）：lookup 里查完再解析一次给连接用；fetch 不带 dispatcher（回到系统解析）；lookup 里不查地址；IP 字面量不查；macOS 只用 `O_NOFOLLOW`（中间那段目录换了抓不到）；完全不加 no-follow；Linux 去掉 `/proc/self/fd` 比对（Docker 里中间目录换成链接后读到了外面的文件）；非主人也用普通版工具；pinned 的 send_file 还自己 realpath；edit 不截断。
+
+### 还挡不住的
+
+- **write 自动建上级目录**：`mkdir -p` 会跟随符号链接。调包刚好发生在这一刻，能在工作目录外建出空目录。文件本身打不开，内容写不进去。
+- **Linux 上带创建的打开**：`O_NOFOLLOW` 只管最后一段，中间目录被调包时，内核会先在外面建出文件，我们比对后才发现。这时报错、不写内容，但外面会留下一个空文件（不是原来就有的文件不会被截断：截断在比对之后）。macOS 没有这个问题。要彻底解决得用 `openat2(RESOLVE_NO_SYMLINKS)`，Node 没有暴露这个接口。
+- **硬链接**：pinned 只管符号链接。硬链接本来就是工作目录里的一个文件，confine 也拦不住。实测 macOS 沙箱里群的命令 `ln` 主人数据目录里的文件，会报 Operation not permitted。Linux 上 bubblewrap 里看不到那些路径，按理也链不到，但没实测。
+- **管道 / 设备文件**：read / write / edit 碰到工作目录里的命名管道会一直等（以前也这样），只是挂住，不会越界。send_file 已经加了 `O_NONBLOCK`。
+- **web_fetch**：连接池按来源复用，复用的连接当初连的时候查过。跳转到同一个主机时，可能复用一条连接，不再重新解析，这样连的仍然是查过的地址，所以是安全的。
+- 其余照旧：用 web_fetch 的网址把数据带出去（第 3 块接受）。

@@ -10,8 +10,11 @@ const text = (o: { content: { type: string; text?: string }[] }) => o.content.ma
 
 let server: Server;
 let base = "";
+let port = 0;
+const seen: { url?: string; host?: string }[] = []; // 本地服务器收到的请求
 beforeAll(async () => {
   server = createServer((req, res) => {
+    seen.push({ url: req.url, host: req.headers.host });
     if (req.url === "/article") {
       res.setHeader("content-type", "text/html; charset=utf-8");
       res.end(`<html><head><title>测试文章</title><script>var secret = 1;</script></head><body>
@@ -38,7 +41,8 @@ beforeAll(async () => {
     }
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  port = (server.address() as AddressInfo).port;
+  base = `http://127.0.0.1:${port}`;
 });
 afterAll(() => server.close());
 
@@ -83,6 +87,28 @@ describe("web_fetch", () => {
     expect(hop.isError).toBe(true); // 跳到云元数据地址：放行本地测试服务器，但跳转目标照样检查
     expect(text(hop)).toContain("169.254.169.254");
     expect((await strict.execute({ url: "file:///etc/passwd" }, ctx)).isError).toBe(true);
+  });
+
+  it("DNS rebinding: connects to the address it checked, never resolves again (and keeps the Host header)", async () => {
+    // 第一次解析给公网地址，之后都给 127.0.0.1：先查后连的写法会在连接时连到本地服务器
+    let calls = 0;
+    const rebinding = async () => (calls++ === 0 ? ["192.0.2.1"] : ["127.0.0.1"]);
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 300); // 192.0.2.1 是文档网段，连不上；等一会儿就放弃
+    seen.length = 0;
+    const r = await webFetchTool({ lookup: rebinding }).execute({ url: `http://rebind.test:${port}/article` }, { ...ctx, signal: abort.signal });
+    expect(r.isError).toBe(true);
+    expect(seen).toEqual([]); // 没到本地服务器
+    expect(calls).toBe(1);
+
+    // 连接用的就是这个解析器的结果：解析成内网直接拒；放行的主机照常连，Host 还是原来的名字
+    const local = async () => ["127.0.0.1"];
+    const blocked = await webFetchTool({ lookup: local }).execute({ url: `http://rebind.test:${port}/article` }, ctx);
+    expect(text(blocked)).toContain("127.0.0.1");
+    expect(seen).toEqual([]);
+    const allowed = await webFetchTool({ lookup: local, allowHosts: ["rebind.test"] }).execute({ url: `http://rebind.test:${port}/json` }, ctx);
+    expect(text(allowed)).toContain('"ok":true');
+    expect(seen).toEqual([{ url: "/json", host: `rebind.test:${port}` }]);
   });
 
   it("recognizes private addresses", () => {
