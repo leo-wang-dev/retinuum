@@ -78,6 +78,30 @@ export function keepTurn(list: TurnDone[], t: TurnDone): void {
   if (same.length > (kind ? 500 : 200)) list.splice(list.indexOf(same[0]!), 1);
 }
 
+/** 从一条线的日志算出做完的一轮（turn/end 是这一轮的结尾）。 */
+export function turnOf(key: ThreadKey, end: Extract<HarnessEvent, { type: "turn/end" }>, all: HarnessEvent[]): TurnDone {
+  const inTurn = all.filter((e) => e.turn === end.turn);
+  const received = inTurn.filter((e): e is Extract<HarnessEvent, { type: "inbox/received" }> => e.type === "inbox/received");
+  const queued = new Map(all.filter((e) => e.type === "inbox/queued").map((e) => [e.seq, e as Extract<HarnessEvent, { type: "inbox/queued" }>]));
+  const last = inTurn.findLast((e) => e.type === "llm/response");
+  const text = last?.type === "llm/response" ? last.message.content.map((c) => (c.type === "text" ? c.text : "")).join("").trim() : "";
+  return {
+    id: `${key.persona}/${key.thread}#${end.seq}`,
+    key,
+    msgIds: received.map((e) => (e.queuedSeq !== undefined ? queued.get(e.queuedSeq)?.msgId : undefined)).filter((x): x is string => !!x),
+    sources: received.map((e) => e.source),
+    text,
+    files: [
+      ...new Set(
+        inTurn.flatMap((e) =>
+          e.type === "tool/result" && e.name === "send_file" && !e.isError ? e.content.flatMap((c) => (c.type === "text" && c.text.startsWith(SENT_FILE_PREFIX) ? [c.text.slice(SENT_FILE_PREFIX.length)] : [])) : [],
+        ),
+      ),
+    ],
+    stop: end.stop,
+  };
+}
+
 /** 网关给的审批结果：没批上时 was 是这张卡实际的结果（别处先答了、过期了…），查不到就没有。 */
 export type AnswerResult = { ok: true } | { ok: false; was?: ApprovalChoice };
 
@@ -87,7 +111,8 @@ export type HomeEvent =
   | { type: "approval"; approval: Approval }
   | { type: "event"; key: ThreadKey; event: HarnessEvent }
   | { type: "delta"; key: ThreadKey; delta: LlmDelta }
-  | { type: "notice"; text: string }
+  /** key：只关一条线的提醒（给 adapter 的「在等主人批」）；没有就是全家的。 */
+  | { type: "notice"; text: string; key?: ThreadKey }
   | { type: "resuming"; key: ThreadKey };
 
 export interface Home {
@@ -350,26 +375,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     },
   });
   function turnDone(key: ThreadKey, end: Extract<HarnessEvent, { type: "turn/end" }>, all: HarnessEvent[]) {
-    const inTurn = all.filter((e) => e.turn === end.turn);
-    const received = inTurn.filter((e): e is Extract<HarnessEvent, { type: "inbox/received" }> => e.type === "inbox/received");
-    const queued = new Map(all.filter((e) => e.type === "inbox/queued").map((e) => [e.seq, e as Extract<HarnessEvent, { type: "inbox/queued" }>]));
-    const last = inTurn.findLast((e) => e.type === "llm/response");
-    const text = last?.type === "llm/response" ? last.message.content.map((c) => (c.type === "text" ? c.text : "")).join("").trim() : "";
-    const turn: TurnDone = {
-      id: `${key.persona}/${key.thread}#${end.seq}`,
-      key,
-      msgIds: received.map((e) => (e.queuedSeq !== undefined ? queued.get(e.queuedSeq)?.msgId : undefined)).filter((x): x is string => !!x),
-      sources: received.map((e) => e.source),
-      text,
-      files: [
-        ...new Set(
-          inTurn.flatMap((e) =>
-            e.type === "tool/result" && e.name === "send_file" && !e.isError ? e.content.flatMap((c) => (c.type === "text" && c.text.startsWith(SENT_FILE_PREFIX) ? [c.text.slice(SENT_FILE_PREFIX.length)] : [])) : [],
-          ),
-        ),
-      ],
-      stop: end.stop,
-    };
+    const turn = turnOf(key, end, all);
     keepTurn(recent, turn);
     try {
       writeJsonFile(recentFile, recent);
@@ -432,3 +438,4 @@ export async function startHome(o: HomeOptions): Promise<Home> {
 }
 export * from "./gateway.ts";
 export * from "./boot.ts";
+export * from "./clients.ts";

@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@retinuum/adapters": "workspace:*",
     "@retinuum/core": "workspace:*",
     "@retinuum/home": "workspace:*"
   }

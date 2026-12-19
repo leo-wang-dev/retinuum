@@ -99,7 +99,7 @@ const BUFFER_LINES = 20;
 const ID = /^[\w.@-]{1,128}$/;
 const keyStr = (k: ThreadKey) => `${k.persona}/${k.thread}`;
 export const CHOICE_TEXT: Record<ApprovalChoice, string> = { once: "已允许这一次", always: "已允许，以后都不再问", deny: "已拒绝", expired: "超时没回，按拒绝处理", aborted: "这一轮被中断了" };
-const STOP_TEXT: Partial<Record<TurnDone["stop"], string>> = {
+export const STOP_TEXT: Partial<Record<TurnDone["stop"], string>> = {
   budget: "今天的预算用完了，这件事没做完。",
   error: "出错了，这件事没做完。",
   max_steps: "步数到上限了，这件事没做完。",
