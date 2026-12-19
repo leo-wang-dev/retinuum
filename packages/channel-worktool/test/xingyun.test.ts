@@ -125,7 +125,7 @@ describe("星云 transport", () => {
     expect(s.raw).toContain(`{"type":5,"userId":${ZHANG}}`);
     expect(s.body.content[1].text).toBe(" 30 元一件");
     expect(b.events[0]!.text).toContain("[张姐] 这款多少钱");
-    expect(b.events[0]!.key).toBe(`main/worktool-${ROOM}/group`);
+    expect(b.events[0]!.key).toBe(`main/worktool-g-${ROOM}/group`);
     await b.done();
   });
 

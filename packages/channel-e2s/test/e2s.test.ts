@@ -88,7 +88,7 @@ describe("e2s connector", () => {
     expect(b.events).toHaveLength(0);
     await b.poll(msg({ from: "u_zs", type: 2, channel: "grp1", text: "你看呢", mention: { uids: [BOT] } }));
     await until(() => b.sent.length === 1);
-    expect(b.events.map((e) => e.key)).toEqual(["main/e2s-2.grp1/group", "main/e2s-2.grp1/group"]);
+    expect(b.events.map((e) => e.key)).toEqual(["main/e2s-g-2.grp1/group", "main/e2s-g-2.grp1/group"]);
     expect(b.sent[0]).toEqual({ id: "grp1", type: 2, text: "收到" });
     await b.poll(msg({ from: "u_zs", type: 2, channel: "grp1", text: "AI 们看看", mention: { ais: 1 } }));
     await until(() => b.sent.length === 2);
@@ -99,7 +99,7 @@ describe("e2s connector", () => {
     const b = await boot(() => "好");
     await b.poll(msg({ type: 5, channel: "topic9", text: "大家好", mention: { uids: [BOT] } }));
     await until(() => b.sent.length === 1);
-    expect(b.events[0]!.key).toBe("main/e2s-5.topic9/group");
+    expect(b.events[0]!.key).toBe("main/e2s-g-5.topic9/group");
     expect(b.sent[0]).toEqual({ id: "topic9", type: 5, text: "好" });
     await b.done();
   });

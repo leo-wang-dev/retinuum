@@ -109,7 +109,7 @@ describe("dingtalk connector", () => {
     // 前情和 @ 的那条是两件：测试里收件箱不等（debounceMs 0），前情可能先自己起一轮，所以等两件都到、再看最后一条回复
     await until(() => b.events.filter((e) => e.key.endsWith("/group")).length === 2 && b.sent.length >= 1);
     const g = b.events.filter((e) => e.key.endsWith("/group"));
-    expect(g[0]!.key).toMatch(/^main\/dingtalk-g\.[\w.@-]+\/group$/);
+    expect(g[0]!.key).toMatch(/^main\/dingtalk-g-g\.[\w.@-]+\/group$/);
     expect(g.map((e) => [e.source, e.external])).toEqual([
       ["channel", true],
       ["channel", true],

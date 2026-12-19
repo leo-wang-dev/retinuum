@@ -87,7 +87,7 @@ describe("HXA connector", () => {
     const at = tm("你负责哪块？", { at: true });
     await b.hx.onEvent(at);
     await until(() => b.sent.length === 1);
-    expect(b.events.map((e) => e.key)).toEqual(["main/hxa-t.th1/group", "main/hxa-t.th1/group"]);
+    expect(b.events.map((e) => e.key)).toEqual(["main/hxa-g-t.th1/group", "main/hxa-g-t.th1/group"]);
     expect(b.events[0]!.text).toContain("先对一下分工");
     expect(b.sent[0]).toEqual({ op: "thread", to: "th1", text: "我负责包装", replyTo: at.message.id });
     await b.hx.onEvent(tm("大家确认一下", { mention_all: true }));

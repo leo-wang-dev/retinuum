@@ -146,7 +146,7 @@ describe("wecom connector", () => {
     const f = msg({ from: "zhangsan", group: "wrGroup1", text: "@助理 总结一下" });
     await b.wc.onFrame(f);
     await until(() => pushes(b.reqs).length >= 1);
-    expect(b.events[0]).toMatchObject({ key: "main/wecom-wrGroup1/group", source: "channel", external: true });
+    expect(b.events[0]).toMatchObject({ key: "main/wecom-g-wrGroup1/group", source: "channel", external: true });
     expect(b.events[0]!.text).toContain("@助理 总结一下");
     const final = streams(b.reqs).find((s) => s.finish)!;
     expect(final.req).toBe(f.headers.req_id);
