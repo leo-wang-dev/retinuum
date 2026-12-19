@@ -1,15 +1,15 @@
-import { createCipheriv } from "node:crypto";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { createWechatApi, qrLogin, WechatError } from "../src/api.ts";
+import { createWechatApi, qrLogin, WechatError, WechatFileError } from "../src/api.ts";
 
 type Req = { url: string; method: string; headers: Record<string, string>; body: any };
 function fakeFetch(handler: (r: Req) => Response | object | Promise<Response | object>) {
   const reqs: Req[] = [];
   const f = (async (url: string, init: RequestInit = {}) => {
-    const r: Req = { url: String(url), method: init.method ?? "GET", headers: (init.headers ?? {}) as Record<string, string>, body: init.body ? JSON.parse(String(init.body)) : undefined };
+    const r: Req = { url: String(url), method: init.method ?? "GET", headers: (init.headers ?? {}) as Record<string, string>, body: typeof init.body === "string" ? JSON.parse(init.body) : init.body };
     reqs.push(r);
     const out = await handler(r);
     return out instanceof Response ? out : new Response(JSON.stringify(out));
@@ -147,6 +147,100 @@ describe("wechat api", () => {
     expect((await readFile(join(dir, "s"))).length).toBe(60);
     await expect(api.download({ url: "https://cdn.qq.com/stuck" }, join(dir, "t"))).rejects.toThrow();
     await expect(readFile(join(dir, "t"))).rejects.toThrow();
+  });
+});
+
+describe("wechat api: sending a file", () => {
+  const CDN = "https://novac2c.cdn.weixin.qq.com/c2c";
+  /** 假 iLink + CDN：getuploadurl 给 upload_param（或 upload_full_url），CDN 回 x-encrypted-param。 */
+  const fileFetch = (o: { fullUrl?: string; cdn?: (n: number) => Response } = {}) => {
+    let cdnCalls = 0;
+    return fakeFetch((r) => {
+      if (r.url.endsWith("/getuploadurl")) return { ret: 0, ...(o.fullUrl ? { upload_full_url: o.fullUrl } : { upload_param: "up-param" }) };
+      if (r.url.endsWith("/sendmessage")) return { ret: 0 };
+      return o.cdn?.(++cdnCalls) ?? new Response(null, { headers: { "x-encrypted-param": "dl-param" } });
+    });
+  };
+
+  it("encrypts with a fresh AES-128 key, uploads to the CDN, then sends a file message with the context token", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-wx-"));
+    const plain = Buffer.from("周报内容".repeat(10));
+    await writeFile(join(dir, "周报.pdf"), plain);
+    const { f, reqs } = fileFetch();
+    const api = createWechatApi({ token: "t", fetch: f });
+    await api.sendFile("u1@im.wechat", join(dir, "周报.pdf"), "ctx-1");
+    expect(reqs.map((r) => r.url.split("?")[0])).toEqual([`${BASE}/ilink/bot/getuploadurl`, `${CDN}/upload`, `${BASE}/ilink/bot/sendmessage`]);
+    const up = reqs[0]!.body;
+    const key = Buffer.from(up.aeskey, "hex");
+    expect(key.length).toBe(16);
+    expect(up).toMatchObject({ media_type: 3, to_user_id: "u1@im.wechat", rawsize: plain.length, rawfilemd5: createHash("md5").update(plain).digest("hex"), no_need_thumb: true });
+    // CDN 收到的是密文，用这把 key 能解回原文
+    const cdn = reqs[1]!;
+    expect(new URL(cdn.url).searchParams.get("encrypted_query_param")).toBe("up-param");
+    expect(new URL(cdn.url).searchParams.get("filekey")).toBe(up.filekey);
+    const body = Buffer.from(cdn.body as Uint8Array);
+    expect(body.length).toBe(up.filesize);
+    const d = createDecipheriv("aes-128-ecb", key, null);
+    expect(Buffer.concat([d.update(body), d.final()])).toEqual(plain);
+    expect(reqs[2]!.body.msg).toMatchObject({
+      to_user_id: "u1@im.wechat",
+      context_token: "ctx-1",
+      message_type: 2,
+      item_list: [{ type: 4, file_item: { file_name: "周报.pdf", len: String(plain.length), media: { encrypt_query_param: "dl-param", aes_key: Buffer.from(up.aeskey).toString("base64"), encrypt_type: 1 } } }],
+    });
+  });
+
+  it("an image goes out as an image message", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-wx-"));
+    await writeFile(join(dir, "图.PNG"), Buffer.alloc(100, 7));
+    const { f, reqs } = fileFetch();
+    await createWechatApi({ token: "t", fetch: f }).sendFile("u1", join(dir, "图.PNG"));
+    expect(reqs[0]!.body.media_type).toBe(1);
+    const item = reqs[2]!.body.msg.item_list[0];
+    expect(item.type).toBe(2);
+    expect(item.image_item).toMatchObject({ media: { encrypt_query_param: "dl-param" }, mid_size: 112 });
+  });
+
+  it("an upload_full_url from the server is only used on the CDN host's /upload over https", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-wx-"));
+    await writeFile(join(dir, "a.txt"), "x");
+    const ok = fileFetch({ fullUrl: `${CDN}/upload?encrypted_query_param=full` });
+    await createWechatApi({ token: "t", fetch: ok.f }).sendFile("u1", join(dir, "a.txt"));
+    expect(ok.reqs[1]!.url).toBe(`${CDN}/upload?encrypted_query_param=full`);
+    for (const bad of ["https://evil.example.com/c2c/upload", `${CDN}/other`, "http://novac2c.cdn.weixin.qq.com/c2c/upload"]) {
+      const { f, reqs } = fileFetch({ fullUrl: bad });
+      await expect(createWechatApi({ token: "t", fetch: f }).sendFile("u1", join(dir, "a.txt"))).rejects.toThrow("不受信");
+      expect(reqs).toHaveLength(1); // 没传、没发
+    }
+  });
+
+  it("a CDN 5xx is retried (at most 3 uploads; nothing is sent yet, so no duplicate); a 4xx or a missing download param is not", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-wx-"));
+    await writeFile(join(dir, "a.txt"), "x");
+    const flaky = fileFetch({ cdn: (n) => (n < 3 ? new Response(null, { status: 502 }) : new Response(null, { headers: { "x-encrypted-param": "dl" } })) });
+    await createWechatApi({ token: "t", fetch: flaky.f }).sendFile("u1", join(dir, "a.txt"));
+    expect(flaky.reqs.filter((r) => r.url.includes("/upload"))).toHaveLength(3);
+    expect(flaky.reqs.at(-1)!.url).toBe(`${BASE}/ilink/bot/sendmessage`);
+    const denied = fileFetch({ cdn: () => new Response(null, { status: 403 }) });
+    await expect(createWechatApi({ token: "t", fetch: denied.f }).sendFile("u1", join(dir, "a.txt"))).rejects.toThrow("403");
+    expect(denied.reqs.filter((r) => r.url.includes("/upload"))).toHaveLength(1);
+    const noParam = fileFetch({ cdn: () => new Response(null) });
+    await expect(createWechatApi({ token: "t", fetch: noParam.f }).sendFile("u1", join(dir, "a.txt"))).rejects.toThrow();
+    expect(noParam.reqs.some((r) => r.url.endsWith("/sendmessage"))).toBe(false);
+  });
+
+  it("a missing or too-big file is a WechatFileError (a local problem, retrying won't help) and nothing is requested; the message names no path", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-wx-"));
+    await writeFile(join(dir, "big.bin"), Buffer.alloc(2000));
+    const { f, reqs } = fileFetch();
+    const api = createWechatApi({ token: "t", fetch: f, maxUploadBytes: 1000 });
+    const big = await api.sendFile("u1", join(dir, "big.bin")).catch((e) => e);
+    expect(big).toBeInstanceOf(WechatFileError);
+    expect(big.message).toContain("太大");
+    const gone = await api.sendFile("u1", join(dir, "nope.txt")).catch((e) => e);
+    expect(gone).toBeInstanceOf(WechatFileError);
+    expect(gone.message).not.toContain(dir);
+    expect(reqs).toHaveLength(0);
   });
 });
 

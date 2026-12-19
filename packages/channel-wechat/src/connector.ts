@@ -10,11 +10,13 @@
  *   每分钟从头重发整条回复，一晚上 478 遍）。网络错误那一段可能已经发出去了，最多重一段。
  * - 没发出去的归这里管，不往外报错：公共层只在回复报错时才在渠道重启后整条重发，那会把已送达的几段再发一遍。
  * - 欠着的没补完之前，新回复排在后面，不插队。
+ * - 文件（send_file）和文字一样：一个文件算一条额度，跟在这一轮的文字后面、进同一个队；没发出去的记路径，补发时重新上传。
+ *   本地文件已经读不了（删了、太大）时换成一句说明照常发，不堵住后面的。
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { chunks, createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
-import { WechatError, type WechatApi } from "./api.ts";
+import { WechatError, WechatFileError, type WechatApi } from "./api.ts";
 import { parseMessage } from "./parse.ts";
 
 export interface WechatConnectorOptions extends Omit<ChannelOptions, "name" | "out" | "ownerId" | "ownerHint" | "groups" | "listedGroupsOnly" | "requireMention"> {
@@ -33,8 +35,10 @@ const MAX_TRIES = 3;
 
 interface Store {
   tokens: Record<string, { token: string; seq?: number }>;
-  owed: Record<string, { text: string; tries: number }[]>;
+  owed: Record<string, Item[]>;
 }
+/** 要发的一条：一段文字，或一个文件（路径）。 */
+type Item = { text: string; file?: undefined; tries: number } | { file: string; text?: undefined; tries: number };
 
 export function createWechatConnector(o: WechatConnectorOptions) {
   const { api } = o;
@@ -56,7 +60,7 @@ export function createWechatConnector(o: WechatConnectorOptions) {
   const typing = new Map<string, { ticket: string; timer: NodeJS.Timeout; stop: NodeJS.Timeout }>();
   const tickets = new Map<string, { ticket: string; until: number }>();
 
-  function owe(user: string, items: { text: string; tries: number }[]) {
+  function owe(user: string, items: Item[]) {
     if (!items.length) return;
     const list = [...(store.owed[user] ?? []), ...items];
     if (list.length > MAX_OWED) log(`给 ${user} 没发出去的太多，丢掉最早的 ${list.length - MAX_OWED} 段`);
@@ -65,7 +69,7 @@ export function createWechatConnector(o: WechatConnectorOptions) {
   }
 
   /** 按额度按顺序发。额度用完或发失败：这一段和后面的记下来（排在欠着的后面），不重试、不往外抛。 */
-  async function sendAll(user: string, items: { text: string; tries: number }[]) {
+  async function sendAll(user: string, items: Item[]): Promise<void> {
     if (store.owed[user]?.length) return owe(user, items); // 前面还欠着：不插队
     for (const [i, item] of items.entries()) {
       const n = left.get(user);
@@ -74,8 +78,14 @@ export function createWechatConnector(o: WechatConnectorOptions) {
         return owe(user, items.slice(i));
       }
       try {
-        await api.sendText(user, item.text, store.tokens[user]?.token);
+        const token = store.tokens[user]?.token;
+        await (item.file !== undefined ? api.sendFile(user, item.file, token) : api.sendText(user, item.text, token));
       } catch (err) {
+        // 本地文件发不了（还没碰平台、不占额度）：换成一句说明，接着发后面的
+        if (err instanceof WechatFileError && item.file !== undefined) {
+          log(`给 ${user} 的文件发不了：${err.message}`);
+          return sendAll(user, [{ text: `（文件 ${basename(item.file)} 没发出去：${err.message}）`, tries: item.tries }, ...items.slice(i + 1)]);
+        }
         const refused = err instanceof WechatError && err.code === -2;
         if (refused) left.set(user, 0);
         log(`${refused ? "微信拒发（-2，会话过期或额度用完）" : `微信发送出错（${err instanceof Error ? err.message : err}）`}：${items.length - i} 段等 ${user} 下一条消息再发`);
@@ -135,6 +145,12 @@ export function createWechatConnector(o: WechatConnectorOptions) {
       async toOwner(text) {
         // 主动推送：带主人最近的 context_token 发；平台不放行（-2）就等主人下一条消息时补上
         await send(o.ownerId, text);
+      },
+      async sendFile(to, path) {
+        // 公共层在这一轮的文字之后逐个调：进同一个队，额度、补发、不插队都和文字一样
+        const user = to === "owner" ? o.ownerId : to.conversation;
+        await stopTyping(user);
+        await sendAll(user, [{ file: path, tries: 0 }]);
       },
       async working(to) {
         await startTyping(to.conversation);
