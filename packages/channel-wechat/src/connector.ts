@@ -6,8 +6,10 @@
  * - 额度：平台每收到对方一条消息，只放行大约 10 条回复（YOS 12-10 实测，第 11 条返回 -2）。
  *   一段话、一张卡都算一条。所以：长回复先切好，超出额度的部分不发，最后一条末尾说明还剩几段；
  *   剩下的（和被 -2 拒掉的）记下来，等这个人下一条消息来了再发。
- * - 发送失败绝不原地重发：-2 记下来等对方的下一条消息；网络错误、读不出结果直接报错（可能已经发出去了）。
- *   YOS 12-10：补投账本每分钟从头重发整条回复，一晚上 478 遍。
+ * - 发送失败绝不原地重发：-2、网络错误都把这一段和后面的记下来，等对方的下一条消息（YOS 12-10：补投账本
+ *   每分钟从头重发整条回复，一晚上 478 遍）。网络错误那一段可能已经发出去了，最多重一段。
+ * - 没发出去的归这里管，不往外报错：公共层只在回复报错时才在渠道重启后整条重发，那会把已送达的几段再发一遍。
+ * - 欠着的没补完之前，新回复排在后面，不插队。
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -62,8 +64,9 @@ export function createWechatConnector(o: WechatConnectorOptions) {
     save();
   }
 
-  /** 按额度发几段。额度用完或被 -2 拒：这一段和后面的记下来，不重试。别的错误往外抛（不记、不重发）。 */
+  /** 按额度按顺序发。额度用完或发失败：这一段和后面的记下来（排在欠着的后面），不重试、不往外抛。 */
   async function sendAll(user: string, items: { text: string; tries: number }[]) {
+    if (store.owed[user]?.length) return owe(user, items); // 前面还欠着：不插队
     for (const [i, item] of items.entries()) {
       const n = left.get(user);
       if (n !== undefined && n <= 0) {
@@ -73,9 +76,9 @@ export function createWechatConnector(o: WechatConnectorOptions) {
       try {
         await api.sendText(user, item.text, store.tokens[user]?.token);
       } catch (err) {
-        if (!(err instanceof WechatError && err.code === -2)) throw err;
-        left.set(user, 0);
-        log(`微信拒发（-2，会话过期或额度用完）：${items.length - i} 段等 ${user} 下一条消息再发`);
+        const refused = err instanceof WechatError && err.code === -2;
+        if (refused) left.set(user, 0);
+        log(`${refused ? "微信拒发（-2，会话过期或额度用完）" : `微信发送出错（${err instanceof Error ? err.message : err}）`}：${items.length - i} 段等 ${user} 下一条消息再发`);
         return owe(user, items.slice(i));
       }
       if (n !== undefined) left.set(user, n - 1);
@@ -87,12 +90,8 @@ export function createWechatConnector(o: WechatConnectorOptions) {
     await stopTyping(user);
     const parts = chunks(text, MAX_TEXT);
     const n = left.get(user);
-    if (n !== undefined && n > 0 && parts.length > n) {
-      const rest = parts.length - n;
-      owe(user, parts.slice(n).map((t) => ({ text: t, tries: 0 })));
-      parts.length = n;
-      parts[n - 1] += `\n（微信限制，后面还有 ${rest} 段，回我一句接着发）`;
-    }
+    // 剩下的由 sendAll 在额度用完时按顺序记下（先记的话，前面被拒的几段会排到它们后面）
+    if (n !== undefined && n > 0 && parts.length > n) parts[n - 1] += `\n（微信限制，后面还有 ${parts.length - n} 段，回我一句接着发）`;
     await sendAll(user, parts.map((t) => ({ text: t, tries: 0 })));
   }
 
@@ -163,7 +162,7 @@ export function createWechatConnector(o: WechatConnectorOptions) {
       save();
       const keep = owed.map((x) => ({ ...x, tries: x.tries + 1 })).filter((x) => x.tries <= MAX_TRIES);
       if (keep.length < owed.length) log(`给 ${user} 的 ${owed.length - keep.length} 段试了 ${MAX_TRIES} 次没发出去，不要了`);
-      await sendAll(user, keep).catch((err) => log(`补发出错：${err instanceof Error ? err.message : err}`));
+      await sendAll(user, keep);
     }
     const msg: ChannelMessage = {
       conversation: user,

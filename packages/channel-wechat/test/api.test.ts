@@ -57,6 +57,15 @@ describe("wechat api", () => {
     expect((await api.getUpdates("c2").catch((e) => e)).code).toBe(-14);
   });
 
+  it("ids past 2^53 come back as their exact digits (as strings), so two different messages never collapse into one id", async () => {
+    const raw = '{"ret":0,"msgs":[{"message_id":12345678901234567891,"seq":7,"text":"单号 98765432109876543210"},{"message_id":12345678901234567892}],"get_updates_buf":"c2"}';
+    const api = createWechatApi({ token: "t", fetch: fakeFetch(() => new Response(raw)).f });
+    const { msgs } = await api.getUpdates("c1");
+    expect(msgs.map((m) => m.message_id)).toEqual(["12345678901234567891", "12345678901234567892"]);
+    expect(msgs[0].seq).toBe(7); // 小的照样是数字
+    expect(msgs[0].text).toBe("单号 98765432109876543210"); // 字符串里的长数字不动
+  });
+
   it("an HTTP error or unreadable answer throws (and is not a WechatError: we don't know whether it went out)", async () => {
     const api = createWechatApi({ token: "t", fetch: fakeFetch(() => new Response("<html>502</html>", { status: 502 })).f });
     const err = await api.sendText("u1", "hi").catch((e) => e);
@@ -87,6 +96,14 @@ describe("wechat api", () => {
     await api.download({ param: "q", aesHex: key.toString("hex") }, join(dir, "b.txt"));
     await api.download({ param: "q", aesKey: key.toString("base64") }, join(dir, "c.txt"));
     expect(await readFile(join(dir, "c.txt"), "utf8")).toBe("文件内容");
+  });
+
+  it("an image without any AES key is a plain file on the CDN: saved as downloaded (same as YOS inbound-media / the iLink plugin)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-wx-"));
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+    const api = createWechatApi({ token: "t", fetch: fakeFetch(() => new Response(jpeg)).f });
+    await api.download({ param: "p" }, join(dir, "image.jpg"));
+    expect(await readFile(join(dir, "image.jpg"))).toEqual(jpeg);
   });
 
   it("a download URL from the server must be https on qq.com; redirects off qq.com are refused; too big is refused and leaves nothing", async () => {

@@ -19,6 +19,7 @@ const mediaOf = (m: any, aesHex?: string): WechatMedia | undefined =>
 
 function attachment(item: any): ParsedMessage["media"][number] | undefined {
   if (item?.type === 2) {
+    // 图片可以没有 key：那是 CDN 上的明文图，下载后照原样存（YOS inbound-media 同样）
     const media = mediaOf(item.image_item?.media, item.image_item?.aeskey);
     return media && { kind: "图片", name: "image.jpg", media };
   }
