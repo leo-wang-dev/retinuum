@@ -81,8 +81,8 @@
 - **设备登记**：App `POST /push/apns {token}`（owner 或 node 令牌），存 `data/push/apns.json`（0600），一台设备（令牌名）一条。苹果回 410、`BadDeviceToken`、`Unregistered` 就删；`ExpiredProviderToken` 就换 JWT。
 - **发什么**：和 Web Push 一样两种。
   - 审批：`category: "APPROVAL"`，自定义数据放在 `body` 里（expo-notifications 在 iOS 上把 `body` 当通知的 data），带 `{persona, thread, seq, sig}`——**和 Web Push 同一个签名**（`startPush` 返回 `sign`），所以按钮直接调现成的 `/push/answer`，不用令牌、只能答这一条、只能「这次可以 / 不行」。
-  - 分身主动找主人的一轮：标题是分身名，正文截前 180 字。
-  - **APNs 不是端到端加密**：标题、正文苹果看得到（Web Push 是加密的）。按要求发了截断的正文；嫌不妥可以改成和 ntfy 一样只发「有新消息」。
+  - 分身主动找主人的一轮：标题是分身名，正文只写「有新消息」。
+  - **APNs 不是端到端加密**：标题、正文苹果看得到（Web Push 是加密的），所以和 ntfy 一样不带内容，点开进 App 看。审批通知只带工具名和固定的理由（「本轮读过外部内容…」），不带参数。
 
 ## 手机 App（Expo）
 

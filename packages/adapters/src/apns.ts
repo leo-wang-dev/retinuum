@@ -132,7 +132,7 @@ export function startApns(home: Home, o: ApnsOptions): { route: Route; stop(): v
     });
   const unsub = home.subscribe((e) => {
     if (e.type === "approval") onApproval(e.approval);
-    else if (e.type === "turn-done" && isProactive(e.turn) && e.turn.text) void push({ aps: { alert: { title: e.turn.key.persona, body: e.turn.text.slice(0, TEXT_MAX) }, sound: "default" }, body: { url: "/" } });
+    else if (e.type === "turn-done" && isProactive(e.turn) && e.turn.text) void push({ aps: { alert: { title: e.turn.key.persona, body: "有新消息" }, sound: "default" }, body: { url: "/" } }); // APNs 不是端到端加密：和 ntfy 一样不带内容
   });
 
   const route: Route = async (ctx) => {
