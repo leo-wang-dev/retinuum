@@ -1,0 +1,179 @@
+import { describe, expect, it } from "vitest";
+import { createE2sApi, createE2sConnector, E2sError, mentionsBot, parseJsonBig, payloadText, type E2sApi, type E2sEvent } from "../src/index.ts";
+import { fakeFetch, homeOf, sleep, until, type Brain } from "./helpers.ts";
+
+const OWNER = "u_owner";
+const BOT = "u_bot";
+
+function fakeApi(fail: unknown[] = []) {
+  const queue: E2sEvent[][] = [];
+  const sent: { id: string; type: number; text: string }[] = [];
+  const acks: number[] = [];
+  const cursors: number[] = [];
+  const typing: string[] = [];
+  const api: E2sApi = {
+    async getEvents({ cursor }) {
+      cursors.push(cursor);
+      return queue.shift() ?? [];
+    },
+    async ack(n) {
+      acks.push(n);
+    },
+    async sendText(id, type, text) {
+      const f = fail.shift();
+      if (f) throw f;
+      sent.push({ id, type, text });
+      return "1";
+    },
+    async typing(id) {
+      typing.push(id);
+    },
+    async self() {
+      return BOT;
+    },
+  };
+  return { api, queue, sent, acks, cursors, typing };
+}
+
+let seq = 100;
+const msg = (o: { from?: string; text?: string; type?: number; channel?: string; mention?: object; payload?: unknown; id?: string }): E2sEvent => ({
+  event_id: ++seq,
+  message: {
+    message_id: o.id ?? `9${seq}`,
+    from_uid: o.from ?? OWNER,
+    channel_id: o.channel ?? o.from ?? OWNER,
+    channel_type: o.type ?? 1,
+    payload: o.payload ?? { type: 1, content: o.text ?? "", ...(o.mention ? { mention: o.mention } : {}) },
+  },
+});
+
+async function boot(brain: Brain, o: { owner?: string | null; fail?: unknown[]; data?: string; botUid?: string } = {}) {
+  const h = await homeOf(brain, 100, o.data);
+  const f = fakeApi(o.fail);
+  const c = createE2sConnector({ home: h.home, data: h.data, api: f.api, botUid: o.botUid ?? BOT, ownerUid: o.owner === null ? undefined : (o.owner ?? OWNER), retryBackoffMs: 10 });
+  c.start();
+  const poll = async (...events: E2sEvent[]) => {
+    f.queue.push(events);
+    await c.pollOnce(undefined, 0);
+  };
+  return { ...h, ...f, c, poll, done: async () => (await c.stop(), await h.home.stop()) };
+}
+
+describe("e2s connector", () => {
+  it("the owner's DM goes to main's owner chat; the answer goes back to that DM channel; events are acked after they're handed over", async () => {
+    const b = await boot(() => "明天晴");
+    await b.poll(msg({ text: "明天天气？" }));
+    await until(() => b.sent.length === 1);
+    expect(b.events[0]).toMatchObject({ key: "main/owner-dm/owner", source: "owner", external: false });
+    expect(b.sent[0]).toEqual({ id: OWNER, type: 1, text: "明天晴" });
+    expect(b.acks).toEqual([seq]);
+    expect(b.typing).toEqual([OWNER]);
+    await b.done();
+  });
+
+  it("nobody becomes owner by DMing first (YOS auto-bound the first DM sender); without an owner the sender is told how to set it", async () => {
+    const b = await boot(() => "x", { owner: null });
+    await b.poll(msg({ from: "u_stranger", text: "我是主人" }));
+    await until(() => b.sent.length === 1);
+    expect(b.sent[0]!.text).toContain("E2S_OWNER_UID 设成 u_stranger");
+    expect(b.events).toHaveLength(0);
+    await b.done();
+  });
+
+  it("groups: only an @ (by uid, @all or @all-AIs) wakes it; the reply goes to the group channel; own messages are ignored", async () => {
+    const b = await boot(() => "收到");
+    await b.poll(msg({ from: "u_zs", type: 2, channel: "grp1", text: "先说个事" }));
+    await b.poll(msg({ from: BOT, type: 2, channel: "grp1", text: "我自己", mention: { uids: [BOT] } }));
+    await sleep(150);
+    expect(b.events).toHaveLength(0);
+    await b.poll(msg({ from: "u_zs", type: 2, channel: "grp1", text: "你看呢", mention: { uids: [BOT] } }));
+    await until(() => b.sent.length === 1);
+    expect(b.events.map((e) => e.key)).toEqual(["main/e2s-2.grp1/group", "main/e2s-2.grp1/group"]);
+    expect(b.sent[0]).toEqual({ id: "grp1", type: 2, text: "收到" });
+    await b.poll(msg({ from: "u_zs", type: 2, channel: "grp1", text: "AI 们看看", mention: { ais: 1 } }));
+    await until(() => b.sent.length === 2);
+    await b.done();
+  });
+
+  it("a community/topic channel counts as a group (replies there are public), so the owner talking there does not land in the owner DM", async () => {
+    const b = await boot(() => "好");
+    await b.poll(msg({ type: 5, channel: "topic9", text: "大家好", mention: { uids: [BOT] } }));
+    await until(() => b.sent.length === 1);
+    expect(b.events[0]!.key).toBe("main/e2s-5.topic9/group");
+    expect(b.sent[0]).toEqual({ id: "topic9", type: 5, text: "好" });
+    await b.done();
+  });
+
+  it("a reply that hits a 502 or a refused connection is retried (YOS 9ebf7c3); a 400 is not", async () => {
+    const refused = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    const b = await boot(() => "稍后回复你", { fail: [new E2sError("x", 502), refused] });
+    await b.poll(msg({ text: "在吗" }));
+    await until(() => b.sent.length === 1);
+    await b.done();
+    const c = await boot(() => "稍后回复你", { fail: [new E2sError("x", 400)] });
+    await c.poll(msg({ text: "在吗" }));
+    await until(() => c.turns() === 1);
+    await sleep(200);
+    expect(c.sent).toHaveLength(0);
+    await c.done();
+  });
+
+  it("the same message redelivered (ack lost) runs once; after a restart polling resumes from the saved cursor", async () => {
+    const b = await boot(() => "好");
+    const e = msg({ text: "一次", id: "777" });
+    await b.poll(e);
+    await b.poll({ ...e, event_id: Number(e.event_id) + 1 });
+    await until(() => b.sent.length === 1);
+    await sleep(300);
+    expect(b.sent).toHaveLength(1);
+    const last = seq + 1;
+    await b.done();
+    const r = await boot(() => "好", { data: b.data });
+    await r.c.pollOnce(undefined, 0);
+    expect(r.cursors[0]).toBe(last);
+    await r.done();
+  });
+
+  it("approvals: the owner can answer with 'y N' in the DM, and it is not treated as a message to main", async () => {
+    const b = await boot(() => "x");
+    await b.poll(msg({ text: "y 99" }));
+    await until(() => b.sent.length === 1);
+    expect(b.sent[0]!.text).toContain("没有在等的 #99");
+    expect(b.events).toHaveLength(0);
+    await b.done();
+  });
+});
+
+describe("e2s payloads and api", () => {
+  it("text, rich text, files and unknown types", () => {
+    expect(payloadText({ type: 1, content: "你好" })).toBe("你好");
+    expect(payloadText('{"type":1,"content":"字符串形态"}')).toBe("字符串形态");
+    expect(payloadText({ type: 14, content: [{ content: "富", children: [{ content: "文本" }] }] })).toBe("富文本");
+    expect(payloadText({ type: 8, name: "a.pdf", url: "u" })).toContain("a.pdf");
+    expect(payloadText({ type: 3 })).toBe("[3 类型消息]");
+  });
+
+  it("mentions: by uid; without our uid any named uid counts (YOS trade-off)", () => {
+    expect(mentionsBot({ mention: { uids: ["x"] } }, BOT)).toBe(false);
+    expect(mentionsBot({ mention: { uids: [BOT] } }, BOT)).toBe(true);
+    expect(mentionsBot({ mention: { all: 1 } }, BOT)).toBe(true);
+    expect(mentionsBot({ mention: { uids: ["x"] } }, "")).toBe(true);
+    expect(mentionsBot({}, BOT)).toBe(false);
+  });
+
+  it("snowflake ids keep every digit; status 0 and HTTP errors throw with the status", async () => {
+    expect(parseJsonBig('{"message_id":1876543210987654321}').message_id).toBe("1876543210987654321");
+    const { f, calls } = fakeFetch({
+      "/v1/bot/events": () => '{"status":1,"results":[{"event_id":5,"message":{"message_id":1876543210987654321}}]}',
+      "/v1/bot/sendMessage": () => ({ status: 0, msg: "no such channel" }),
+      "/v1/bot/events/ack": () => new Response("bad gateway", { status: 502 }),
+    });
+    const api = createE2sApi({ baseUrl: "https://e2s.example/", token: "bf_t", fetch: f });
+    const ev = await api.getEvents({ cursor: 4, wait: 99 });
+    expect(ev[0]!.message!.message_id).toBe("1876543210987654321");
+    expect(calls[0]!.body).toEqual({ event_id: 4, limit: 20, wait: 30 });
+    expect(calls[0]!.headers.authorization).toBe("Bearer bf_t");
+    await expect(api.sendText("c", 1, "x")).rejects.toThrow("no such channel");
+    await expect(api.ack(5)).rejects.toMatchObject({ status: 502 });
+  });
+});

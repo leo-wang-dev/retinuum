@@ -13,7 +13,10 @@
     "dingtalk": "tsx apps/dingtalk/src/main.ts",
     "wecom": "tsx apps/wecom/src/main.ts",
     "email": "tsx apps/email/src/main.ts",
-    "wechat": "tsx apps/wechat/src/main.ts"
+    "wechat": "tsx apps/wechat/src/main.ts",
+    "worktool": "tsx apps/worktool/src/main.ts",
+    "hxa": "tsx apps/hxa/src/main.ts",
+    "e2s": "tsx apps/e2s/src/main.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
