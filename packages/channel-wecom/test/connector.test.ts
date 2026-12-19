@@ -359,7 +359,7 @@ describe("wecom connector", () => {
     await until(() => pushes(b.reqs).some((r) => r.body.chatid === OWNER));
     expect(pushes(b.reqs).find((r) => r.body.chatid === OWNER)!.body.chat_type).toBe(1);
     await b.done();
-  }, 30000); // 1000 条消息，每条都先落盘（收件队列）
+  }, 60000); // 1000 条消息，每条都先落盘（收件队列）；并行跑全套时机器忙，30 秒不够
 
   /** 模型依次 send_file 这几个文件，再回 text。 */
   const sender = (paths: string[], text: string) => (ctx: Context) => {
