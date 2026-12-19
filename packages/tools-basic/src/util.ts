@@ -32,6 +32,22 @@ export async function openFile(path: string, flags: number, pinned = false): Pro
   return fh;
 }
 
+/**
+ * 打开普通文件（read/edit/write 用）。O_NONBLOCK 打开：管道、设备一打开就会把 libuv 线程池的线程永远卡住
+ * （fs/dns/crypto 共用，几次就卡死整个网关）；打开后看是不是普通文件，不是就关掉报错。普通文件上 O_NONBLOCK 没有作用。
+ */
+export async function openRegular(path: string, flags: number, pinned = false): Promise<FileHandle> {
+  const odd = new Error(`${path} 不是普通文件（管道、设备、目录之类），不碰`);
+  const fh = await openFile(path, flags | constants.O_NONBLOCK, pinned).catch((err: NodeJS.ErrnoException) => {
+    throw err.code === "ENXIO" ? odd : err; // 只写打开没人读的管道
+  });
+  if (!(await fh.stat().catch(() => undefined))?.isFile()) {
+    await fh.close();
+    throw odd;
+  }
+  return fh;
+}
+
 /** 从头写入整个内容（先自己 truncate）。 */
 export async function writeAll(fh: FileHandle, data: string) {
   const buf = Buffer.from(data);

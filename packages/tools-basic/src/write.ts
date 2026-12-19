@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { obj, str, type Static } from "@earendil-works/pi-schema";
 import type { ToolDefinition } from "@retinuum/loop";
-import { errText, fail, ok, openFile, resolvePath, writeAll } from "./util.ts";
+import { errText, fail, ok, openRegular, resolvePath, writeAll } from "./util.ts";
 
 const params = obj({
   path: str({ description: "文件路径，相对路径按工作目录解析；目录不存在会自动创建" }),
@@ -19,7 +19,7 @@ export function writeTool(o: { pinned?: boolean } = {}): ToolDefinition<Static<t
       try {
         const full = resolvePath(ctx.cwd, path);
         await mkdir(dirname(full), { recursive: true });
-        const fh = await openFile(full, constants.O_WRONLY | constants.O_CREAT, o.pinned);
+        const fh = await openRegular(full, constants.O_WRONLY | constants.O_CREAT, o.pinned);
         try {
           await fh.truncate(0);
           await writeAll(fh, content);

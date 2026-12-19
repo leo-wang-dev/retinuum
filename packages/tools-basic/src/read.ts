@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { int, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import type { ToolDefinition } from "@retinuum/loop";
-import { clipMiddle, errText, fail, ok, openFile, resolvePath } from "./util.ts";
+import { clipMiddle, errText, fail, ok, openRegular, resolvePath } from "./util.ts";
 
 const params = obj({
   path: str({ description: "文件路径，相对路径按工作目录解析" }),
@@ -16,7 +16,7 @@ export function readTool(o: { pinned?: boolean } = {}): ToolDefinition<Static<ty
     idempotent: true,
     async execute({ path, offset, limit }, ctx) {
       try {
-        const fh = await openFile(resolvePath(ctx.cwd, path), constants.O_RDONLY, o.pinned);
+        const fh = await openRegular(resolvePath(ctx.cwd, path), constants.O_RDONLY, o.pinned);
         const text = await fh.readFile("utf8").finally(() => fh.close());
         if (offset === undefined && limit === undefined) return ok(clipMiddle(text));
         const start = (offset ?? 1) - 1;
