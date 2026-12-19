@@ -16,7 +16,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import * as lark from "@larksuiteoapi/node-sdk";
 import { createFeishuApi, createFeishuConnector, type FeishuCardAction, type FeishuReceiveEvent } from "@retinuum/channel-feishu";
-import { connectGateway, gatewayToken } from "@retinuum/home";
+import { connectChannel } from "@retinuum/home";
 
 const { values } = parseArgs({
   options: {
@@ -40,7 +40,7 @@ const groups = Object.fromEntries(
 
 // 和网关断开就退出：交给守护进程重启，不留一个收了消息却投不进去的连接器（自己要停时不算）
 let stopping = false;
-const home = await connectGateway(values.gateway, gatewayToken(resolve(values.data)), {
+const home = await connectChannel(values.gateway, resolve(values.data), { log: (s: string) => console.log(s),
   onClose: (why) => {
     if (stopping) return;
     console.error(`和网关断开了（${why}），退出`);

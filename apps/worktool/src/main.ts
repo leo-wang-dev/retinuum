@@ -26,7 +26,7 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { callbackListener, createGroupConnector, createWorkTool, createXingyun, type GroupMessage, type GroupSender } from "@retinuum/channel-worktool";
-import { connectGateway, gatewayToken } from "@retinuum/home";
+import { connectChannel } from "@retinuum/home";
 
 const { values } = parseArgs({
   options: {
@@ -48,7 +48,7 @@ if (xingyun && (!env.XINGYUN_API_KEY || !env.XINGYUN_CALLBACK_SECRET)) fail("星
 if (!xingyun && (!env.WORKTOOL_ROBOT_ID || !env.WORKTOOL_CALLBACK_SECRET || !env.WORKTOOL_ROBOT_NAME)) fail("WorkTool 要设 WORKTOOL_ROBOT_ID、WORKTOOL_CALLBACK_SECRET、WORKTOOL_ROBOT_NAME（或者用星云：XINGYUN_INSTANCE…）");
 
 let stopping = false;
-const home = await connectGateway(values.gateway, gatewayToken(data), {
+const home = await connectChannel(values.gateway, data, { log: (s: string) => console.log(s),
   onClose: (why) => {
     if (stopping) return;
     console.error(`和网关断开了（${why}），退出`);

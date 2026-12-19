@@ -21,9 +21,11 @@ export function bootOptions(o: { noClaudeMem: boolean; sandbox: boolean }): Pick
 }
 
 /** 网关口令：环境变量 RETINUUM_GATEWAY_TOKEN，没有就用 <data>/gateway.token（第一次生成，只有自己能读）。 */
-export function gatewayToken(data: string): string {
+export function gatewayToken(data: string, o: { create?: boolean } = {}): string {
   if (process.env.RETINUUM_GATEWAY_TOKEN) return process.env.RETINUUM_GATEWAY_TOKEN;
   const file = join(data, "gateway.token");
+  // 客户端（渠道、终端 --connect）不生成：--data 写错时生成一个新口令只会换来「口令不对」
+  if (!existsSync(file) && o.create === false) throw new Error(`${file} 不存在：--data 要和网关用的一样（或者设 RETINUUM_GATEWAY_TOKEN）`);
   if (!existsSync(file)) {
     mkdirSync(data, { recursive: true });
     writeFileSync(file, randomBytes(24).toString("base64url"), { mode: 0o600 });

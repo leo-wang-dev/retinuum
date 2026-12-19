@@ -11,7 +11,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { createWechatApi, createWechatConnector, loadSession, pollUpdates, qrLogin, saveSession } from "@retinuum/channel-wechat";
-import { connectGateway, gatewayToken } from "@retinuum/home";
+import { connectChannel } from "@retinuum/home";
 import qrcode from "qrcode-terminal";
 
 const { values, positionals } = parseArgs({
@@ -54,7 +54,7 @@ if (!session) {
 
 // 和网关断开就退出：交给守护进程重启（自己要停时不算）
 let stopping = false;
-const home = await connectGateway(values.gateway, gatewayToken(data), {
+const home = await connectChannel(values.gateway, data, { log: (s: string) => console.log(s),
   onClose: (why) => {
     if (stopping) return;
     console.error(`和网关断开了（${why}），退出`);

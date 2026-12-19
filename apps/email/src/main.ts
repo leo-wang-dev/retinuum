@@ -17,7 +17,7 @@ import { parseArgs } from "node:util";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
 import { createEmailConnector, imapMailbox } from "@retinuum/channel-email";
-import { connectGateway, gatewayToken } from "@retinuum/home";
+import { connectChannel } from "@retinuum/home";
 
 const { values } = parseArgs({
   options: {
@@ -44,7 +44,7 @@ await smtp.verify().catch((err: Error) => {
 });
 
 let stopping = false;
-const home = await connectGateway(values.gateway, gatewayToken(resolve(values.data)), {
+const home = await connectChannel(values.gateway, resolve(values.data), { log: (s: string) => console.log(s),
   onClose: (why) => {
     if (stopping) return;
     console.error(`和网关断开了（${why}），退出`);

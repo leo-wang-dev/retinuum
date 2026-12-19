@@ -10,8 +10,9 @@
  * - 收信：记住处理到哪个 UID（存盘），每轮只取比它新的；第一次开不处理邮箱里原有的信。
  * - 发文件：send_file 附上的文件是回信本身的附件，不是一个文件一封信（见下面 turns 那段）。
  */
+import { readJsonFile, writeJsonFile } from "@retinuum/core";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { createChannel, type ChannelMessage, type ChannelOptions, type Target } from "@retinuum/channel";
@@ -95,7 +96,7 @@ export function createEmailConnector(o: EmailConnectorOptions) {
   const from = o.fromName ? `"${o.fromName.replace(/["\\]/g, "")}" <${self}>` : self;
 
   const file = join(o.data, "channels", "email-mail.json");
-  const state: State = { lastUid: 0, mails: {}, convs: {}, sent: [], sigs: [], held: {}, ...(existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}) };
+  const state: State = { lastUid: 0, mails: {}, convs: {}, sent: [], sigs: [], held: {}, ...readJsonFile<Partial<State>>(file, () => ({}), log) };
   const save = () => {
     const trim = (r: Record<string, unknown>, n: number) => Object.keys(r).slice(0, -n).forEach((k) => delete r[k]);
     trim(state.mails, 500);
@@ -103,7 +104,7 @@ export function createEmailConnector(o: EmailConnectorOptions) {
     if (state.sent.length > 200) state.sent.splice(0, state.sent.length - 200);
     if (state.sigs.length > MAX_SIGS) state.sigs.splice(0, state.sigs.length - MAX_SIGS);
     mkdirSync(join(o.data, "channels"), { recursive: true });
-    writeFileSync(file, JSON.stringify(state));
+    writeJsonFile(file, state);
   };
 
   /**

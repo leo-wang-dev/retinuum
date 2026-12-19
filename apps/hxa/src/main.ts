@@ -14,7 +14,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { HxaConnectClient } from "@coco-xyz/hxa-connect-sdk";
 import { createHxaConnector, hubBotName, type HxaClient, type HxaEvent } from "@retinuum/channel-hxa";
-import { connectGateway, gatewayToken } from "@retinuum/home";
+import { connectChannel } from "@retinuum/home";
 
 const { values } = parseArgs({
   options: {
@@ -45,7 +45,7 @@ const data = resolve(values.data);
 const threads = Object.fromEntries((env.HXA_THREADS ?? "").split(",").map((s) => s.trim().split("=")).filter((p): p is [string, string] => p.length === 2 && !!p[0] && !!p[1]));
 
 let stopping = false;
-const home = await connectGateway(values.gateway, gatewayToken(data), {
+const home = await connectChannel(values.gateway, data, { log: (s: string) => console.log(s),
   onClose: (why) => {
     if (stopping) return;
     console.error(`和网关断开了（${why}），退出`);

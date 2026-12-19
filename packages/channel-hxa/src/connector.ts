@@ -20,7 +20,8 @@
  *   补收起点记在 <data>/channels/hxa-state.json，用 Hub 给的消息时间（不用本机时钟），重启后也能补：
  *   断线（或刚启动）到补收成功之间，实时事件不推进起点；补收整轮成功才推进，中途失败下次从原起点再来。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readJsonFile, writeJsonFile } from "@retinuum/core";
+import { existsSync, mkdirSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
@@ -128,7 +129,7 @@ export function createHxaConnector(o: HxaConnectorOptions) {
   const now = o.now ?? Date.now;
   const maxPerHour = o.maxPerHour ?? 30;
   const stateFile = join(o.data, "channels", "hxa-state.json");
-  const state: { lastEventAt: number } = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { lastEventAt: now() };
+  const state: { lastEventAt: number } = readJsonFile(stateFile, () => ({ lastEventAt: now() }));
   const seen = new Set<string>();
   // 断线（刚启动也算）到补收成功之间：实时事件不推进补收起点，不然断线期间的消息会被跳过
   let gap = true;
@@ -166,7 +167,7 @@ export function createHxaConnector(o: HxaConnectorOptions) {
 
   const saveState = () => {
     mkdirSync(join(o.data, "channels"), { recursive: true });
-    writeFileSync(stateFile, JSON.stringify(state));
+    writeJsonFile(stateFile, state);
   };
   if (!existsSync(stateFile)) saveState(); // 第一次启动：从现在起补
 

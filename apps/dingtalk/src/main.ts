@@ -15,7 +15,7 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { createDingTalkApi, createDingTalkConnector, parseGroups, startStream } from "@retinuum/channel-dingtalk";
-import { connectGateway, gatewayToken } from "@retinuum/home";
+import { connectChannel } from "@retinuum/home";
 
 const { values } = parseArgs({
   options: {
@@ -32,7 +32,7 @@ if (!clientId || !clientSecret) {
 
 // 和网关断开就退出：交给守护进程重启（自己要停时不算）。钉钉那头断了 Stream 客户端自己重连
 let stopping = false;
-const home = await connectGateway(values.gateway, gatewayToken(resolve(values.data)), {
+const home = await connectChannel(values.gateway, resolve(values.data), { log: (s: string) => console.log(s),
   onClose: (why) => {
     if (stopping) return;
     console.error(`和网关断开了（${why}），退出`);

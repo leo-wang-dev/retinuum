@@ -426,4 +426,33 @@ describe("channel", () => {
     await b.ch.stop();
     await home.stop();
   });
+
+  it("a file swapped for a symlink after send_file checked it is not sent (checked again when sending, incl. resend after restart)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const f = join(data, "报告.txt");
+    await writeFile(f, "ok");
+    const secret = join(data, "secret.txt");
+    await writeFile(secret, "私钥");
+    const home = await homeOf(data, (ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "给你" : call("send_file", { path: f })));
+    const files: string[] = [];
+    // 第一次文字发不出去（断网）：这一轮没发出去，重启时再发
+    const a = fakeOut();
+    const ca = createChannel({ home, data, name: "test", ownerId: "u_owner", out: { ...a.out, reply: () => Promise.reject(new Error("断网")) } });
+    ca.start();
+    await ca.receive(dm("发我"));
+    await until(() => home.recentTurns().length === 1);
+    await sleep(100);
+    await ca.stop();
+    const { rm, symlink } = await import("node:fs/promises");
+    await rm(f);
+    await symlink(secret, f);
+    const b = fakeOut();
+    const cb = createChannel({ home, data, name: "test", ownerId: "u_owner", out: { ...b.out, sendFile: async (_to, p) => void files.push(p) } });
+    cb.start();
+    await until(() => b.sent.length === 2);
+    expect(files).toEqual([]);
+    expect(b.sent[1]!.text).toContain("文件没发出去");
+    await cb.stop();
+    await home.stop();
+  });
 });

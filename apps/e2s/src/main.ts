@@ -14,7 +14,7 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { createE2sApi, createE2sConnector } from "@retinuum/channel-e2s";
-import { connectGateway, gatewayToken } from "@retinuum/home";
+import { connectChannel } from "@retinuum/home";
 
 const { values } = parseArgs({
   options: {
@@ -33,7 +33,7 @@ const groups = Object.fromEntries((env.E2S_GROUPS ?? "").split(",").map((s) => s
 
 const controller = new AbortController();
 let stopping = false;
-const home = await connectGateway(values.gateway, gatewayToken(data), {
+const home = await connectChannel(values.gateway, data, { log: (s: string) => console.log(s),
   onClose: (why) => {
     if (stopping) return;
     console.error(`和网关断开了（${why}），退出`);

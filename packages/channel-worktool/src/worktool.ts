@@ -15,8 +15,9 @@
  *   YOS 是把文件复制进一个静态目录、拼上 WORKTOOL_PUBLIC_BASE（另外架的公网文件服务）。Retinuum 没有这样的服务，
  *   也不该让回调服务对外放文件（链接谁拿到都能下）：sender 不给 sendFile，公共渠道层在回复里说一声发不了。
  */
+import { readJsonFile, writeJsonFile } from "@retinuum/core";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { GroupMessage, GroupSender } from "./connector.ts";
@@ -54,7 +55,7 @@ export function createWorkTool(o: { api: string; robotId: string; robotName?: st
   const f = o.fetch ?? fetch;
   const now = o.now ?? Date.now;
   const file = join(o.data, "worktool", "groups.json");
-  const names: Record<string, string> = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  const names: Record<string, string> = readJsonFile(file, () => ({}));
   const token = o.robotName ? `@${o.robotName}` : "";
   // 没 messageId 的消息：同群同人同内容 → 上次收下的时间（只在内存里）
   const recent = new Map<string, number>();
@@ -65,7 +66,7 @@ export function createWorkTool(o: { api: string; robotId: string; robotName?: st
     if (names[id] !== groupName) {
       names[id] = groupName;
       mkdirSync(join(o.data, "worktool"), { recursive: true });
-      writeFileSync(file, JSON.stringify(names, null, 1));
+      writeJsonFile(file, names);
     }
     return id;
   };
