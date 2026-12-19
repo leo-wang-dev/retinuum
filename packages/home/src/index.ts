@@ -14,6 +14,7 @@ import { createSandbox, type VaultEntry } from "@retinuum/sandbox";
 import { createScheduler, routineTool } from "@retinuum/schedule";
 import { basicTools, SENT_FILE_PREFIX } from "@retinuum/tools-basic";
 import { webTools } from "@retinuum/tools-web";
+import { deviceTool, type Devices } from "./devices.ts";
 
 export interface HomeOptions {
   data: string;
@@ -31,6 +32,8 @@ export interface HomeOptions {
   sandbox?: { vault: VaultEntry[] };
   /** 测试用：换掉默认的工具（web 等）。 */
   tools?: (base: ToolDefinition[]) => ToolDefinition[];
+  /** 设备节点（网关的 node 连接）：给了就在主人域的线上提供 device 工具。 */
+  devices?: Devices;
   /** 测试用：收件箱的合并等待。 */
   inbox?: { debounceMs: number };
 }
@@ -296,7 +299,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
       index.sync(await log.readAll()); // 补上索引里还没有的（插入已有的会跳过）
       // 每个分身一个定时器（它的群聊、私聊共用一份 jobs.json；一条线一个会重复触发）
       const scheduler = await schedulerOf(key.persona, dir);
-      const base = [...guardSkills(basicTools({ wrap: box?.wrap, confine: box?.confine }), personasRoot), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home)];
+      const base = [...guardSkills(basicTools({ wrap: box?.wrap, confine: box?.confine }), personasRoot), ...webTools(), historySearchTool(index), ...(mem ? [memorySearchTool({ mem, index })] : []), routineTool(scheduler), sendTool(home), ...(o.devices && key.trust.kind === "owner" ? [deviceTool(o.devices)] : [])];
       const tools = o.tools ? o.tools(base) : base;
       if (planResume(await log.readAll(), (n) => tools.find((t) => t.tool.name === n)?.idempotent ?? false).kind !== "clean") emit({ type: "resuming", key });
       const t = await createThread({
@@ -423,3 +426,4 @@ export * from "./gateway.ts";
 export * from "./boot.ts";
 export * from "./clients.ts";
 export * from "./pairing.ts";
+export * from "./devices.ts";
