@@ -404,6 +404,21 @@ describe("channel", () => {
     await home.stop();
   });
 
+  it("reports itself to the gateway when it starts (name, push, owner set) and again with the error when a send fails", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const home = await homeOf(data, () => "答案");
+    const reports: unknown[] = [];
+    home.channelStatus = (s) => reports.push(s);
+    const broken = createChannel({ home, data, name: "test", ownerId: "u_owner", push: false, out: { reply: async () => Promise.reject(new Error("断网")), toOwner: async () => {} } });
+    broken.start();
+    expect(reports).toEqual([{ channel: "test", push: false, owner: true }]);
+    await broken.receive(dm("问"));
+    await until(() => reports.length === 2);
+    expect(reports[1]).toEqual({ channel: "test", push: false, owner: true, error: "发送出错：断网" });
+    await broken.stop();
+    await home.stop();
+  });
+
   it("stop + start again on a brand-new channel still resends what failed in between", async () => {
     const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
     const home = await homeOf(data, () => "答案");

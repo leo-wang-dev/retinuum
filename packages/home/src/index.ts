@@ -15,6 +15,7 @@ import { createScheduler, routineTool } from "@retinuum/schedule";
 import { basicTools, SENT_FILE_PREFIX } from "@retinuum/tools-basic";
 import { webTools } from "@retinuum/tools-web";
 import { createVault, openVault, type Vault, type VaultStore } from "./vault.ts";
+import type { ChannelStatus } from "./connectors.ts";
 
 export interface HomeOptions {
   data: string;
@@ -113,6 +114,8 @@ export interface Home {
   spend?(): Promise<{ todayUsd: number; dailyUsd: number }>;
   /** 分身各自的设置（工具白名单、每天预算）：只有主人经网关改。给了 set 就先改（null 去掉一项）；返回改完的和它今天花了多少。 */
   personaConfig?(persona: string, set?: { tools?: string[] | null; dailyUsd?: number | null }): Promise<PersonaConfig & { todayUsd: number }>;
+  /** 渠道连接器自报状态（经网关连的才有：控制台「渠道」页看得到）。 */
+  channelStatus?(s: ChannelStatus): void;
   /** 密钥仓库（主人经网关录入、列出、删除；值不回显）。 */
   vault?: Pick<Vault, "backend" | "list" | "set" | "delete">;
   /** 最近做完的轮（最近 200 个，加上最近 500 个要推给主人的）：渠道重启后据此补发没发出去的回复。 */
@@ -450,3 +453,4 @@ export * from "./boot.ts";
 export * from "./clients.ts";
 export * from "./pairing.ts";
 export * from "./vault.ts";
+export * from "./connectors.ts";

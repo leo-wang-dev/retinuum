@@ -16,6 +16,7 @@ import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { join, resolve } from "node:path";
 import { gatewayToken } from "./boot.ts";
 import { openClients, type ClientRecord, type ClientRole, type ClientScope, type Clients } from "./clients.ts";
+import { CONNECTORS, type ChannelStatus } from "./connectors.ts";
 import { keepTurn, type AnswerResult, type Approval, type Home, type HomeEvent, type TurnDone } from "./index.ts";
 
 export type ClientMsg =
@@ -35,7 +36,12 @@ export type ClientMsg =
   /** 密钥仓库（主人才能用）：值只进不出——列表只有名字和时间，录入后不回显。 */
   | { id: number; type: "vault-list" }
   | { id: number; type: "vault-set"; name: string; value: string; persona?: string; revoke?: { url: string; method?: string; headers?: Record<string, string>; body?: string } }
-  | { id: number; type: "vault-delete"; name: string };
+  | { id: number; type: "vault-delete"; name: string }
+  /** 主人才能读：现在连着的客户端（名字、角色、连上的时间、渠道自报的状态），和有哪些渠道连接器、怎么启动。 */
+  | { id: number; type: "clients" }
+  | { id: number; type: "connectors" }
+  /** 渠道连接器连上后自报状态（用网关口令连的，所以是 owner 角色）；之后发送出错时再报。 */
+  | ({ id: number; type: "channel-status" } & ChannelStatus);
 
 export type ServerMsg =
   /** client：令牌的名字（网关给 adapter 的 msgId 加的前缀就是它）；scope：adapter 的范围（桥据此知道自己的线前缀）。 */
@@ -173,6 +179,8 @@ export async function serveGateway(
   // 心跳：30 秒没回 pong 的连接（对面死了、网络半开）断掉
   const alive = new WeakMap<WsSocket, boolean>();
   const who = new Map<WsSocket, ClientRecord>();
+  // 每个连接什么时候连上的、渠道自报的状态（只在内存里：连接断了就没了）
+  const conns = new Map<WsSocket, { since: string; channel?: ChannelStatus }>();
   const beat = setInterval(() => {
     for (const c of wss.clients) {
       if (alive.get(c) === false) {
@@ -202,6 +210,7 @@ export async function serveGateway(
     ws.on("close", () => {
       clearTimeout(timer);
       who.delete(ws);
+      conns.delete(ws);
       unsub?.();
     });
     ws.on("message", (raw) => void handle(raw).catch(() => ws.close(4000, "bad message"))); // 处理里任何错都只断这一个连接，不打崩网关
@@ -223,6 +232,7 @@ export async function serveGateway(
         }
         client = c;
         who.set(ws, c);
+        conns.set(ws, { since: new Date().toISOString() });
         clearTimeout(timer);
         const owner = c.role === "owner";
         unsub = home.subscribe((event) => {
@@ -248,6 +258,16 @@ export async function serveGateway(
       if (m.type === "hello" || typeof m.id !== "number") return;
       const reply = (r: { ok: true; value?: unknown } | { ok: false; error: string }) => send(ws, { type: "reply", id: m.id, ...r, personas: home.personas() } as ServerMsg);
       try {
+        if (m.type === "channel-status" && client.role === "owner") {
+          if (typeof m.channel !== "string" || !/^[a-z0-9]{1,32}$/.test(m.channel)) throw new Error("channel-status 要 channel（小写字母和数字）");
+          const prev = conns.get(ws)?.channel;
+          const error = typeof m.error === "string" ? m.error.slice(0, 300) : prev?.error;
+          conns.set(ws, {
+            since: conns.get(ws)?.since ?? new Date().toISOString(),
+            channel: { channel: m.channel, push: !!m.push, owner: !!m.owner, ...(error ? { error, errorAt: typeof m.error === "string" ? new Date().toISOString() : prev?.errorAt } : {}) },
+          });
+          return reply({ ok: true });
+        }
         if (client.role === "owner") reply({ ok: true, value: await ownerCall(m) });
         else if (client.role === "adapter") reply({ ok: true, value: await adapterCall(client, m) });
         else throw new Error("设备节点不能发这个");
@@ -281,6 +301,12 @@ export async function serveGateway(
       return readHistory(home.dataDir, m.persona, m.thread, m.before, m.limit);
     }
     if (m.type === "persona-templates") return personaTemplates();
+    if (m.type === "connectors") return CONNECTORS;
+    if (m.type === "clients")
+      return [...conns].flatMap(([ws, c]) => {
+        const r = who.get(ws);
+        return r ? [{ name: r.name, role: r.role, since: c.since, ...(c.channel ? { channel: c.channel } : {}) }] : [];
+      });
     if (m.type === "vault-list" || m.type === "vault-set" || m.type === "vault-delete") {
       const v = home.vault;
       if (!v) throw new Error("这个网关没有密钥仓库");
@@ -500,6 +526,7 @@ export async function connectGateway(url: string, token: string, opts: { onClose
     },
     answerAsync: async (key, seq, choice) => (await call({ type: "answer", key, seq, choice })) as AnswerResult,
     abort: async (key) => void (await call({ type: "abort", key })),
+    channelStatus: (s) => void call({ type: "channel-status", ...s }).catch(() => {}),
     pending: () => [...pending],
     recentTurns: () => [...recent],
     subscribe(fn) {

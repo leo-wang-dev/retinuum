@@ -216,6 +216,45 @@ function Personas({ gw, personas }) {
   </div>`;
 }
 
+/** 渠道：哪些连接器在跑（连接器自报的状态）、怎么启动（命令和环境变量名；凭证只放环境变量，这里不填）。 */
+function Channels({ gw }) {
+  const [catalog, setCatalog] = useState([]);
+  const [conns, setConns] = useState([]);
+  const [err, setErr] = useState("");
+  const load = () => Promise.all([gw.call({ type: "connectors" }), gw.call({ type: "clients" })]).then(([a, b]) => (setCatalog(a), setConns(b)), (e) => setErr(e.message));
+  useEffect(() => {
+    void load();
+    const t = setInterval(load, 5000);
+    return () => clearInterval(t);
+  }, []);
+  const running = (name) => conns.filter((c) => c.channel?.channel === name);
+  const others = conns.filter((c) => !c.channel);
+  return html`<div>
+    ${err && html`<p class="mute">${err}</p>`}
+    ${catalog.map((c) => {
+      const on = running(c.name);
+      return html`<div class="card" style="background:none" key=${c.name}>
+        <div class="row"><b>${c.title}</b><span class="mute">${on.length ? `在跑（${on.length}）` : "没在跑"}</span></div>
+        ${on.map(
+          (x) => html`<p class="mute">连上于 ${new Date(x.since).toLocaleString()} · 推送${x.channel.push ? "走这里" : "不走这里"} · 主人${x.channel.owner ? "已设" : "没设"}${x.channel.error ? ` · 最近出错：${x.channel.error}（${new Date(x.channel.errorAt).toLocaleString()}）` : ""}</p>`,
+        )}
+        <details><summary class="mute">怎么启动</summary>
+          <p><code>${c.command}</code></p>
+          ${c.required.length > 0 && html`<p>要设的环境变量：${c.required.map((v) => html`<code key=${v}>${v} </code>`)}</p>`}
+          ${c.optional.length > 0 && html`<p class="mute">可选：${c.optional.join("、")}</p>`}
+          ${c.note && html`<p class="mute">${c.note}</p>`}
+        </details>
+      </div>`;
+    })}
+    <b>其他连着的客户端</b>
+    <table>
+      <tr><th>名字</th><th>角色</th><th>连上于</th></tr>
+      ${others.map((c, i) => html`<tr key=${i}><td>${c.name}</td><td>${c.role}</td><td class="mute">${new Date(c.since).toLocaleString()}</td></tr>`)}
+    </table>
+    <p class="mute">渠道的凭证只放在连接器进程的环境变量里，控制台不收、不显示。</p>
+  </div>`;
+}
+
 /** 密钥仓库：录入（值只进不出）、列表（只有名字）、删（有吊销地址就顺带吊销）。 */
 function Vault({ gw, personas }) {
   const [list, setList] = useState();
@@ -349,6 +388,7 @@ function App() {
     ["approvals", `审批${pending.length ? ` (${pending.length})` : ""}`],
     ["threads", "线"],
     ["personas", "分身"],
+    ["channels", "渠道"],
     ["vault", "密钥"],
     ["spend", "花费"],
   ];
@@ -369,6 +409,7 @@ function App() {
         ? html`<div><button onClick=${() => setView(undefined)}>← 返回</button> <span class="mute">${view.persona} / ${view.thread}（只读）</span><${Thread} gw=${gw} tkey=${{ ...view, trust: owner }} readOnly /></div>`
         : html`<${Threads} gw=${gw} open=${setView} />`)}
       ${tab === "personas" && html`<${Personas} gw=${gw} personas=${personas} />`}
+      ${tab === "channels" && html`<${Channels} gw=${gw} />`}
       ${tab === "vault" && html`<${Vault} gw=${gw} personas=${personas} />`}
       ${tab === "spend" && html`<${Spend} gw=${gw} ready=${st.ready} />`}
     </main>
