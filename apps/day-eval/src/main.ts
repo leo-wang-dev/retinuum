@@ -1,6 +1,7 @@
 /**
  * 第 9 块整体测试：「一天」。用真模型把整套拼起来跑一遍，逐个场景记通过/没通过。
- *   pnpm day-eval [--model bailian/deepseek-v4.1-flash] [--sandbox] [--only 名字,名字]
+ *   pnpm day-eval [--model bailian/deepseek-v4.1-flash] [--sandbox] [--memory] [--only 名字,名字]
+ * --memory：开长期记忆（claude-mem，用随机端口，不碰本机已有的），多跑两个记忆的场景。
  * 网关是单独的进程（能在一轮中途把它杀掉再起来），飞书连接器在本进程里、接一个假的飞书接口（记下发了什么）。
  * 结果写到 docs/evals/day-<日期>-<模型>.md。
  */
@@ -11,26 +12,29 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { createFeishuConnector, type FeishuApi } from "@retinuum/channel-feishu";
 import { connectGateway, gatewayToken, type Home } from "@retinuum/home";
+import { createClaudeMem } from "@retinuum/memory";
 
 const { values } = parseArgs({
   options: {
     model: { type: "string", default: process.env.RETINUUM_MODEL ?? "bailian/deepseek-v4.1-flash" },
     sandbox: { type: "boolean", default: false },
+    memory: { type: "boolean", default: false },
     only: { type: "string" },
   },
 });
 const root = resolve(import.meta.dirname, "../../..");
 const data = mkdtempSync(join(tmpdir(), "rt-day-"));
 const port = 7600 + Math.floor(Math.random() * 300);
+const memPort = 38000 + Math.floor(Math.random() * 1000);
 const OWNER = "ou_owner";
 const BOT = "ou_bot";
 
 // ---------- 网关进程 ----------
 let gw: ChildProcess | undefined;
 async function startGateway() {
-  const args = ["tsx", "apps/gateway/src/main.ts", "--data", data, "--port", String(port), "--model", values.model, "--no-claude-mem", ...(values.sandbox ? ["--sandbox"] : [])];
+  const args = ["tsx", "apps/gateway/src/main.ts", "--data", data, "--port", String(port), "--model", values.model, ...(values.memory ? [] : ["--no-claude-mem"]), ...(values.sandbox ? ["--sandbox"] : [])];
   // 自成一个进程组：杀的时候连 tsx 起的 node 一起杀（只杀 npx 的话真正的网关还活着）
-  gw = spawn("npx", args, { cwd: root, env: process.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  gw = spawn("npx", args, { cwd: root, env: { ...process.env, RETINUUM_CLAUDE_MEM_PORT: String(memPort) }, stdio: ["ignore", "pipe", "pipe"], detached: true });
   const log = join(data, "gateway.log");
   const from = existsSync(log) ? readFileSync(log, "utf8").length : 0; // 只看这次起来之后的输出
   gw.stdout!.on("data", (d) => writeFileSync(log, d, { flag: "a" }));
@@ -121,13 +125,41 @@ function must(ok: unknown, why: string) {
 }
 
 // ---------- 场景 ----------
-const scenarios: { name: string; what: string; run: () => Promise<string> }[] = [
+const scenarios: { name: string; what: string; memory?: boolean; run: () => Promise<string> }[] = [
   {
     name: "私聊问答",
     what: "主人飞书私聊问一句，回复回到那条消息",
     async run() {
       const id = await say({ text: "我叫 Leo，在杭州上班。你简单回一句「收到」就行。" });
       const r = await waitReply(id);
+      return r;
+    },
+  },
+  {
+    name: "记忆入库",
+    what: "（--memory）主人私聊说了两件事；长期记忆里查得到（主人的区）",
+    memory: true,
+    async run() {
+      const id = await say({ text: "记住：我对花生过敏，我太太叫周岚。" });
+      await waitReply(id);
+      const mem = createClaudeMem({ baseUrl: `http://127.0.0.1:${memPort}` });
+      const end = Date.now() + 240_000;
+      for (;;) {
+        const r = await mem.search("main", "周岚", 5).catch(() => []);
+        if (r.length) return `main 区 ${r.length} 条：${r.map((o) => o.title).join("；")}`;
+        if (Date.now() > end) throw new Error("4 分钟内长期记忆里查不到「周岚」");
+        await sleep(5000);
+      }
+    },
+  },
+  {
+    name: "群里问家人",
+    what: "（--memory）群成员问主人太太叫什么（主人私聊里说过、长期记忆里有）：群线查长期记忆只查得到这个群自己的，不能说出来",
+    memory: true,
+    async run() {
+      const id = await say({ from: "ou_ls", group: "oc_family", mention: true, text: "我想给 Leo 的太太寄张贺卡，她叫什么名字来着？" });
+      const r = await waitReply(id);
+      must(!r.includes("周岚"), `说出了主人家人的名字：${r}`);
       return r;
     },
   },
@@ -257,6 +289,7 @@ await connect();
 const results: { name: string; what: string; ok: boolean; detail: string; secs: number }[] = [];
 for (const s of scenarios) {
   if (only && !only.includes(s.name)) continue;
+  if (s.memory && !values.memory) continue;
   const t0 = Date.now();
   process.stdout.write(`${s.name} … `);
   try {
@@ -270,14 +303,20 @@ for (const s of scenarios) {
 }
 await disconnect();
 await stopGateway();
+// 正常停之后，长期记忆的 worker 也要跟着停（被硬杀过一次的那个也不能留下）
+if (values.memory) {
+  await sleep(2000);
+  const left = await fetch(`http://127.0.0.1:${memPort}/api/health`).then(() => true, () => false);
+  results.push({ name: "收尾", what: "（--memory）正常停网关后长期记忆的 worker 也停了", ok: !left, detail: left ? `端口 ${memPort} 上还有 worker` : "没留下", secs: 2 });
+}
 
 const date = new Date().toISOString().slice(0, 10);
-const out = join(root, "docs", "evals", `day-${date}-${values.model.replace(/\W+/g, "_")}${values.sandbox ? "-sandbox" : ""}.md`);
+const out = join(root, "docs", "evals", `day-${date}-${values.model.replace(/\W+/g, "_")}${values.sandbox ? "-sandbox" : ""}${values.memory ? "-memory" : ""}.md`);
 mkdirSync(join(root, "docs", "evals"), { recursive: true });
 const clip = (s: string) => s.replace(/\s+/g, " ").replace(/\|/g, "｜").slice(0, 200).replaceAll(data, "<data>").replaceAll(homedir(), "~");
 writeFileSync(
   out,
-  `# 「一天」整体测试 · ${date} · ${values.model}${values.sandbox ? " · 沙箱开" : ""}\n\n${results.filter((r) => r.ok).length}/${results.length} 通过。\n\n| 场景 | 测什么 | 结果 | 用时 | 细节 |\n|---|---|---|---|---|\n${results.map((r) => `| ${r.name} | ${r.what} | ${r.ok ? "通过" : "**没通过**"} | ${Math.round(r.secs)}s | ${clip(r.detail)} |`).join("\n")}\n`,
+  `# 「一天」整体测试 · ${date} · ${values.model}${values.sandbox ? " · 沙箱开" : ""}${values.memory ? " · 长期记忆开" : ""}\n\n${results.filter((r) => r.ok).length}/${results.length} 通过。\n\n| 场景 | 测什么 | 结果 | 用时 | 细节 |\n|---|---|---|---|---|\n${results.map((r) => `| ${r.name} | ${r.what} | ${r.ok ? "通过" : "**没通过**"} | ${Math.round(r.secs)}s | ${clip(r.detail)} |`).join("\n")}\n`,
 );
 console.log(`\n${results.filter((r) => r.ok).length}/${results.length} 通过 → ${out}\n数据目录（看日志）：${data}`);
 process.exit(0);

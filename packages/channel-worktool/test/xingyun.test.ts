@@ -127,7 +127,8 @@ describe("星云 transport", () => {
       await until(() => b.home.pending().length === 1);
       const p = b.home.pending()[0]!;
       b.home.answer(p.key, p.seq, "once");
-      await until(() => b.home.pending().length === 0);
+      // 第二张审批可能紧跟着就来（Linux 上不到 10ms），等的是「刚答的这张没了」，不是「一张都没有」
+      await until(() => !b.home.pending().some((x) => x.seq === p.seq));
     }
     await until(() => b.sends().length === 3);
     expect(b.sends().map((s) => s.path)).toEqual(["/api/message/sendRichText", "/api/message/sendImage", "/api/message/sendFile"]);

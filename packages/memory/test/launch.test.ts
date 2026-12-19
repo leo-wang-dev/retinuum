@@ -51,6 +51,35 @@ describe.skipIf(!existsSync(bun))("startClaudeMem (real worker)", () => {
     await new Promise((r) => setTimeout(r, 1500));
     await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow();
   }, 90_000);
+
+  it("a worker left behind by a hard-killed parent (SIGKILL: no exit handler) is taken down by the next start on the same data dir", async () => {
+    const port = 38000 + Math.floor(Math.random() * 1000);
+    const dir = await mkdtemp(join(tmpdir(), "rt-cmw-"));
+    const data = join(dir, "data");
+    const script = join(dir, "parent.mts");
+    await writeFile(
+      script,
+      `import { startClaudeMem } from ${JSON.stringify(join(import.meta.dirname, "../src/index.ts"))};
+` +
+        `await startClaudeMem({ dataDir: ${JSON.stringify(data)}, port: ${port}, bun: ${JSON.stringify(bun)}, llm: ${JSON.stringify(llm)} });
+` +
+        `process.kill(process.pid, "SIGKILL");
+`,
+    );
+    try {
+      execFileSync(join(import.meta.dirname, "../../../node_modules/.bin/tsx"), [script], { cwd: join(import.meta.dirname, "..") });
+    } catch {
+      // 被 SIGKILL 了
+    }
+    const orphan = (await (await fetch(`http://127.0.0.1:${port}/api/health`)).json()) as { pid: number };
+    const w = await startClaudeMem({ dataDir: data, port, bun, llm });
+    try {
+      const now = (await (await fetch(`${w.baseUrl}/api/health`)).json()) as { pid: number };
+      expect(now.pid).not.toBe(orphan.pid);
+    } finally {
+      await w.stop();
+    }
+  }, 90_000);
 });
 
 describe("startClaudeMem (stuck worker)", () => {

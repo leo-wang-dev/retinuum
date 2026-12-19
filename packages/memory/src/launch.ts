@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,10 +33,46 @@ function claudeMemDir(): string {
   throw new Error("找不到 claude-mem 包（packages/memory 的依赖）");
 }
 
+const pidFile = (o: { dataDir: string }) => join(o.dataDir, "retinuum-worker.pid");
+
+/**
+ * 上次的主进程被硬杀（SIGKILL、掉电后进程还在的容器）时 exit 钩子跑不到，worker 留下来占着端口，
+ * 这次就起不来、悄悄不带长期记忆。worker.pid 记着上次起的那个：端口上答话的正是它，就是我们自己留下的，收掉。
+ * （调用方拿着这个数据目录的锁，同一个目录不会有两家在用。）端口上是别的进程就不动它，后面照常报「端口被占」。
+ */
+async function reapOrphan(o: { dataDir: string; port: number }): Promise<void> {
+  if (!existsSync(pidFile(o))) return;
+  const pid = Number(readFileSync(pidFile(o), "utf8").trim());
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const h = (await fetch(`http://127.0.0.1:${o.port}/api/health`, { signal: AbortSignal.timeout(2000) })
+    .then((r) => r.json())
+    .catch(() => undefined)) as { pid?: number } | undefined;
+  if (h?.pid !== pid) return;
+  try {
+    process.kill(-pid, "SIGKILL"); // detached 起的，进程号就是进程组号
+  } catch {
+    return;
+  }
+  for (let i = 0; i < 50; i++) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  // 端口要等真正放开
+  for (let i = 0; i < 50; i++) {
+    if (!(await fetch(`http://127.0.0.1:${o.port}/api/health`, { signal: AbortSignal.timeout(500) }).then(() => true, () => false))) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
 /** 起一个只属于我们的 claude-mem worker（personal-assistant 模式、只用 SQLite 全文检索），等它健康后返回。 */
 export async function startClaudeMem(o: ClaudeMemLaunch): Promise<ClaudeMemWorker> {
   const pkg = claudeMemDir();
   mkdirSync(join(o.dataDir, "home"), { recursive: true });
+  await reapOrphan(o);
   const log = openSync(join(o.dataDir, "worker.log"), "a");
   const child = spawn(o.bun ?? "bun", [join(pkg, "plugin/scripts/worker-service.cjs"), "--daemon"], {
     cwd: o.dataDir,
@@ -58,6 +94,7 @@ export async function startClaudeMem(o: ClaudeMemLaunch): Promise<ClaudeMemWorke
     },
   });
   closeSync(log);
+  writeFileSync(pidFile(o), String(child.pid));
   let exited = false;
   const gone = new Promise<void>((r) => child.once("exit", () => ((exited = true), r())));
   // 主进程退出（含崩溃后的 exit、被 SIGTERM/SIGHUP 时由调用方 exit）时带走 worker：detached 的进程组不会自己跟着死
@@ -70,6 +107,7 @@ export async function startClaudeMem(o: ClaudeMemLaunch): Promise<ClaudeMemWorke
   const baseUrl = `http://127.0.0.1:${o.port}`;
   const stop = async () => {
     process.off("exit", killOnExit);
+    rmSync(pidFile(o), { force: true });
     if (exited) return;
     try {
       process.kill(-child.pid!, "SIGTERM");

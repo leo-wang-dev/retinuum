@@ -1,11 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { threadWorkDir, type ThreadKey } from "@retinuum/core";
 
 /** bash 工具拿到的包装：在沙箱里跑的命令、它的工作目录；命令结束时问 finish 这期间联没联网。 */
+/** sandbox-runtime 自带的小程序（Linux 的 seccomp 过滤器）所在目录。 */
+const srtVendor = join(dirname(createRequire(import.meta.url).resolve("@anthropic-ai/sandbox-runtime")), "..", "vendor");
+
 export interface Wrapped {
   command: string;
   cwd?: string;
@@ -121,7 +125,8 @@ export async function createSandbox(o: SandboxOptions): Promise<Sandbox> {
       const shared = [homedir(), o.dataDir, tmpdir(), realpathSync("/tmp")];
       const inner = `export TMPDIR=${quote(join(dir, ".tmp"))}; mkdir -p "$TMPDIR"\n${command}`;
       const wrapped = await SandboxManager.wrapWithSandbox(inner, "bash", {
-        filesystem: { denyRead: shared, allowRead: [dir], allowWrite: [dir], denyWrite: [] },
+        // Linux 上 srt 在沙箱里要跑它自带的 seccomp 小程序，装在 node_modules 里（常在家目录下）：要读得到
+        filesystem: { denyRead: shared, allowRead: [dir, srtVendor], allowWrite: [dir], denyWrite: [] },
         credentials: credentials(),
       });
       // 也不能联网：把代理口令换成假的。这条命令和它留下的任何进程都过不了代理，
