@@ -16,7 +16,7 @@ jobs:
           cache: pnpm
       # 沙箱（sandbox-runtime）在 Linux 上要 bubblewrap、socat、ripgrep
       # Ubuntu 24.04 默认不许普通用户建 user namespace（AppArmor），bubblewrap 起不来；部署到这类系统上一样要开
-      - run: sudo apt-get update && sudo apt-get install -y bubblewrap socat ripgrep && sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap socat ripgrep && sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 kernel.apparmor_restrict_unprivileged_unconfined=0
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
