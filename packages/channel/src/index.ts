@@ -187,7 +187,7 @@ export function createChannel(o: ChannelOptions) {
 
   async function deliverTo(key: ThreadKey, m: ChannelMessage, text: string, opts: { owner: boolean; withBacklog?: boolean }) {
     const files = await saveFiles(key, m);
-    const body = [text, ...files].filter(Boolean).join("\n");
+    const body = [text, ...files].filter(Boolean).join("\n") || (m.quote ? "[只引用了一条消息，没写别的]" : "");
     if (!body) return;
     const msgId = msgIdOf(m);
     if (m.quote) await home.send(key, `被引用的消息：${m.quote.slice(0, 1000)}`, { source: "channel", external: true, msgId: `${msgId}#quote` });

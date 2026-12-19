@@ -299,4 +299,16 @@ describe("channel", () => {
     await ch.stop();
     await home.stop();
   });
+
+  it("a message that is only a quote is still delivered", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const home = await homeOf(data, () => "好");
+    const events = inbox(home);
+    const { ch } = channelOf(home, data);
+    await ch.receive({ ...dm(""), quote: "明天开会" });
+    await until(() => events.length === 2);
+    expect(events[1]!.text).toContain("只引用了");
+    await ch.stop();
+    await home.stop();
+  });
 });

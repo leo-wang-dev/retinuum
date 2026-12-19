@@ -93,7 +93,7 @@ const same = (a: ThreadKey, b: ThreadKey) => a.persona === b.persona && a.thread
 
 /** 这条对话是什么（事实）：群聊、访客私聊里说话的不是主人，回复谁看得到；主人的记忆和技能在这里不提供。 */
 export function threadFacts(key: ThreadKey): string {
-  if (key.trust.kind === "group") return `## 这条对话\n这是群聊（${key.trust.id}）：说话的是群里的人，不是主人（主人说的话会标「主人」）；你的回复群里的人都看得到。主人的记忆和你的技能在这里不提供。`;
+  if (key.trust.kind === "group") return `## 这条对话\n这是群聊（${key.trust.id}）：说话的是群里的人，不是主人（主人说的话会标「主人」）；你的回复群里的人都看得到；这一轮最后的回复没有文字时，群里什么也收不到。主人的记忆和你的技能在这里不提供。`;
   if (key.trust.kind === "visitor") return `## 这条对话\n这是访客私聊（${key.trust.id}）：对方不是主人，你的回复只有对方看得到。主人的记忆和你的技能在这里不提供。`;
   return "";
 }
