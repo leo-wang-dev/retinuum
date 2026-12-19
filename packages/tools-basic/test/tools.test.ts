@@ -111,7 +111,8 @@ describe("basic tools", () => {
     expect(r.isError).toBe(true);
     expect(text(r)).toMatch(/timed out/i);
     const childPid = Number(await readFile(join(ctx.cwd, "child.pid"), "utf8"));
-    await new Promise((res) => setTimeout(res, 100));
+    // 被杀的孙进程交给 init 收尸，忙的 CI 上 100ms 不一定收完（收完前是僵尸，kill(pid, 0) 还算活着）：最多等 5 秒
+    for (let i = 0; i < 50 && alive(childPid); i++) await new Promise((res) => setTimeout(res, 100));
     expect(alive(childPid)).toBe(false);
   });
 

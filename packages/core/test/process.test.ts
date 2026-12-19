@@ -7,7 +7,8 @@ function orphan(cmd = "sleep 30") {
   const startedAt = Date.now();
   const child = spawn("bash", ["-lc", cmd], { detached: true, stdio: "ignore" });
   child.unref();
-  return { pgid: child.pid!, command: `bash -lc ${cmd}`, startedAt };
+  const exited = new Promise((r) => child.once("exit", r));
+  return { pgid: child.pid!, command: `bash -lc ${cmd}`, startedAt, exited };
 }
 const settle = () => new Promise((r) => setTimeout(r, 300));
 
@@ -23,7 +24,8 @@ describe("orphan reaping", () => {
 
   it("reports gone when the group already exited", async () => {
     const p = orphan("true");
-    await settle();
+    // 等它真的退出并被收走（固定等 300ms 在忙的 CI 上不够：bash -l 读配置慢，没收走前是僵尸，进程组还在）
+    await p.exited;
     expect(reapOrphan(p)).toBe("gone");
   });
 
