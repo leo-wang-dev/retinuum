@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadKey } from "@retinuum/core";
@@ -45,7 +46,10 @@ describe.skipIf(!SandboxManager.isSupportedPlatform())("sandbox (real)", () => {
 
   it("a group thread can't read the owner's data or home, works in its own directory", async () => {
     expect((await run(`cat ${join(root, "data", "owner-dm.jsonl")}`, group)).isError).toBe(true);
-    expect((await run(`ls ${homedir()}`, group)).isError).toBe(true);
+    // macOS 直接拒绝；Linux 是在家目录上盖一层空目录（ls 不报错，但看不到里面的东西）
+    const home = await run(`ls -A ${homedir()}`, group);
+    const mine = (await readdir(homedir())).filter((n) => !root.startsWith(join(homedir(), n)));
+    expect(home.isError || mine.every((n) => !text(home).split("\n").includes(n))).toBe(true);
     const out = await run("pwd && echo ok > note.txt && cat note.txt", group);
     expect(out.isError).toBeFalsy();
     expect(text(out)).toContain(join(root, "work", "main", "family"));
@@ -97,7 +101,10 @@ describe.skipIf(!SandboxManager.isSupportedPlatform())("sandbox (real)", () => {
     const f = join(tmpdir(), `rt-owner-${process.pid}.txt`);
     await writeFile(f, "主人的临时文件");
     expect((await run(`cat ${f}`, group)).isError).toBe(true);
-    expect((await run(`echo x > ${join(tmpdir(), `rt-group-${process.pid}.txt`)}`, group)).isError).toBe(true);
+    // 写：macOS 直接拒绝；Linux 写进盖在上面的临时层，真正的临时目录里没有
+    const g = join(tmpdir(), `rt-group-${process.pid}.txt`);
+    await run(`echo x > ${g}`, group);
+    expect(existsSync(g)).toBe(false);
   });
 
   it("a thread id with .. stays inside the work dir", async () => {
