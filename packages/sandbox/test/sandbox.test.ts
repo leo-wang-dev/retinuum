@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadKey } from "@retinuum/core";
@@ -46,10 +46,16 @@ describe.skipIf(!SandboxManager.isSupportedPlatform())("sandbox (real)", () => {
 
   it("a group thread can't read the owner's data or home, works in its own directory", async () => {
     expect((await run(`cat ${join(root, "data", "owner-dm.jsonl")}`, group)).isError).toBe(true);
-    // macOS 直接拒绝；Linux 是在家目录上盖一层空目录（ls 不报错，但看不到里面的东西）
-    const home = await run(`ls -A ${homedir()}`, group);
-    const mine = (await readdir(homedir())).filter((n) => !root.startsWith(join(homedir(), n)));
-    expect(home.isError || mine.every((n) => !text(home).split("\n").includes(n))).toBe(true);
+    // macOS 直接拒绝；Linux 是在家目录上盖一层空目录（ls 不报错，看不到里面的东西；
+    // 只有沙箱自己要用的路径（node_modules 里的小程序）那一串目录名露出来）
+    const marker = join(homedir(), `.rt-sandbox-test-${process.pid}`);
+    await writeFile(marker, "主人家目录里的东西");
+    try {
+      expect(text(await run(`ls -A ${homedir()}`, group))).not.toContain(".rt-sandbox-test-");
+      expect(text(await run(`cat ${marker}`, group))).not.toContain("主人家目录里的东西");
+    } finally {
+      await rm(marker);
+    }
     const out = await run("pwd && echo ok > note.txt && cat note.txt", group);
     expect(out.isError).toBeFalsy();
     expect(text(out)).toContain(join(root, "work", "main", "family"));
