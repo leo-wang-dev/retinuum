@@ -311,4 +311,21 @@ describe("channel", () => {
     await ch.stop();
     await home.stop();
   });
+
+  it("a reply that fails to send is not marked sent: it goes out when the channel restarts", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const home = await homeOf(data, () => "答案");
+    const broken = createChannel({ home, data, name: "test", ownerId: "u_owner", out: { reply: async () => Promise.reject(new Error("断网")), toOwner: async () => {} } });
+    broken.start();
+    const m = dm("问");
+    await broken.receive(m);
+    await until(() => home.recentTurns().length === 1);
+    await sleep(100);
+    await broken.stop();
+    const b = channelOf(home, data);
+    await until(() => b.sent.length === 1);
+    expect(b.sent[0]).toEqual({ op: "reply", to: m.messageId, text: "答案" });
+    await b.ch.stop();
+    await home.stop();
+  });
 });

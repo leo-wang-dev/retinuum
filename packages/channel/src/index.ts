@@ -151,9 +151,14 @@ export function createChannel(o: ChannelOptions) {
     }
   };
 
-  const serial = (k: string, job: () => Promise<unknown>) => {
-    const next = (chains.get(k) ?? Promise.resolve()).then(job).catch((err) => log(`发送出错：${err instanceof Error ? err.message : err}`));
+  /** 同一条线的发送排队，保证先后。结果：发出去了没有。 */
+  const serial = (k: string, job: () => Promise<unknown>): Promise<boolean> => {
+    const next = (chains.get(k) ?? Promise.resolve(true)).then(job).then(
+      () => true,
+      (err) => (log(`发送出错：${err instanceof Error ? err.message : err}`), false),
+    );
     chains.set(k, next);
+    void next.then(() => chains.get(k) === next && chains.delete(k)); // 排空了就不留着
     return next;
   };
   const replyAll = async (to: Target, text: string) => {
@@ -229,8 +234,11 @@ export function createChannel(o: ChannelOptions) {
     const persona = o.groups?.[m.conversation] ?? "main";
     if (requireMention && !m.mentioned) {
       const b = buffers.get(m.conversation) ?? [];
+      buffers.delete(m.conversation); // 重新放到最后：最久没动静的群先被挤掉
+      if (buffers.size >= 500) buffers.delete(buffers.keys().next().value!);
       const files = (m.files ?? []).map((f) => `[${f.kind} ${f.name}]`).join(" "); // 没 @ 的不下载附件，只记有过
-      b.push(`[${who}${isOwner ? "（主人）" : ""}] ${isOwner ? m.text : unOwner(m.text)}${files ? " " + files : ""}`);
+      const line = `${isOwner ? m.text : unOwner(m.text)}${files ? " " + files : ""}`;
+      b.push(`[${who}${isOwner ? "（主人）" : ""}] ${line.length > 1000 ? line.slice(0, 1000) + "…" : line}`);
       if (b.length > BUFFER_LINES) b.shift();
       buffers.set(m.conversation, b);
       return;
@@ -274,6 +282,12 @@ export function createChannel(o: ChannelOptions) {
         c.handle = handle;
         save();
       } else if (out.approvalDone) await out.approvalDone(handle, a, "已经处理过了"); // 卡还没发完就答了
+    }).then((ok) => {
+      // 卡没发出去：去掉记录，渠道重启时还在等的话再发
+      if (!ok && store.cards[a.n]?.handle === "") {
+        delete store.cards[a.n];
+        save();
+      }
     });
   }
 
@@ -287,9 +301,10 @@ export function createChannel(o: ChannelOptions) {
 
   function deliver(t: TurnDone) {
     if (store.delivered.includes(t.id) || sending.has(t.id)) return;
-    // 发完才记「发过」：发到一半进程退了，重启后再发一次（宁可重一次，不丢）
-    const done = () => {
+    // 发出去了才记「发过」：没发出去（断网、平台拒）或发到一半进程退了，渠道重启时再发（宁可重一次，不丢）
+    const done = (ok: boolean) => {
       sending.delete(t.id);
+      if (!ok) return log(`这一轮的回复没发出去，渠道重启时再发：${t.id}`);
       store.delivered.push(t.id);
       save();
     };
@@ -300,7 +315,7 @@ export function createChannel(o: ChannelOptions) {
     if (last) {
       const [, conversation, mid] = last.split(":");
       const to = { conversation: conversation!, messageId: mid!.replace(/#.*/, "") };
-      void serial(keyStr(t.key), () => replyAll(to, text)).finally(done);
+      void serial(keyStr(t.key), () => replyAll(to, text)).then(done);
       return;
     }
     // 主人私聊里，没人说话、是定时任务或别的分身来信引起的一轮：推到主人私聊。
@@ -308,10 +323,10 @@ export function createChannel(o: ChannelOptions) {
     const proactive = t.sources.length > 0 && t.sources.every((s) => s !== "owner" && s !== "channel");
     if (push && o.ownerId && t.key.trust.kind === "owner" && t.key.thread === "owner-dm" && proactive && t.text) {
       const prefix = t.key.persona === "main" ? "" : `**[${t.key.persona}]** `;
-      void serial(keyStr(t.key), () => ownerAll(prefix + t.text)).finally(done);
+      void serial(keyStr(t.key), () => ownerAll(prefix + t.text)).then(done);
       return;
     }
-    done();
+    done(true);
   }
 
   function onHome(e: HomeEvent) {
