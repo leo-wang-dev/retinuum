@@ -1,0 +1,11 @@
+{
+  "name": "@retinuum/wechat",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@retinuum/channel-wechat": "workspace:*",
+    "@retinuum/home": "workspace:*",
+    "qrcode-terminal": "0.12.0"
+  }
+}

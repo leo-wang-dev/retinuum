@@ -69,6 +69,18 @@ importers:
         specifier: workspace:*
         version: link:../../packages/home
 
+  apps/wechat:
+    dependencies:
+      '@retinuum/channel-wechat':
+        specifier: workspace:*
+        version: link:../../packages/channel-wechat
+      '@retinuum/home':
+        specifier: workspace:*
+        version: link:../../packages/home
+      qrcode-terminal:
+        specifier: 0.12.0
+        version: 0.12.0
+
   packages/channel:
     dependencies:
       '@retinuum/core':
@@ -86,6 +98,25 @@ importers:
         version: link:../loop
 
   packages/channel-feishu:
+    dependencies:
+      '@retinuum/channel':
+        specifier: workspace:*
+        version: link:../channel
+      '@retinuum/core':
+        specifier: workspace:*
+        version: link:../core
+      '@retinuum/home':
+        specifier: workspace:*
+        version: link:../home
+    devDependencies:
+      '@earendil-works/pi-ai':
+        specifier: 1.8.0
+        version: 1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.6.7)
+      '@retinuum/loop':
+        specifier: workspace:*
+        version: link:../loop
+
+  packages/channel-wechat:
     dependencies:
       '@retinuum/channel':
         specifier: workspace:*
@@ -1608,6 +1639,10 @@ packages:
       kerberos:
         optional: true
 
+  qrcode-terminal@0.12.0:
+    resolution: {integrity: sha512-EXtzRZmC+YGmGlDFbXKxQiMZNwCLEO6BANKXG4iCtSIM0yqc/pappSx3RIKr4r0uh5JsBckOXeKrB3Iz7mdQpQ==}
+    hasBin: true
+
   qs@6.17.2:
     resolution: {integrity: sha512-bvpC1/FAyCs9N4zOou5SfKHfyzEnDadNuspMmBKFU7enxU6Mx2DMtDhXavBs2G3SC1SpyDhJkOk5InIIMMEksw==}
     engines: {node: '>=0.6'}
@@ -3063,6 +3098,8 @@ snapshots:
       long: 5.3.2
 
   proxy-agent-negotiate@1.1.0: {}
+
+  qrcode-terminal@0.12.0: {}
 
   qs@6.17.2:
     dependencies:
