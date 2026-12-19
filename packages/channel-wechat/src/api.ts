@@ -79,8 +79,8 @@ export function createWechatApi(o: { token: string; baseUrl?: string; cdnBaseUrl
       body: JSON.stringify({ ...body, base_info: { channel_version: CHANNEL_VERSION, bot_agent: "retinuum" } }),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
     });
-    // 读不出结果：不知道发没发出去，按网络错误处理（不是 WechatError，调用方不重发）
-    const j = r.ok ? await r.json().catch(() => undefined) : undefined;
+    // 读不出结果：不知道发没发出去，按网络错误处理（不是 WechatError；连接器记下等下一条消息，不原地重发）
+    const j = r.ok ? await r.text().then(parseBigJson).catch(() => undefined) : undefined;
     if (!j || typeof j !== "object") throw new Error(`微信 ${path}：HTTP ${r.status}，结果读不出来`);
     const code = codeOf(j);
     // 成功 = 错误码没有或为 0。拒绝常常只带 errcode 不带 ret（YOS bf93bf4：当成成功，回复静默丢了）
@@ -155,6 +155,7 @@ export function createWechatApi(o: { token: string; baseUrl?: string; cdnBaseUrl
           parts.push(Buffer.from(value));
         }
         const data = Buffer.concat(parts);
+        // 没给 key 的是明文（只有图片会这样，文件/视频/语音没 key 不收）：照原样存（YOS inbound-media、iLink 插件同样处理）
         const key = aesKeyOf(media);
         await writeFile(dest, key ? decrypt(data, key) : data, { flag: "wx" });
       } finally {
@@ -169,6 +170,13 @@ export function createWechatApi(o: { token: string; baseUrl?: string; cdnBaseUrl
       await post("/ilink/bot/msg/notifystop", {}, 10_000);
     },
   };
+}
+
+/** 超出安全整数的数字按原文取成字符串（message_id 等编号超过 2^53 时，不同消息不会变成同一个编号、被去重吃掉）。 */
+function parseBigJson(text: string): any {
+  return (JSON.parse as (t: string, r: (k: string, v: unknown, c?: { source?: string }) => unknown) => unknown)(text, (_k, v, c) =>
+    typeof v === "number" && Number.isInteger(v) && !Number.isSafeInteger(v) && c?.source ? c.source : v,
+  );
 }
 
 function aesKeyOf(m: WechatMedia): Buffer | undefined {

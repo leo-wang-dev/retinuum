@@ -86,7 +86,7 @@ const wx = (o: { from?: string; text?: string; id?: number; ctx?: string; seq?: 
   item_list: o.items ?? [{ type: 1, text_item: { text: o.text ?? "" } }],
 });
 
-async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise<string | AssistantMessage>, opts: { platformQuota?: number; allowVisitors?: boolean; data?: string } = {}) {
+async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise<string | AssistantMessage>, opts: { platformQuota?: number; quota?: number; allowVisitors?: boolean; data?: string } = {}) {
   const data = opts.data ?? (await mkdtemp(join(tmpdir(), "rt-wechat-")));
   const home = await startHome({ data, llm: llmOf(brain), ownerId: "leo", tools: (b) => b.filter((t) => !t.tool.name.startsWith("web_")), inbox: { debounceMs: 0 } });
   const fake = fakeApi({ platformQuota: opts.platformQuota });
@@ -95,7 +95,7 @@ async function boot(brain: (ctx: Context) => string | AssistantMessage | Promise
     if (e.type === "event" && e.event.type === "inbox/received") events.push({ key: `${e.key.persona}/${e.key.thread}/${e.key.trust.kind}`, source: e.event.source, external: e.event.external, text: e.event.text });
   });
   const logs: string[] = [];
-  const wc = createWechatConnector({ home, data, api: fake.api, ownerId: OWNER, allowVisitors: opts.allowVisitors, log: (s) => logs.push(s) });
+  const wc = createWechatConnector({ home, data, api: fake.api, ownerId: OWNER, quota: opts.quota, allowVisitors: opts.allowVisitors, log: (s) => logs.push(s) });
   wc.start();
   /** 对方发一条：平台那边额度重置，然后交给连接器。 */
   const say = async (m: ReturnType<typeof wx>) => {
@@ -184,25 +184,80 @@ describe("wechat connector", () => {
     const refused = () => b.logs.filter((l) => l.includes("下一条消息再发")).length;
     for (const [i, t] of ["一", "二", "三", "四", "五"].entries()) {
       await b.say(wx({ text: t }));
-      await until(() => refused() === 2 * i + 1); // 补发被拒一次（第一条没有欠的）+ 这条的回复没额度、记下
+      await until(() => refused() === i + 1); // 补发被拒一次（第一条：自己的回复被拒）；这条的回复排在欠着的后面，不发
     }
     await wait(200);
-    // 每条消息自己的回复 1 次 + 欠着的最多补 3 次
+    // 每条消息只碰一次平台（补发撞 -2 就停），欠着的最多补 3 次
     expect(b.logs.some((l) => l.includes("试了 3 次没发出去"))).toBe(true);
-    expect(b.attempts.length).toBeLessThanOrEqual(5 + 3 * 4);
+    expect(b.attempts).toHaveLength(5);
     await b.done();
   });
 
-  it("a network error is not retried and not queued (it may have gone out)", async () => {
-    const b = await boot((ctx) => (lastUser(ctx).includes("二") ? "回二" : "回一"));
-    b.failWith((s) => (s.text === "回一" ? new Error("fetch failed") : undefined));
+  it("owed parts go out in their original order: quota 4, 6 parts, -2 on the third → next message sends PART0..5 in order", async () => {
+    const six = Array.from({ length: 6 }, (_, i) => `PART${i}` + "x".repeat(3850)).join("\n");
+    const b = await boot((ctx) => (lastUser(ctx).includes("继续") ? "好" : six), { platformQuota: 10, quota: 4 });
+    let refuse = 0;
+    b.failWith((s) => (s.text.startsWith("PART2") && refuse++ === 0 ? new WechatError("-2", -2) : undefined));
+    await b.say(wx({ text: "写长文" }));
+    await until(() => b.attempts.length === 3);
+    await wait(300);
+    await b.say(wx({ text: "继续" }));
+    await until(() => b.sent.length === 6);
+    expect(b.sent.map((s) => s.text.slice(0, 5))).toEqual(["PART0", "PART1", "PART2", "PART3", "PART4", "PART5"]); // 补发用完 4 条额度，「好」再等下一条
+    await b.done();
+  });
+
+  it("a network error mid-reply: the failed part and the rest wait for the next message (not retried in place); a channel restart doesn't resend the reply — the connector's queue owns it, so nothing goes out twice", async () => {
+    const three = `段一${"x".repeat(3850)}\n段二${"y".repeat(3850)}\n段三${"z".repeat(3850)}`;
+    const b = await boot((ctx) => (lastUser(ctx).includes("在吗") ? "在" : three), { platformQuota: 10 });
+    b.failWith((s) => (s.text.startsWith("段二") ? new Error("fetch failed") : undefined));
+    await b.say(wx({ text: "发三段" }));
+    await until(() => b.attempts.length === 2);
+    await wait(300);
+    expect(b.attempts.map((s) => s.text.slice(0, 2))).toEqual(["段一", "段二"]);
+    await b.done();
+    // 重启：公共层把这一轮记成发过了（连接器接手），不再从头发
+    const again = await boot((ctx) => (lastUser(ctx).includes("在吗") ? "在" : three), { platformQuota: 10, data: b.data });
+    await wait(300);
+    expect(again.attempts).toHaveLength(0);
+    await again.say(wx({ text: "在吗" }));
+    await until(() => again.sent.length === 3);
+    await wait(200);
+    expect(again.sent.map((s) => s.text.slice(0, 2))).toEqual(["段二", "段三", "在"]);
+    await again.done();
+  });
+
+  it("a -2 refusal is not resent by a channel restart either; it goes out once with the next message", async () => {
+    const b = await boot((ctx) => (lastUser(ctx).includes("在吗") ? "在" : "回一"), { platformQuota: 10 });
+    b.failWith((s) => (s.text === "回一" ? new WechatError("-2", -2) : undefined));
     await b.say(wx({ text: "一" }));
     await until(() => b.attempts.length === 1);
     await wait(300);
-    await b.say(wx({ text: "二" }));
-    await until(() => b.sent.length === 1);
+    await b.done();
+    const again = await boot((ctx) => (lastUser(ctx).includes("在吗") ? "在" : "回一"), { platformQuota: 10, data: b.data });
+    await wait(300);
+    expect(again.attempts).toHaveLength(0);
+    await again.say(wx({ text: "在吗" }));
+    await until(() => again.sent.length === 2);
     await wait(200);
-    expect(b.attempts.map((s) => s.text)).toEqual(["回一", "回二"]);
+    expect(again.sent.map((s) => s.text)).toEqual(["回一", "在"]);
+    await again.done();
+  });
+
+  it("while parts are owed, a new reply queues behind them instead of overtaking", async () => {
+    const b = await boot((ctx) => (lastUser(ctx).includes("到点") ? "提醒" : "回一"), { platformQuota: 10 });
+    let fail = true;
+    b.failWith((s) => (s.text === "回一" && fail ? new Error("fetch failed") : undefined));
+    await b.say(wx({ text: "一" }));
+    await until(() => b.attempts.length === 1);
+    await wait(200);
+    fail = false;
+    await b.home.send(b.home.ownerDm("main"), "定时任务到点", { source: "schedule" });
+    await wait(500);
+    expect(b.sent).toHaveLength(0);
+    await b.say(wx({ text: "在吗" }));
+    await until(() => b.sent.length === 3);
+    expect(b.sent.map((s) => s.text)).toEqual(["回一", "提醒", "回一"]);
     await b.done();
   });
 
