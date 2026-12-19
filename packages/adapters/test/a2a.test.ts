@@ -61,11 +61,11 @@ describe("a2a inbound", () => {
 
   it("message/send as a visitor peer: thread under its prefix, visitor trust, completed task; resend of the same messageId runs once", async () => {
     const b = await boot(() => "你好对端");
-    const peer = b.clients.add("peerA", "adapter", { threadPrefix: "a2a-peerA-", trust: "visitor" });
+    const peer = b.clients.add("peerA", "adapter", { threadPrefix: "peerA-", trust: "visitor" });
     const r = await b.rpc(peer, "message/send", b.msg("m-1", "你好", "ctx1"));
     expect(r.result).toMatchObject({ id: "m-1", contextId: "ctx1", kind: "task", status: { state: "completed", message: { role: "agent", parts: [{ kind: "text", text: "你好对端" }] } } });
     const t = b.home.recentTurns()[0]!;
-    expect(t.key.thread).toBe("a2a-peerA-ctx1");
+    expect(t.key.thread).toBe("peerA-ctx1");
     expect(t.key.trust).toEqual({ kind: "visitor", id: "peerA:ctx1" });
     expect(t.sources).toEqual(["channel"]);
     expect((await b.rpc(peer, "message/send", b.msg("m-1", "你好", "ctx1"))).result.status.state).toBe("completed");
@@ -73,7 +73,7 @@ describe("a2a inbound", () => {
     // v1.0 写法：SendMessage → {task}，状态和角色用大写枚举，片段不带 kind；persona 从 metadata 选
     const v1 = await b.rpc(peer, "SendMessage", { message: { role: "ROLE_USER", messageId: "m-2", parts: [{ text: "hi" }] }, metadata: { persona: "helper" } });
     expect(v1.result.task).toMatchObject({ id: "m-2", contextId: "default", status: { state: "TASK_STATE_COMPLETED", message: { role: "ROLE_AGENT", parts: [{ text: "你好对端" }] } } });
-    expect(b.home.recentTurns().find((x) => x.msgIds.includes("peerA:a2a:m-2"))!.key).toMatchObject({ persona: "helper", thread: "a2a-peerA-default" });
+    expect(b.home.recentTurns().find((x) => x.msgIds.includes("peerA:a2a:m-2"))!.key).toMatchObject({ persona: "helper", thread: "peerA-default" });
     await b.done();
   });
 
@@ -90,8 +90,8 @@ describe("a2a inbound", () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const b = await boot(async () => (await gate, "慢慢做完了"), 100);
-    const a = b.clients.add("peerA", "adapter", { threadPrefix: "a2a-peerA-", trust: "visitor" });
-    const other = b.clients.add("peerB", "adapter", { threadPrefix: "a2a-peerB-", trust: "visitor" });
+    const a = b.clients.add("peerA", "adapter", { threadPrefix: "peerA-", trust: "visitor" });
+    const other = b.clients.add("peerB", "adapter", { threadPrefix: "peerB-", trust: "visitor" });
     expect((await b.rpc(a, "message/send", b.msg("t-1", "慢活"))).result.status.state).toBe("working");
     expect((await b.rpc(a, "tasks/get", { id: "t-1" })).result.status.state).toBe("working");
     expect((await b.rpc(other, "tasks/get", { id: "t-1" })).error?.code).toBe(-32001);
@@ -104,14 +104,57 @@ describe("a2a inbound", () => {
     await b.done();
   });
 
+  it("open tasks are capped per peer: one peer's flood doesn't evict another's; the same messageId on another contextId doesn't run twice", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const b = await boot(async () => (await gate, "好了"), 1);
+    const a = b.clients.add("peerA", "adapter", { threadPrefix: "peerA-", trust: "visitor" });
+    const flood = b.clients.add("peerB", "adapter", { threadPrefix: "peerB-", trust: "visitor" });
+    expect((await b.rpc(a, "message/send", b.msg("a-1", "A 的活", "c1"))).result.status.state).toBe("working");
+    expect((await b.rpc(a, "message/send", b.msg("a-1", "A 的活", "c2"))).error?.code).toBe(-32602);
+    for (let i = 0; i < 1001; i += 50) await Promise.all(Array.from({ length: Math.min(50, 1001 - i) }, (_, j) => b.rpc(flood, "message/send", b.msg(`f-${i + j}`, "刷"))));
+    expect((await b.rpc(a, "tasks/get", { id: "a-1" })).result).toMatchObject({ contextId: "c1", status: { state: "working" } });
+    expect((await b.rpc(flood, "tasks/get", { id: "f-0" })).error?.code).toBe(-32001); // 挤掉的是它自己最早的
+    release();
+    await until(() => b.home.recentTurns().some((t) => t.msgIds.includes("peerA:a2a:a-1")));
+    expect(b.home.recentTurns().filter((t) => t.key.thread.startsWith("peerA-")).map((t) => t.key.thread)).toEqual(["peerA-c1"]);
+    await b.done();
+  }, 60_000);
+
+  it("a peer revoked while message/send waits gets 401, not the answer", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const b = await boot(async () => (await gate, "机密回答"));
+    const a = b.clients.add("peerA", "adapter", { threadPrefix: "peerA-", trust: "visitor" });
+    const r = b.rpc(a, "message/send", b.msg("r-1", "问"));
+    await until(() => b.calls() === 1);
+    b.clients.revoke("peerA");
+    release();
+    const res = await r;
+    expect(res.status).toBe(401);
+    expect(JSON.stringify(res)).not.toContain("机密回答");
+    await b.done();
+  });
+
   it("tasks/cancel stops the running turn", async () => {
     const b = await boot(async (_c, signal) => (await new Promise((r) => signal?.addEventListener("abort", r)), "不该出现"), 100);
-    const a = b.clients.add("peerA", "adapter", { threadPrefix: "a2a-peerA-", trust: "visitor" });
+    const a = b.clients.add("peerA", "adapter", { threadPrefix: "peerA-", trust: "visitor" });
     expect((await b.rpc(a, "message/send", b.msg("c-1", "长活"))).result.status.state).toBe("working");
     await until(() => b.calls() === 1); // 这一轮开始跑了（还排着的停不到）
     const r = await b.rpc(a, "CancelTask", { id: "c-1" });
     expect(r.result.status.state).toBe("TASK_STATE_CANCELED");
     expect(b.home.recentTurns()[0]!.stop).toBe("aborted");
+    await b.done();
+  });
+
+  it("inherited names aren't methods (toString, __proto__ → -32601); a notification (no id) gets 204 and nothing runs", async () => {
+    const b = await boot();
+    for (const m of ["toString", "__proto__", "constructor", "hasOwnProperty"]) expect((await b.rpc("owner-token", m, { id: "x" })).error?.code, m).toBe(-32601);
+    const r = await fetch(`${b.base}/a2a`, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", method: "message/send", params: b.msg("n-1", "hi") }), headers: { authorization: "Bearer owner-token" } });
+    expect(r.status).toBe(204);
+    expect(await r.text()).toBe("");
+    await new Promise((r) => setTimeout(r, 100));
+    expect(b.calls()).toBe(0);
     await b.done();
   });
 

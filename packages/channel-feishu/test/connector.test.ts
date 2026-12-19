@@ -263,6 +263,29 @@ describe("feishu connector", () => {
     await b.done();
   });
 
+  it("a card click the gateway is slow to answer gets 处理中 within Feishu's 3 s; a late failure is told to the owner", async () => {
+    let step = 0;
+    let data = "";
+    const b = await boot((ctx) => {
+      if (ctx.messages.at(-1)?.role !== "toolResult") return call("history_read", { from: "1" });
+      return ++step === 1 ? call("bash", { command: `echo hi > ${join(data, "z.txt")}` }) : "好了";
+    });
+    data = b.data;
+    await b.fs.onMessage(ev({ from: "ou_zs", type: "group", text: "跑个命令", mention: true }));
+    await until(() => b.home.pending().length === 1);
+    const n = b.home.pending()[0]!.n;
+    const real = b.home.answerAsync;
+    b.home.answerAsync = () => new Promise((_, fail) => setTimeout(() => fail(new Error("网关断开了")), 3500)); // 网关卡住，最后断了
+    const t0 = Date.now();
+    expect(await b.fs.onCardAction({ operator: { open_id: OWNER }, action: { value: { n, choice: "once" } } })).toMatchObject({ toast: { type: "info", content: expect.stringContaining("处理中") } });
+    expect(Date.now() - t0).toBeLessThan(2900);
+    await until(() => b.sent.some((s) => s.op === "dm" && s.text.includes("没答上")));
+    b.home.answerAsync = real; // 网关好了，再点一次
+    expect(await b.fs.onCardAction({ operator: { open_id: OWNER }, action: { value: { n, choice: "once" } } })).toMatchObject({ toast: { type: "success" } });
+    await until(() => b.sent.some((s) => s.op === "reply" && s.text === "好了"));
+    await b.done();
+  }, 10_000);
+
   it("when card clicks don't arrive, the owner can answer by text in the DM (y 1)", async () => {
     let step = 0;
     let data = "";

@@ -562,6 +562,30 @@ describe("channel", () => {
     await home.stop();
   });
 
+  it("a renamed attachment redelivered after a restart (download link expired) is found on disk, not reported as failed", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
+    const home = await homeOf(await mkdtemp(join(tmpdir(), "rt-home-")), () => "好");
+    const events = inbox(home);
+    const { ch } = channelOf(home, data);
+    let saves = 0;
+    const m = dm("");
+    await ch.receive({ ...m, files: [{ name: "file", kind: "文件", save: async (dest) => (saves++, await writeFile(dest, "x"), "报告.pdf") }] });
+    await until(() => events.length === 1);
+    const first = /已存到 (\S+)\]/.exec(events[0]!.text)![1]!;
+    await ch.stop();
+    await home.stop();
+    // 存好了、没交到网关就重启了：重放同一条，链接过期，再下会失败（换一个网关，收件箱不会按编号去重）
+    const home2 = await homeOf(await mkdtemp(join(tmpdir(), "rt-home-")), () => "好");
+    const events2 = inbox(home2);
+    const { ch: ch2 } = channelOf(home2, data);
+    await ch2.receive({ ...m, files: [{ name: "file", kind: "文件", save: async () => (saves++, Promise.reject(new Error("链接过期"))) }] });
+    await until(() => events2.length === 1);
+    expect(saves).toBe(1);
+    expect(events2[0]!.text).toContain(`[文件 报告.pdf，已存到 ${first}]`);
+    await ch2.stop();
+    await home2.stop();
+  });
+
   it("a turn that ends with no text and no files tells the channel (noReply) for the message it would have answered", async () => {
     const data = await mkdtemp(join(tmpdir(), "rt-ch-"));
     const home = await homeOf(data, () => "");

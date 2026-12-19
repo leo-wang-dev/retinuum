@@ -18,7 +18,7 @@
  * 审批（push 的渠道）：发到主人私聊，带编号；有卡片按钮的渠道用按钮，都能回 `y 3` / `a 3` / `n 3`（编号必须带：
  * 单回一个 y 可能是在回答模型的「要继续吗」）。编号由 Home 统一编、存盘，终端和各渠道是同一个号。
  */
-import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { readJsonFile, threadWorkDir, writeJsonFile, type ApprovalChoice, type ThreadKey } from "@retinuum/core";
 import { isProactive, type Approval, type Home, type HomeEvent, type TurnDone } from "@retinuum/home";
@@ -132,6 +132,13 @@ export function approvalText(a: Approval): string {
   return `**${a.name}**（${where}）\n\`\`\`\n${shown}\n\`\`\`\n原因：${a.reason}`;
 }
 
+const readText = (p: string) => {
+  try {
+    return readFileSync(p, "utf8");
+  } catch {
+    return undefined;
+  }
+};
 const safeName = (s: string) => s.replace(/[^\w.\u4e00-\u9fff-]/g, "_").replace(/^\.+/, "_").slice(0, 80) || "file";
 // 别人的名字和话里冒充主人的标记去掉（主人说的话单独投、不包外部标记）
 const unOwner = (s: string) => s.replace(/[\u200b-\u200f\u2060\ufeff]/g, "").replace(/[（(【\[]\s*主\s*人\s*[）)】\]]/g, "");
@@ -205,8 +212,10 @@ export function createChannel(o: ChannelOptions) {
         mkdirSync(dir, { recursive: true });
         // files/ 在这条线能写的地方：被换成指向别处的链接时不写（否则附件能写到工作目录外面）
         if (realpathSync(dir) !== join(realpathSync(base), "files")) throw new Error("附件目录不对");
-        // 同一条消息又推了一次：文件已经在了，不再下
-        const real = existsSync(dest) ? undefined : await f.save(dest);
+        // 同一条消息又推了一次：文件已经在了，不再下。改过名的看记下的真实文件名（重启后重放时下载链接多半已过期）
+        const mark = join(dir, `.${prefix}name`);
+        const renamed = existsSync(dest) ? undefined : readText(mark);
+        const real = existsSync(dest) ? undefined : renamed && existsSync(join(dir, prefix + safeName(renamed))) ? renamed : await f.save(dest);
         if (typeof real === "string" && real && safeName(real) !== safeName(f.name)) {
           // 下载完才知道的真实文件名：改名（同一条又推了一次、已经有改好名的，就用它）
           const named = join(dir, prefix + safeName(real));
@@ -214,6 +223,9 @@ export function createChannel(o: ChannelOptions) {
           else renameSync(dest, named);
           dest = named;
           shown = real;
+          try {
+            writeFileSync(mark, real);
+          } catch {} // 没记上：重放时再下一次
         }
         lines.push(`[${f.kind} ${shown}，已存到 ${dest}]`);
       } catch (err) {
@@ -440,6 +452,7 @@ export function createInboundQueue<T>(o: { data: string; name: string; handle(ra
   const log = o.log ?? (() => {});
   const store: { items: { id: string; raw: T; tries: number }[] } = readJsonFile(file, () => ({ items: [] }), log);
   const running = new Map<string, Promise<void>>();
+  let replaying: Promise<void> | undefined;
   const save = () => {
     try {
       writeJsonFile(file, store);
@@ -458,6 +471,21 @@ export function createInboundQueue<T>(o: { data: string; name: string; handle(ra
     running.set(id, p);
     return p;
   };
+  /** 按收到的顺序再投一遍；见 replay。 */
+  const replayAll = async () => {
+    for (const x of [...store.items]) {
+      // 放到这条时它可能已经被平台重推、现场做完了（不在队里了），或正在做
+      if (!store.items.includes(x) || running.has(x.id)) continue;
+      if (++x.tries > (o.maxTries ?? 3)) {
+        log(`这条消息重放 ${x.tries - 1} 次都没交上去，丢掉：${x.id}`);
+        store.items = store.items.filter((y) => y !== x);
+        save();
+        continue;
+      }
+      save();
+      await run(x.id, x.raw).catch((err) => log(`重放的消息没交上去：${err instanceof Error ? err.message : err}`));
+    }
+  };
   return {
     accept(id: string, raw: T): Promise<void> {
       const busy = running.get(id);
@@ -469,21 +497,22 @@ export function createInboundQueue<T>(o: { data: string; name: string; handle(ra
       }
       return run(id, raw);
     },
-    /** 渠道启动时：上次没交上去的再投一遍（按收到的顺序）。总是投不进去的，重放几次后丢掉。 */
-    async replay(): Promise<void> {
-      for (const x of [...store.items]) {
-        if (running.has(x.id)) continue;
-        if (++x.tries > (o.maxTries ?? 3)) {
-          log(`这条消息重放 ${x.tries - 1} 次都没交上去，丢掉：${x.id}`);
-          store.items = store.items.filter((y) => y !== x);
-          save();
-          continue;
-        }
-        save();
-        await run(x.id, x.raw).catch((err) => log(`重放的消息没交上去：${err instanceof Error ? err.message : err}`));
-      }
+    /**
+     * 渠道启动时：上次没交上去的再投一遍（按收到的顺序）。总是投不进去的，重放几次后丢掉。
+     * 企微每次重连都会 replay：上一遍还没放完就用上一遍的，不并着放（并着放会乱序、同一条跑两遍）。
+     */
+    replay(): Promise<void> {
+      return (replaying ??= replayAll().finally(() => (replaying = undefined)));
     },
   };
+}
+
+/** 卡片按钮回调要在几秒内回平台（飞书 3 秒、企微 5 秒）：网关这么久还没答，先回「处理中」。 */
+export const CARD_ANSWER_MS = 2500;
+/** p 在 ms 内有结果就给结果，否则给 undefined（p 照样在跑）。 */
+export function within<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([p, new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), ms)))]).finally(() => clearTimeout(timer));
 }
 
 /**

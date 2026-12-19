@@ -157,6 +157,29 @@ describe("basic tools", () => {
   });
 });
 
+describe.skipIf(process.platform === "win32")("named pipes", () => {
+  // 打开管道会卡住 libuv 的线程池线程（fs/dns/crypto 共用，几次就把网关卡死）：必须马上报错，不能等
+  it("read / edit / write refuse a FIFO at once instead of blocking", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { closeSync, constants, openSync } = await import("node:fs");
+    const fifo = join(ctx.cwd, "p");
+    execFileSync("mkfifo", [fifo]);
+    const within = <T,>(p: Promise<T>) => Promise.race([p, new Promise<"hung">((r) => setTimeout(() => r("hung"), 2000))]);
+    try {
+      for (const r of [
+        await within(read.execute({ path: "p" }, ctx)),
+        await within(edit.execute({ path: "p", old_text: "a", new_text: "b" }, ctx)),
+        await within(write.execute({ path: "p", content: "x" }, ctx)),
+      ]) {
+        expect(r).not.toBe("hung");
+        expect(r !== "hung" && text(r)).toContain("不是普通文件");
+      }
+    } finally {
+      closeSync(openSync(fifo, constants.O_RDWR | constants.O_NONBLOCK)); // 修坏了时放开卡住的线程，测试进程能退出
+    }
+  });
+});
+
 describe("send_file", () => {
   it("accepts a regular file and gives its real path; refuses a directory, a missing file and one over the limit", async () => {
     const { sendFile, MAX_SEND_BYTES, SENT_FILE_PREFIX } = await import("../src/index.ts");

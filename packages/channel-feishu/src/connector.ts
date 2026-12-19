@@ -2,7 +2,7 @@
  * 飞书渠道：飞书事件 → 公共渠道（@retinuum/channel），公共渠道要发的 → 飞书接口。
  * 往哪条线、回复给谁、推送、审批都在公共渠道里；这里只管飞书的收发和解析。
  */
-import { approvalText, createChannel, createInboundQueue, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
+import { approvalText, CARD_ANSWER_MS, createChannel, createInboundQueue, within, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
 import type { FeishuApi, Outgoing } from "./api.ts";
 import { parseMessage, type FeishuMessage } from "./parse.ts";
 
@@ -110,7 +110,13 @@ export function createFeishuConnector(o: FeishuConnectorOptions) {
     const v = ev.action?.value ?? {};
     const choice = v.choice as "once" | "always" | "deny";
     if (!["once", "always", "deny"].includes(choice) || typeof v.n !== "number") return { toast: { type: "error", content: "这张卡片看不懂" } };
-    const r = await channel.answer(v.n, choice, ev.operator?.open_id ?? "");
+    const answering = channel.answer(v.n, choice, ev.operator?.open_id ?? "");
+    const r = await within(answering, CARD_ANSWER_MS);
+    if (!r) {
+      // 网关慢：先回「处理中」。答成了卡片照常由审批事件改成结果；没答成的私聊告诉主人（toast 已经回过了）
+      void answering.then((late) => (late.ok ? undefined : api.sendToUser(o.ownerOpenId!, out(late.text)))).catch(() => {});
+      return { toast: { type: "info", content: "处理中…" } };
+    }
     return { toast: { type: r.ok ? "success" : r.text === "只有主人能批" ? "error" : "info", content: r.text } };
   }
 

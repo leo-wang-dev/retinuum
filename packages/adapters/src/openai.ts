@@ -10,7 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { STOP_TEXT } from "@retinuum/channel";
-import { keyAs, sendAs, waitTurn, type HttpCtx, type Route, type TurnDone } from "@retinuum/home";
+import { findTurn, keyAs, revoked, sendAs, waitTurn, type HttpCtx, type Route, type TurnDone } from "@retinuum/home";
 
 const MAX_BODY = 4 << 20;
 const USER = /^[\w.@-]{1,64}$/;
@@ -84,7 +84,7 @@ export function openaiRoute(o: { waitMs?: number; pingMs?: number } = {}): Route
     const thread = `${c.scope?.threadPrefix ?? "openai-"}${user}`;
     let key;
     try {
-      key = keyAs(ctx.home, c, persona, thread);
+      key = keyAs(ctx.home, c, persona, thread, ctx.clients());
     } catch (err) {
       return oaiError(ctx, 403, err instanceof Error ? err.message : String(err), null, "permission_error");
     }
@@ -102,14 +102,18 @@ export function openaiRoute(o: { waitMs?: number; pingMs?: number } = {}): Route
     ctx.res.on("close", onClose);
     try {
       const msgId = `openai:${idem ?? randomUUID()}`;
-      // 返回 false 是重试（同一个 Idempotency-Key 已经投过）：不再投，照样按 msgId 等那一轮（做完了的在 recentTurns 里）
-      await sendAs(ctx.home, c, persona, thread, input.text, msgId);
-      const wait = () => waitTurn(ctx.home, `${c.name}:${msgId}`, waitMs, gone.signal, key);
+      // 返回 false 是重试（同一个 Idempotency-Key 已经投过）：不再投，按 msgId 找那一轮（挤出 recentTurns 的到线的日志里找），还没做完就接着等
+      const fresh = await sendAs(ctx.home, c, persona, thread, input.text, msgId, ctx.clients());
+      const found = fresh ? "pending" : findTurn(ctx.home, key, `${c.name}:${msgId}`);
+      if (!found) return oaiError(ctx, 409, "这个 Idempotency-Key 投过，但这条线的日志里找不到那一次（换一个 key 重发）", "idempotency_key_unknown");
+      const wait = () => (found === "pending" ? waitTurn(ctx.home, `${c.name}:${msgId}`, waitMs, gone.signal, key) : Promise.resolve(found));
       const base = { id: `chatcmpl-${randomUUID()}`, created: Math.floor(Date.now() / 1000), model: `retinuum/${persona}` };
 
       if (b.stream !== true) {
         const t = await wait();
         if (gone.signal.aborted) return true;
+        // 等的时候令牌被吊销了：不给回答
+        if (revoked(ctx.clients(), c)) return oaiError(ctx, 401, "令牌已经吊销", "invalid_api_key", "authentication_error");
         if (!t) return oaiError(ctx, 504, "等了太久还没做完（这一轮还在跑，带同一个 Idempotency-Key 重试能接上）", "timeout", "server_error");
         ctx.json(200, { ...base, object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: replyText(t) }, finish_reason: "stop" }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } });
         return true;
@@ -122,7 +126,8 @@ export function openaiRoute(o: { waitMs?: number; pingMs?: number } = {}): Route
       const ping = setInterval(() => ctx.res.write(": ping\n\n"), pingMs);
       const t = await wait().finally(() => clearInterval(ping));
       if (gone.signal.aborted) return true;
-      if (t) {
+      if (revoked(ctx.clients(), c)) write({ error: { message: "令牌已经吊销", type: "authentication_error", param: null, code: "invalid_api_key" } });
+      else if (t) {
         chunk({ role: "assistant", content: replyText(t) }, null);
         chunk({}, "stop");
       } else write({ error: { message: "等了太久还没做完（这一轮还在跑，带同一个 Idempotency-Key 重试能接上）", type: "server_error", param: null, code: "timeout" } });

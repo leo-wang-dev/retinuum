@@ -85,6 +85,30 @@ export function keepTurn(list: TurnDone[], t: TurnDone): void {
   if (same.length > (kind ? 500 : 200)) list.splice(list.indexOf(same[0]!), 1);
 }
 
+/** 从一条线的日志算出做完的一轮（turn/end 是这一轮的结尾）。 */
+export function turnOf(key: ThreadKey, end: Extract<HarnessEvent, { type: "turn/end" }>, all: HarnessEvent[]): TurnDone {
+  const inTurn = all.filter((e) => e.turn === end.turn);
+  const received = inTurn.filter((e): e is Extract<HarnessEvent, { type: "inbox/received" }> => e.type === "inbox/received");
+  const queued = new Map(all.filter((e) => e.type === "inbox/queued").map((e) => [e.seq, e as Extract<HarnessEvent, { type: "inbox/queued" }>]));
+  const last = inTurn.findLast((e) => e.type === "llm/response");
+  const text = last?.type === "llm/response" ? last.message.content.map((c) => (c.type === "text" ? c.text : "")).join("").trim() : "";
+  return {
+    id: `${key.persona}/${key.thread}#${end.seq}`,
+    key,
+    msgIds: received.map((e) => (e.queuedSeq !== undefined ? queued.get(e.queuedSeq)?.msgId : undefined)).filter((x): x is string => !!x),
+    sources: received.map((e) => e.source),
+    text,
+    files: [
+      ...new Set(
+        inTurn.flatMap((e) =>
+          e.type === "tool/result" && e.name === "send_file" && !e.isError ? e.content.flatMap((c) => (c.type === "text" && c.text.startsWith(SENT_FILE_PREFIX) ? [c.text.slice(SENT_FILE_PREFIX.length)] : [])) : [],
+        ),
+      ),
+    ],
+    stop: end.stop,
+  };
+}
+
 /** 网关给的审批结果：没批上时 was 是这张卡实际的结果（别处先答了、过期了…），查不到就没有。 */
 export type AnswerResult = { ok: true } | { ok: false; was?: ApprovalChoice };
 
@@ -245,8 +269,18 @@ export async function startHome(o: HomeOptions): Promise<Home> {
   for (const persona of list(threadsRoot))
     for (const f of list(join(threadsRoot, persona))) {
       const file = join(threadsRoot, persona, f);
-      if (!f.endsWith(".jsonl") || day(statSync(file).mtime) !== day(new Date())) continue; // 今天没写过就没有今天的花费
-      const events = readFileSync(file, "utf8")
+      if (!f.endsWith(".jsonl")) continue;
+      // 只读普通文件（管道一读就卡住启动）；断了的链接、读不了的跳过，记一笔：这里抛错网关就起不来
+      let text: string;
+      try {
+        const st = statSync(file);
+        if (!st.isFile() || day(st.mtime) !== day(new Date())) continue; // 今天没写过就没有今天的花费
+        text = readFileSync(file, "utf8");
+      } catch (err) {
+        notice(`算今天花费时跳过读不了的 ${file}：${err instanceof Error ? err.message : err}`);
+        continue;
+      }
+      const events = text
         .split("\n")
         .flatMap((l) => {
           try {
@@ -269,7 +303,12 @@ export async function startHome(o: HomeOptions): Promise<Home> {
 
   const approvals: Approval[] = [];
   // 答过的卡是什么结果（答了到 approval/answered 落盘之间有一小段，这段里再答也要说得出结果）
+  // 只留最近 500 个（之后再答靠日志里的 approval/answered），不然跑久了一直涨
   const decided = new Map<string, ApprovalChoice>();
+  const remember = (k: string, choice: ApprovalChoice) => {
+    decided.set(k, choice);
+    if (decided.size > 500) decided.delete(decided.keys().next().value!);
+  };
   // 最近做完的轮存盘：网关重启后渠道照样能补发
   const recentFile = join(o.data, "recent-turns.json");
   const recent: TurnDone[] = (() => {
@@ -363,26 +402,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     },
   });
   function turnDone(key: ThreadKey, end: Extract<HarnessEvent, { type: "turn/end" }>, all: HarnessEvent[]) {
-    const inTurn = all.filter((e) => e.turn === end.turn);
-    const received = inTurn.filter((e): e is Extract<HarnessEvent, { type: "inbox/received" }> => e.type === "inbox/received");
-    const queued = new Map(all.filter((e) => e.type === "inbox/queued").map((e) => [e.seq, e as Extract<HarnessEvent, { type: "inbox/queued" }>]));
-    const last = inTurn.findLast((e) => e.type === "llm/response");
-    const text = last?.type === "llm/response" ? last.message.content.map((c) => (c.type === "text" ? c.text : "")).join("").trim() : "";
-    const turn: TurnDone = {
-      id: `${key.persona}/${key.thread}#${end.seq}`,
-      key,
-      msgIds: received.map((e) => (e.queuedSeq !== undefined ? queued.get(e.queuedSeq)?.msgId : undefined)).filter((x): x is string => !!x),
-      sources: received.map((e) => e.source),
-      text,
-      files: [
-        ...new Set(
-          inTurn.flatMap((e) =>
-            e.type === "tool/result" && e.name === "send_file" && !e.isError ? e.content.flatMap((c) => (c.type === "text" && c.text.startsWith(SENT_FILE_PREFIX) ? [c.text.slice(SENT_FILE_PREFIX.length)] : [])) : [],
-          ),
-        ),
-      ],
-      stop: end.stop,
-    };
+    const turn = turnOf(key, end, all);
     keepTurn(recent, turn);
     try {
       writeJsonFile(recentFile, recent);
@@ -409,12 +429,12 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     },
     answer(key, seq, choice) {
       const ok = runners.get(`${key.persona}/${key.thread}`)?.answer(seq, choice) ?? false;
-      if (ok) decided.set(`${key.persona}/${key.thread}#${seq}`, choice);
+      if (ok) remember(`${key.persona}/${key.thread}#${seq}`, choice);
       return ok;
     },
     async answerAsync(key, seq, choice) {
       const k = `${key.persona}/${key.thread}`;
-      if (runners.get(k)?.answer(seq, choice)) return decided.set(`${k}#${seq}`, choice), { ok: true };
+      if (runners.get(k)?.answer(seq, choice)) return remember(`${k}#${seq}`, choice), { ok: true };
       const logged = (await logs.get(k)?.readAll())?.findLast((e) => e.type === "approval/answered" && e.requestSeq === seq);
       const was = decided.get(`${k}#${seq}`) ?? (logged?.type === "approval/answered" ? logged.choice : undefined);
       return { ok: false, ...(was ? { was } : {}) };

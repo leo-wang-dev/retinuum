@@ -14,6 +14,8 @@ interface Session {
   cwd: string;
   /** 正在跑的 prompt：叫停时用。 */
   active?: { cancelled: boolean; done: Promise<TurnDone | undefined>; finish(t?: TurnDone): void };
+  /** 叫停时还没开始的那条：它的轮还会来（不是主人原话的件，叫停后收件箱照常处理），等它结束才投下一条。 */
+  leftover?: Promise<void>;
 }
 
 export function createAcpBridge(home: GatewayHome, o: { log?: (s: string) => void } = {}): AgentApp {
@@ -43,6 +45,17 @@ export function createAcpBridge(home: GatewayHome, o: { log?: (s: string) => voi
       if (s.active) throw RequestError.invalidRequest(undefined, "这个会话上一条还没做完");
       if (params.prompt.some((b) => b.type !== "text")) throw RequestError.invalidParams(undefined, "只收文字");
       const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+      // 上一条叫停时还没开始：它的轮一出动静就再叫停一次，等它结束（最多 30 秒）再投这一条，不然它的流式输出会混进这一条。
+      // 主人原话（--as-owner）的件叫停后收件箱留着等下一条、和它合成一轮，等不到它单独结束：不等（已知缺口，见决策文档）
+      const left = s.leftover;
+      if (left && !home.scope?.asOwner) {
+        const off = home.subscribe((e) => {
+          if (e.type !== "turn-done" && "key" in e && e.key?.thread === s.thread) void home.abort(keyOf(s)).catch(() => {});
+        });
+        await home.abort(keyOf(s)).catch(() => {});
+        await Promise.race([left, new Promise((r) => setTimeout(r, 30_000).unref())]).finally(off);
+      }
+      s.leftover = undefined;
 
       // 通知按顺序发完再回 prompt 的结果
       let chain = Promise.resolve();
@@ -55,6 +68,9 @@ export function createAcpBridge(home: GatewayHome, o: { log?: (s: string) => voi
       let finish!: (t?: TurnDone) => void;
       const done = new Promise<TurnDone | undefined>((ok) => (finish = ok));
       const active = { cancelled: false, done, finish };
+      let ended!: () => void;
+      const turnEnded = new Promise<void>((ok) => (ended = ok));
+      const offEnd = home.subscribe((e) => e.type === "turn-done" && e.turn.msgIds.includes(full) && (offEnd(), ended()));
       const unsub = home.subscribe((e: HomeEvent) => {
         if (e.type === "turn-done") return e.turn.msgIds.includes(full) && finish(e.turn);
         if (e.type === "notice") {
@@ -77,6 +93,7 @@ export function createAcpBridge(home: GatewayHome, o: { log?: (s: string) => voi
       try {
         await home.send(keyOf(s), text, { msgId });
         const t = await active.done;
+        if (!t) s.leftover = turnEnded; // 叫停后 3 秒还没等到它的轮：它还排着，下一条要先等它
         // 模型没流式输出（或只流了前几步）时，把最后的回答补上
         if (t?.text && !streamed.endsWith(t.text)) emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: t.text } });
         if (t?.files.length) emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n附件：${t.files.join("、")}` } });
@@ -85,6 +102,7 @@ export function createAcpBridge(home: GatewayHome, o: { log?: (s: string) => voi
         return { stopReason };
       } finally {
         unsub();
+        if (s.leftover !== turnEnded) offEnd();
         s.active = undefined;
       }
     })

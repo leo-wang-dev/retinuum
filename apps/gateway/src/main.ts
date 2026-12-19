@@ -11,7 +11,7 @@
  *   pnpm gateway hooks list | remove <名字>
  *   pnpm gateway pair --name iphone [--url https://<主机>]   一次性配对链接（10 分钟、用一次），手机或浏览器打开就配好
  * HTTP 接口（同一个端口，令牌用上面 clients 建的）：/hooks/<名字>、/v1/models、/v1/chat/completions（OpenAI 兼容）、
- *   /.well-known/agent-card.json + /a2a（A2A；对端建成访客：clients add peerX --prefix a2a-peerX- --trust visitor）
+ *   /.well-known/agent-card.json + /a2a（A2A；对端建成访客：clients add peerX --prefix peerX- --trust visitor）
  * 手机 App（apps/mobile）的通知走 APNs 直连：RETINUUM_APNS_KEY_FILE/_KEY_ID/_TEAM_ID/_TOPIC（+ _ENV=production），见 docs/block12-decisions.md。
  * 控制台：网关在 / 提供（apps/console/public）。手机用要 HTTPS：tailscale serve --bg --https=443 http://127.0.0.1:7421
  * 同一个数据目录只能开一个（data/home.lock）。交给守护进程（pm2、systemd）时让它直接跑 node/tsx，
