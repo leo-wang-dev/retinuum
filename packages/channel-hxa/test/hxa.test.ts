@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { createHxaConnector, hubBotName, type HxaClient, type HxaDm, type HxaThreadMessage } from "../src/index.ts";
 import { homeOf, sleep, until, userText, type Brain } from "./helpers.ts";
@@ -8,7 +9,8 @@ const BOT = "bot-me";
 const HUB = "https://hub.example";
 
 function fakeClient(backlog: { threads?: Record<string, HxaThreadMessage[]>; dms?: Record<string, HxaDm[]> } = {}, fail: { thread?: string } = {}) {
-  const sent: { op: string; to: string; text?: string; replyTo?: string }[] = [];
+  const sent: { op: string; to: string; text?: string; replyTo?: string; parts?: unknown[] }[] = [];
+  const uploads: { name: string; bytes: string; mime?: string }[] = [];
   const downloads: string[] = [];
   const since: number[] = [];
   const fetches: { id: string; since: number; limit?: number }[] = [];
@@ -16,13 +18,17 @@ function fakeClient(backlog: { threads?: Record<string, HxaThreadMessage[]>; dms
   const page = <T extends { created_at?: number }>(xs: T[], o: { since: number; limit?: number }) =>
     xs.filter((m) => (m.created_at ?? 0) > o.since).sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0)).slice(0, o.limit ?? 50);
   const client: HxaClient = {
-    async send(to, text) {
-      sent.push({ op: "dm", to, text });
+    async send(to, text, opts) {
+      sent.push({ op: "dm", to, text, ...(opts?.parts && { parts: opts.parts }) });
       return {};
     },
     async sendThreadMessage(id, text, opts) {
-      sent.push({ op: "thread", to: id, text, replyTo: opts?.reply_to });
+      sent.push({ op: "thread", to: id, text, replyTo: opts?.reply_to, ...(opts?.parts && { parts: opts.parts }) });
       return {};
+    },
+    async uploadFile(file, name, mime) {
+      uploads.push({ name, bytes: file.toString(), ...(mime && { mime }) });
+      return { id: `f${uploads.length}`, name, mime_type: "application/pdf", size: file.length, url: `/api/files/f${uploads.length}` };
     },
     async downloadFile(input) {
       downloads.push(input.fileId);
@@ -52,7 +58,7 @@ function fakeClient(backlog: { threads?: Record<string, HxaThreadMessage[]>; dms
       return page(backlog.dms?.[id] ?? [], o);
     },
   };
-  return { client, sent, downloads, since, fetches };
+  return { client, sent, uploads, downloads, since, fetches };
 }
 
 async function boot(brain: Brain, o: { dms?: boolean; maxPerHour?: number; backlog?: Parameters<typeof fakeClient>[0]; fail?: Parameters<typeof fakeClient>[1]; data?: string } = {}) {
@@ -140,6 +146,36 @@ describe("HXA connector", () => {
     const text = b.events[0]!.text;
     expect(await readFile(/a\.pdf，已存到 (\S+)\]/.exec(text)![1]!, "utf8")).toBe("file-bytes");
     for (let i = 0; i < bad.length; i++) expect(text).toContain(`bad${i}.txt（没下载下来）`);
+    await b.done();
+  });
+
+  it("send_file (approved by the owner): uploaded to the hub, then sent as a file part after the text — by DM, or in the thread replying to the @", async () => {
+    const call = (name: string, args: Record<string, string>) => fauxAssistantMessage(fauxToolCall(name, args, { id: `c${Math.random()}` }), { stopReason: "toolUse" });
+    const b = await boot((ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "给你" : call("send_file", { path: join(b.data, "规格.pdf") })));
+    await writeFile(join(b.data, "规格.pdf"), "pdf");
+    const approve = async () => {
+      await until(() => b.home.pending().length === 1);
+      const p = b.home.pending()[0]!;
+      b.home.answer(p.key, p.seq, "once");
+    };
+    await b.hx.onEvent(dm("规格发我"));
+    await approve();
+    await until(() => b.sent.length === 2);
+    const t = tm("也发群里", { at: true });
+    await b.hx.onEvent(t);
+    await approve();
+    await until(() => b.sent.length === 4);
+    expect(b.uploads).toEqual([
+      { name: "规格.pdf", bytes: "pdf" },
+      { name: "规格.pdf", bytes: "pdf" },
+    ]);
+    const part = (id: string) => [{ type: "file", url: `/api/files/${id}`, name: "规格.pdf", mime_type: "application/pdf", size: 3 }];
+    expect(b.sent).toEqual([
+      { op: "dm", to: "bot-peer", text: "给你" },
+      { op: "dm", to: "bot-peer", text: "", parts: part("f1") },
+      { op: "thread", to: "th1", text: "给你", replyTo: t.message.id },
+      { op: "thread", to: "th1", text: "", replyTo: t.message.id, parts: part("f2") },
+    ]);
     await b.done();
   });
 

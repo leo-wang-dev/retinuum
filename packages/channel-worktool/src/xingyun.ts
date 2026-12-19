@@ -16,12 +16,15 @@
  * - 会话 id 直接用 roomId（不按群名，改名、同名都不怕；YOS 按群名踩过改名、无名群、同名群一串坑）。
  * - 本号信息查询临时失败不丢消息：这条过一会儿再试，最多 3 次（YOS 4be4207）；昵称查不到就用 userId。
  * - 各群并行处理、同群按顺序：一个群的语音转写（几十秒）、接口重试不堵别的群（堵久了别的群的 @ 会被当成积压的旧 @）。
+ * - 发文件：先上传（/api/cdn/uploadImage、uploadFile，base64 放在 JSON 里）再发（sendImage、sendFile 带上传返回的内容，文件再带 name）。
+ *   jpg/png/gif 按图片发，别的（含 webp）按文件。上传请求体最大 50MB（base64 后原文件约 35MB），send_file 只收 30MB 以内的，不用再查。
+ *   上传、发送都不重试：超时的时候可能已经发出去了。
  * - syncKey 处理完才落盘，而且不越过还没处理完的事件（各群并行，后到的可能先处理完）：中途崩了，重启补收不漏。
  */
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 import type { GroupMessage, GroupSender } from "./connector.ts";
 
 export const XINGYUN_API = "https://api.xingyapi.com";
@@ -393,6 +396,18 @@ export function createXingyun(o: XingyunOptions) {
       // conversationId 按字符串发（YOS 现网就是这样）；userId 是数字，按原文写
       if (at && /^\d+$/.test(at)) await call("/api/message/sendRichText", { conversationId: conversation, content: [{ type: 5, userId: BigInt(at) }, { type: 0, text: ` ${text}` }] });
       else await call("/api/message/sendText", { conversationId: conversation, content: text });
+    },
+    async sendFile(conversation, path) {
+      if (!/^\d+$/.test(conversation)) throw new Error(`不是星云群 id：${conversation}`);
+      const fileName = basename(path);
+      const base64 = (await readFile(path)).toString("base64");
+      if (/\.(jpe?g|png|gif)$/i.test(fileName)) {
+        const content = await call("/api/cdn/uploadImage", { fileName, base64 }, 300_000);
+        await call("/api/message/sendImage", { conversationId: conversation, content });
+      } else {
+        const uploaded = await call("/api/cdn/uploadFile", { fileName, base64 }, 300_000);
+        await call("/api/message/sendFile", { conversationId: conversation, content: { ...uploaded, name: fileName } });
+      }
     },
   };
 

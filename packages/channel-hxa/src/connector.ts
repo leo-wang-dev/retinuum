@@ -21,11 +21,11 @@
  *   断线（或刚启动）到补收成功之间，实时事件不推进起点；补收整轮成功才推进，中途失败下次从原起点再来。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
 
-type Part = { type: string; content?: unknown; url?: string; name?: string; alt?: string };
+type Part = { type: string; content?: unknown; url?: string; name?: string; alt?: string; mime_type?: string; size?: number };
 export interface HxaDm {
   id: string;
   channel_id?: string;
@@ -54,8 +54,9 @@ export type HxaEvent =
 
 /** SDK（HxaConnectClient）里用到的几个方法。 */
 export interface HxaClient {
-  send(to: string, content?: string): Promise<unknown>;
-  sendThreadMessage(threadId: string, content?: string, opts?: { reply_to?: string }): Promise<unknown>;
+  send(to: string, content?: string, opts?: { parts?: Part[] }): Promise<unknown>;
+  sendThreadMessage(threadId: string, content?: string, opts?: { reply_to?: string; parts?: Part[] }): Promise<unknown>;
+  uploadFile(file: Buffer, name: string, mimeType?: string): Promise<{ id: string; url: string; mime_type: string | null; size: number }>;
   downloadFile(input: { fileId: string }, opts: { maxBytes: number }): Promise<{ buffer: Uint8Array }>;
   catchup(opts: { since: number; cursor?: string; limit?: number }): Promise<{ events: { type: string; thread_id?: string; channel_id?: string }[]; has_more?: boolean; cursor?: string }>;
   getThreadMessages(threadId: string, opts: { since: number; limit?: number }): Promise<HxaThreadMessage[]>;
@@ -149,6 +150,16 @@ export function createHxaConnector(o: HxaConnectorOptions) {
       },
       async toOwner() {
         throw new Error("HXA 没有主人私聊");
+      },
+      // 先传到 Hub（/api/files/upload），再发一条只带文件段的消息。超时、断网都直接抛，不重传（可能已经发出去了）
+      async sendFile(to, path) {
+        if (to === "owner") throw new Error("HXA 没有主人私聊");
+        const name = basename(path);
+        const up = await client.uploadFile(await readFile(path), name);
+        const parts = [{ type: "file", url: up.url, name, mime_type: up.mime_type ?? undefined, size: up.size }];
+        const id = to.conversation.slice(2);
+        if (to.conversation.startsWith("d.")) await client.send(id, "", { parts });
+        else await client.sendThreadMessage(id, "", { parts, ...(to.messageId && { reply_to: to.messageId }) });
       },
     },
   });

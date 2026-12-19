@@ -1,3 +1,7 @@
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { createE2sApi, createE2sConnector, E2sError, mentionsBot, parseJsonBig, payloadText, type E2sApi, type E2sEvent } from "../src/index.ts";
 import { fakeFetch, homeOf, sleep, until, type Brain } from "./helpers.ts";
@@ -7,7 +11,7 @@ const BOT = "u_bot";
 
 function fakeApi(fail: unknown[] = []) {
   const queue: E2sEvent[][] = [];
-  const sent: { id: string; type: number; text: string }[] = [];
+  const sent: { id: string; type: number; text?: string; file?: string }[] = [];
   const acks: number[] = [];
   const cursors: number[] = [];
   const typing: string[] = [];
@@ -24,6 +28,10 @@ function fakeApi(fail: unknown[] = []) {
       if (f) throw f;
       sent.push({ id, type, text });
       return "1";
+    },
+    async sendFile(id, type, path) {
+      sent.push({ id, type, file: path });
+      return "2";
     },
     async typing(id) {
       typing.push(id);
@@ -193,6 +201,19 @@ describe("e2s connector", () => {
     await r.done();
   });
 
+  it("send_file in the owner's DM: the text, then the file to the same DM channel", async () => {
+    const call = (name: string, args: Record<string, string>) => fauxAssistantMessage(fauxToolCall(name, args, { id: `c${Math.random()}` }), { stopReason: "toolUse" });
+    const b = await boot((ctx) => (ctx.messages.at(-1)?.role === "toolResult" ? "周报在这" : call("send_file", { path: join(b.data, "周报.pdf") })));
+    await writeFile(join(b.data, "周报.pdf"), "pdf");
+    await b.poll(msg({ text: "把周报发我" }));
+    await until(() => b.sent.length === 2);
+    expect(b.sent).toEqual([
+      { id: OWNER, type: 1, text: "周报在这" },
+      { id: OWNER, type: 1, file: expect.stringMatching(/\/周报\.pdf$/) },
+    ]);
+    await b.done();
+  });
+
   it("approvals: the owner can answer with 'y N' in the DM, and it is not treated as a message to main", async () => {
     const b = await boot(() => "x");
     await b.poll(msg({ text: "y 99" }));
@@ -234,5 +255,45 @@ describe("e2s payloads and api", () => {
     expect(calls[0]!.headers.authorization).toBe("Bearer bf_t");
     await expect(api.sendText("c", 1, "x")).rejects.toThrow("no such channel");
     await expect(api.ack(5)).rejects.toMatchObject({ status: 502 });
+  });
+
+  it("sendFile: ≤20MB goes up as multipart, bigger through a presigned PUT; then one type-8 message with the url; a failed upload sends nothing", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rt-e2s-f-"));
+    await writeFile(join(dir, "小.pdf"), "pdf");
+    await writeFile(join(dir, "大.zip"), Buffer.alloc(21 * 1024 * 1024));
+    const calls: { method: string; url: string; body?: any; headers?: any }[] = [];
+    let uploadOk = true;
+    const f = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      const b = init?.body;
+      calls.push({ method: init?.method ?? "GET", url: u.replace("https://e2s.example", ""), headers: init?.headers, body: b instanceof FormData ? { name: (b.get("file") as File).name, text: await (b.get("file") as File).text() } : typeof b === "string" ? JSON.parse(b) : undefined });
+      if (u.includes("/v1/bot/file/upload")) return new Response(JSON.stringify(uploadOk ? { url: "https://cdn/小.pdf", name: "小.pdf", size: 3 } : { status: 0, msg: "too big" }));
+      if (u.includes("/v1/bot/upload/presigned")) return new Response(JSON.stringify({ uploadUrl: "https://oss.example/put?sig=1", downloadUrl: "https://cdn/大.zip", contentType: "application/zip" }));
+      if (u.startsWith("https://oss.example/")) return new Response("");
+      return new Response('{"message_id":77}');
+    }) as typeof fetch;
+    const api = createE2sApi({ baseUrl: "https://e2s.example", token: "bf_t", fetch: f });
+    expect(await api.sendFile("g1", 2, join(dir, "小.pdf"))).toBe("77");
+    expect(calls.map((c) => [c.method, c.url])).toEqual([
+      ["POST", "/v1/bot/file/upload?type=chat"],
+      ["POST", "/v1/bot/sendMessage"],
+    ]);
+    expect(calls[0]!.body).toEqual({ name: "小.pdf", text: "pdf" });
+    expect(calls[0]!.headers.authorization).toBe("Bearer bf_t");
+    expect(calls[1]!.body).toEqual({ channel_id: "g1", channel_type: 2, payload: { type: 8, url: "https://cdn/小.pdf", name: "小.pdf", size: 3 } });
+    calls.length = 0;
+    await api.sendFile("u1", 1, join(dir, "大.zip"));
+    expect(calls.map((c) => [c.method, c.url.split("?")[0]])).toEqual([
+      ["GET", "/v1/bot/upload/presigned"],
+      ["PUT", "https://oss.example/put"],
+      ["POST", "/v1/bot/sendMessage"],
+    ]);
+    expect(calls[0]!.url).toContain(`fileSize=${21 * 1024 * 1024}`);
+    expect(calls[1]!.headers["content-type"]).toBe("application/zip");
+    expect(calls[2]!.body.payload).toEqual({ type: 8, url: "https://cdn/大.zip", name: "大.zip", size: 21 * 1024 * 1024 });
+    calls.length = 0;
+    uploadOk = false;
+    await expect(api.sendFile("g1", 2, join(dir, "小.pdf"))).rejects.toThrow("too big");
+    expect(calls).toHaveLength(1);
   });
 });

@@ -10,7 +10,7 @@
  *   静下来 smartSettleMs（默认 8 秒）才交，从第一条起最多等 smartMaxWaitMs（默认 30 秒）；
  *   主人自己在群里接话时，攒着的作废（分身不插嘴，YOS 418b61b）。
  */
-import { createChannel, type ChannelMessage, type ChannelOptions } from "@retinuum/channel";
+import { createChannel, type ChannelMessage, type ChannelOptions, type Target } from "@retinuum/channel";
 
 /** 一条群消息（传输解析好的）。 */
 export interface GroupMessage {
@@ -27,9 +27,10 @@ export interface GroupMessage {
   at?: string;
 }
 
-/** 传输要提供的：往群里发一段文字，可选 @ 一个人。 */
+/** 传输要提供的：往群里发一段文字，可选 @ 一个人；能发文件的传输再给 sendFile（WorkTool 没有，见 worktool.ts）。 */
 export interface GroupSender {
   send(conversation: string, text: string, at?: string): Promise<void>;
+  sendFile?(conversation: string, path: string): Promise<void>;
 }
 
 export interface GroupConnectorOptions extends Omit<ChannelOptions, "name" | "out" | "ownerHint" | "push" | "allowVisitors" | "requireMention"> {
@@ -79,6 +80,12 @@ export function createGroupConnector(o: GroupConnectorOptions) {
       async toOwner() {
         throw new Error("企微群渠道不发私聊");
       },
+      ...(o.sender.sendFile && {
+        async sendFile(to: Target | "owner", path: string) {
+          if (to === "owner") throw new Error("企微群渠道不发私聊");
+          await o.sender.sendFile!(to.conversation, path);
+        },
+      }),
     },
   });
 
