@@ -17,6 +17,8 @@
     "worktool": "tsx apps/worktool/src/main.ts",
     "hxa": "tsx apps/hxa/src/main.ts",
     "e2s": "tsx apps/e2s/src/main.ts",
+    "mcp": "tsx apps/mcp/src/main.ts",
+    "acp": "tsx apps/acp/src/main.ts",
     "day-eval": "tsx apps/day-eval/src/main.ts"
   },
   "devDependencies": {

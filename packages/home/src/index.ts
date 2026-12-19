@@ -87,7 +87,8 @@ export type HomeEvent =
   | { type: "approval"; approval: Approval }
   | { type: "event"; key: ThreadKey; event: HarnessEvent }
   | { type: "delta"; key: ThreadKey; delta: LlmDelta }
-  | { type: "notice"; text: string }
+  /** key：只关一条线的提醒（给 adapter 的「在等主人批」）；没有就是全家的。 */
+  | { type: "notice"; text: string; key?: ThreadKey }
   | { type: "resuming"; key: ThreadKey };
 
 export interface Home {
