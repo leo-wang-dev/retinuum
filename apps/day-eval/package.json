@@ -4,7 +4,12 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@retinuum/channel": "workspace:*",
     "@retinuum/channel-feishu": "workspace:*",
+    "@retinuum/core": "workspace:*",
     "@retinuum/home": "workspace:*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.8.0"
   }
 }
