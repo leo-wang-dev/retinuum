@@ -17,7 +17,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
-import { approvalText, createChannel, createInboundQueue, type ChannelMessage, type ChannelOptions, type Target } from "@retinuum/channel";
+import { approvalText, CARD_ANSWER_MS, createChannel, createInboundQueue, within, type ChannelMessage, type ChannelOptions, type Target } from "@retinuum/channel";
 import { downloadMedia } from "./media.ts";
 import { parseBody } from "./parse.ts";
 import { WecomError, type WecomFrame, type WecomSocket } from "./socket.ts";
@@ -244,11 +244,14 @@ export function createWecomConnector(o: WecomConnectorOptions) {
     const task = String(ev.task_id ?? ev.template_card_event?.task_id ?? "");
     const m = /^rt_approve:(\d+):(once|always|deny)$/.exec(key);
     if (!m) return;
-    const r = await channel.answer(Number(m[1]), m[2] as "once" | "always" | "deny", String(f.body?.from?.userid ?? ""));
-    if (r.text === "只有主人能批") return;
+    const answering = channel.answer(Number(m[1]), m[2] as "once" | "always" | "deny", String(f.body?.from?.userid ?? ""));
+    const r = await within(answering, CARD_ANSWER_MS);
+    if (r?.text === "只有主人能批") return;
+    // 网关慢：先把卡改成「处理中」（过了 5 秒就改不了了），结果出来后私聊告诉主人
+    if (!r) void answering.then((late) => markdown(o.ownerUserId!, `#${m[1]}：${late.text}`)).catch(() => {});
     await socket.request(
       "aibot_respond_update_msg",
-      { response_type: "update_template_card", template_card: { card_type: "text_notice", main_title: { title: `需要你确认 #${m[1]}`, desc: r.text }, task_id: task } },
+      { response_type: "update_template_card", template_card: { card_type: "text_notice", main_title: { title: `需要你确认 #${m[1]}`, desc: r ? r.text : "处理中…" }, task_id: task } },
       f.headers.req_id,
     );
   }

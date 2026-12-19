@@ -228,8 +228,18 @@ export async function startHome(o: HomeOptions): Promise<Home> {
   for (const persona of list(threadsRoot))
     for (const f of list(join(threadsRoot, persona))) {
       const file = join(threadsRoot, persona, f);
-      if (!f.endsWith(".jsonl") || day(statSync(file).mtime) !== day(new Date())) continue; // 今天没写过就没有今天的花费
-      const events = readFileSync(file, "utf8")
+      if (!f.endsWith(".jsonl")) continue;
+      // 只读普通文件（管道一读就卡住启动）；断了的链接、读不了的跳过，记一笔：这里抛错网关就起不来
+      let text: string;
+      try {
+        const st = statSync(file);
+        if (!st.isFile() || day(st.mtime) !== day(new Date())) continue; // 今天没写过就没有今天的花费
+        text = readFileSync(file, "utf8");
+      } catch (err) {
+        notice(`算今天花费时跳过读不了的 ${file}：${err instanceof Error ? err.message : err}`);
+        continue;
+      }
+      const events = text
         .split("\n")
         .flatMap((l) => {
           try {
@@ -250,7 +260,12 @@ export async function startHome(o: HomeOptions): Promise<Home> {
 
   const approvals: Approval[] = [];
   // 答过的卡是什么结果（答了到 approval/answered 落盘之间有一小段，这段里再答也要说得出结果）
+  // 只留最近 500 个（之后再答靠日志里的 approval/answered），不然跑久了一直涨
   const decided = new Map<string, ApprovalChoice>();
+  const remember = (k: string, choice: ApprovalChoice) => {
+    decided.set(k, choice);
+    if (decided.size > 500) decided.delete(decided.keys().next().value!);
+  };
   // 最近做完的轮存盘：网关重启后渠道照样能补发
   const recentFile = join(o.data, "recent-turns.json");
   const recent: TurnDone[] = (() => {
@@ -380,12 +395,12 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     },
     answer(key, seq, choice) {
       const ok = runners.get(`${key.persona}/${key.thread}`)?.answer(seq, choice) ?? false;
-      if (ok) decided.set(`${key.persona}/${key.thread}#${seq}`, choice);
+      if (ok) remember(`${key.persona}/${key.thread}#${seq}`, choice);
       return ok;
     },
     async answerAsync(key, seq, choice) {
       const k = `${key.persona}/${key.thread}`;
-      if (runners.get(k)?.answer(seq, choice)) return decided.set(`${k}#${seq}`, choice), { ok: true };
+      if (runners.get(k)?.answer(seq, choice)) return remember(`${k}#${seq}`, choice), { ok: true };
       const logged = (await logs.get(k)?.readAll())?.findLast((e) => e.type === "approval/answered" && e.requestSeq === seq);
       const was = decided.get(`${k}#${seq}`) ?? (logged?.type === "approval/answered" ? logged.choice : undefined);
       return { ok: false, ...(was ? { was } : {}) };

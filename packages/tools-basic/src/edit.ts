@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { obj, str, type Static } from "@earendil-works/pi-schema";
 import type { ToolDefinition } from "@retinuum/loop";
-import { errText, fail, ok, openFile, resolvePath, writeAll } from "./util.ts";
+import { errText, fail, ok, openRegular, resolvePath, writeAll } from "./util.ts";
 
 const params = obj({
   path: str({ description: "文件路径，相对路径按工作目录解析" }),
@@ -16,7 +16,7 @@ export function editTool(o: { pinned?: boolean } = {}): ToolDefinition<Static<ty
     idempotent: false,
     async execute({ path, old_text, new_text }, ctx) {
       try {
-        const fh = await openFile(resolvePath(ctx.cwd, path), constants.O_RDWR, o.pinned);
+        const fh = await openRegular(resolvePath(ctx.cwd, path), constants.O_RDWR, o.pinned);
         try {
           const text = await fh.readFile("utf8");
           const count = text.split(old_text).length - 1;

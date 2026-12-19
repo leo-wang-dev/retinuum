@@ -85,6 +85,16 @@ describe("home", () => {
     await home.stop();
   });
 
+  it("the startup spending scan skips thread logs it can't stat or read (dangling link, a dir, a pipe) instead of failing to start", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-home-"));
+    const { mkdir, symlink } = await import("node:fs/promises");
+    await mkdir(join(data, "threads", "main", "d.jsonl"), { recursive: true });
+    await symlink(join(data, "nowhere"), join(data, "threads", "main", "gone.jsonl"));
+    if (process.platform !== "win32") (await import("node:child_process")).execFileSync("mkfifo", [join(data, "threads", "main", "p.jsonl")]);
+    const home = await startHome({ data, llm: llmOf(() => "好"), ownerId: "leo", inbox: { debounceMs: 0 } });
+    await home.stop();
+  });
+
   it("today's spending of threads not reopened after a restart still counts toward the daily budget", async () => {
     const data = await mkdtemp(join(tmpdir(), "rt-home-"));
     // 重启前一个群线花了 $6（今天），重启后没人再开它

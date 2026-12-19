@@ -37,6 +37,30 @@ describe("inbound queue (push-style channels: on disk before the platform is tol
     await Promise.all([q.accept("m1", {}), q.accept("m1", {}), q.replay()]);
     expect(calls).toBe(1);
   });
+  it("replay skips an item a live redelivery finished meanwhile (no second run)", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-inq-"));
+    const a = createInboundQueue<string>({ data, name: "test", handle: () => new Promise(() => {}) });
+    void a.accept("m1", "一");
+    void a.accept("m2", "二");
+    const calls: string[] = [];
+    const b = createInboundQueue<string>({ data, name: "test", handle: async (m) => void (calls.push(m), await sleep(m === "一" ? 30 : 0)) });
+    const r1 = b.replay(); // 正在跑 m1
+    await sleep(5);
+    await b.accept("m2", "二"); // 平台重推 m2，现场做完了
+    await r1;
+    expect(calls).toEqual(["一", "二"]);
+  });
+
+  it("a replay started while another is running (reconnect) waits for it instead of handing over in parallel, out of order", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-inq-"));
+    const a = createInboundQueue<string>({ data, name: "test", handle: () => new Promise(() => {}) });
+    void a.accept("m1", "一");
+    void a.accept("m2", "二");
+    const calls: string[] = [];
+    const b = createInboundQueue<string>({ data, name: "test", handle: async (m) => void (calls.push(m), await sleep(m === "一" ? 30 : 0), calls.push(`${m}完`)) });
+    await Promise.all([b.replay(), b.replay()]);
+    expect(calls).toEqual(["一", "一完", "二", "二完"]);
+  });
 });
 
 describe("rateLimitWait", () => {

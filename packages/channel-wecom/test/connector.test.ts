@@ -261,6 +261,33 @@ describe("wecom connector", () => {
     await b.done();
   });
 
+  it("a card click the gateway is slow to answer turns the card to 处理中 within WeCom's 5 s; the late result is sent to the owner", async () => {
+    let step = 0;
+    let data = "";
+    const b = await boot((ctx) => {
+      if (ctx.messages.at(-1)?.role !== "toolResult") return call("history_read", { from: "1" });
+      return ++step === 1 ? call("bash", { command: `echo hi > ${join(data, "z.txt")}` }) : "好了";
+    });
+    data = b.data;
+    await b.wc.onFrame(msg({ from: "zs", group: "wrFam", text: "@助理 跑个命令" }));
+    await until(() => pushes(b.reqs).some((r) => r.body.msgtype === "template_card"));
+    const card = pushes(b.reqs).find((r) => r.body.msgtype === "template_card")!.body.template_card;
+    const once = card.button_list.find((x: any) => x.text === "允许这次").key;
+    const click = (req: string) => b.wc.onFrame({ cmd: "aibot_event_callback", headers: { req_id: req }, body: { msgtype: "event", from: { userid: OWNER }, event: { eventtype: "template_card_event", template_card_event: { event_key: once, task_id: card.task_id } } } });
+    const real = b.home.answerAsync;
+    b.home.answerAsync = () => new Promise((_, fail) => setTimeout(() => fail(new Error("网关断开了")), 3500)); // 网关卡住，最后断了
+    const t0 = Date.now();
+    void click("ev1");
+    await until(() => b.reqs.some((r) => r.cmd === "aibot_respond_update_msg"));
+    expect(Date.now() - t0).toBeLessThan(2900);
+    expect(b.reqs.find((r) => r.cmd === "aibot_respond_update_msg")).toMatchObject({ reqId: "ev1", body: { template_card: { main_title: { desc: expect.stringContaining("处理中") } } } });
+    await until(() => pushes(b.reqs).some((r) => r.body.msgtype === "markdown" && r.body.markdown.content.includes("没答上")));
+    b.home.answerAsync = real; // 网关好了，再点一次
+    await click("ev2");
+    await until(() => streams(b.reqs).some((s) => s.content === "好了"));
+    await b.done();
+  }, 10_000);
+
   it("attachments are downloaded, decrypted and saved into the thread's work dir; a failed one says so; quotes go in separately", async () => {
     const key = randomBytes(32);
     const enc = (s: string) => {

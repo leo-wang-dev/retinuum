@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ThreadKey } from "@retinuum/core";
 import type { ToolDefinition } from "@retinuum/loop";
 
@@ -92,12 +92,28 @@ const sha = (p: string) => {
  * 只管文件工具；bash 改文件管不到（和第 3 块一样，命令改什么文件看不出来）。
  */
 export function guardSkills(tools: ToolDefinition[], root: string): ToolDefinition[] {
+  // 同一个文件有很多写法：符号链接、macOS 的 /var 和 /private/var、不分大小写的磁盘上的 skill.md。
+  // 先换成真实路径再比：最近一段存在的父目录取 realpath（新文件还不存在）；文件名本身不解析（SKILL.md 是符号链接也照样管）。
+  // macOS/Windows 的磁盘默认不分大小写，比之前统一小写
+  const fold = (s: string) => (process.platform === "darwin" || process.platform === "win32" ? s.toLowerCase() : s);
+  const real = (p: string): string => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      const up = dirname(p);
+      return up === p ? p : join(real(up), basename(p));
+    }
+  };
+  /** 是技能文件就给真实路径；sidecar：是旁边记 sha256 的 .harness-written（分身不许自己改，改了就能骗过检查）。 */
   const skillFile = (cwd: string, path: unknown) => {
     if (typeof path !== "string") return undefined;
     const abs = resolve(cwd, path);
-    const rel = relative(resolve(root), abs);
+    const file = join(real(dirname(abs)), basename(abs));
+    const rel = relative(fold(real(resolve(root))), fold(file));
     const parts = rel.split(sep);
-    return !isAbsolute(rel) && parts.length === 4 && parts[0] !== ".." && parts[1] === "skills" && parts[3] === "SKILL.md" ? abs : undefined;
+    if (isAbsolute(rel) || parts.length !== 4 || parts[0] === ".." || parts[1] !== fold("skills")) return undefined;
+    if (parts[3] === fold(SIDECAR)) return { file, sidecar: true };
+    return parts[3] === fold("SKILL.md") ? { file, sidecar: false } : undefined;
   };
   const recorded = (file: string) => {
     try {
@@ -112,14 +128,17 @@ export function guardSkills(tools: ToolDefinition[], root: string): ToolDefiniti
       : {
           ...t,
           ask(args: { path?: unknown }, cwd: string) {
-            const file = skillFile(cwd, args.path);
+            const hit = skillFile(cwd, args.path);
+            if (hit?.sidecar) return `${hit.file} 记着技能文件是不是你上次写的，改它要主人确认`;
+            const file = hit?.file;
             const now = file && sha(file);
             if (!file || now === undefined || now === recorded(file)) return t.ask?.(args, cwd);
             return `${file} 不是你上次写的样子（主人手改过，或是主人自己建的），覆盖要主人确认`;
           },
           async execute(args: { path?: unknown }, ctx) {
             const out = await t.execute(args, ctx);
-            const file = skillFile(ctx.cwd, args.path);
+            const hit = skillFile(ctx.cwd, args.path);
+            const file = hit && !hit.sidecar ? hit.file : undefined;
             const now = file && !out.isError ? sha(file) : undefined;
             if (file && now) {
               try {

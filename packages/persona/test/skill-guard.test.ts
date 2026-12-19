@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { obj, str } from "@earendil-works/pi-schema";
@@ -58,6 +58,27 @@ describe("guardSkills", () => {
     expect(ask().kind).toBe("ask");
     expect(ask(join(dirname(file), "../ledger/SKILL.md")).kind).toBe("ask"); // 绕一下的路径也认
     expect(ask("main/skills/ledger/SKILL.md").kind).toBe("ask"); // 相对路径按工作目录解析
+  });
+
+  it("aliased paths to the same SKILL.md still ask: symlinked dir, /private on macOS, other letter case on case-insensitive disks", async () => {
+    const { root, file, ask } = await setup();
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, "主人自己写的技能");
+    const alias = `${root}-alias`;
+    await symlink(root, alias);
+    expect(ask(join(alias, "main", "skills", "ledger", "SKILL.md")).kind).toBe("ask");
+    if (process.platform === "darwin") {
+      if (root.startsWith("/var/")) expect(ask(`/private${file}`).kind).toBe("ask");
+      expect(ask(join(root, "main", "skills", "ledger", "skill.md")).kind).toBe("ask");
+      expect(ask(join(root, "main", "Skills", "ledger", "SKILL.MD")).kind).toBe("ask");
+    }
+  });
+
+  it("the hash sidecar itself can't be written by the model without asking", async () => {
+    const { file, run, ask } = await setup();
+    await run("v1");
+    expect(ask(join(dirname(file), ".harness-written")).kind).toBe("ask");
+    expect(ask(join(dirname(file), "../../skills/new/.harness-written")).kind).toBe("ask");
   });
 
   it("a failed write doesn't count as the harness's version", async () => {
