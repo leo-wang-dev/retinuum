@@ -13,6 +13,7 @@
 | 发消息 | `POST /ilink/bot/sendmessage` | 带这个人最近一条消息给的 `context_token` |
 | 输入中 | `getconfig` 拿 `typing_ticket` → `sendtyping` status 1/2 | |
 | 附件 | CDN `…/c2c/download?encrypted_query_param=…` 或消息里的 `full_url` | AES-128-ECB 加密，下载后解密 |
+| 发文件 | `POST /ilink/bot/getuploadurl` → CDN `POST …/c2c/upload` → `sendmessage` | 见下面「发文件」 |
 
 - **只有私聊**。协议里没有回到群里的办法（YOS 也只做私聊）；带 `group_id` 的消息不处理。
 - **主人 = 扫码登录的那个人**（`ilink_user_id`）。不需要配主人 id，也不会「谁先私聊谁是主人」。
@@ -50,6 +51,17 @@
 | 服务端给的下载地址当可信 | 只认 https + `*.qq.com`，跳转也查 | 有 |
 | 图片存成 `.bin`，分身认不出 | 图片名一律 `image.jpg` | — |
 
+## 发文件（12-19）
+
+`send_file` 附上的文件，公共层发完这一轮的文字后逐个调 `sendFile(to, path)`（见 `docs/block8-decisions.md`「发文件」）。照 YOS `media-upload.mjs` / `media-crypto.mjs` / `api-client.mjs` 移过来：
+
+- **上传**（`api.ts` `sendFile`）：每个文件一把新的 16 字节 AES key，本地 AES-128-ECB 加密 → `getuploadurl`（`filekey`、`media_type` 图片 1 / 文件 3、`rawsize`、`rawfilemd5`、密文 `filesize`、`aeskey` hex、`no_need_thumb`）→ 密文 POST 到 CDN（服务端给的 `upload_full_url`，或用 `upload_param` + `filekey` 拼 `…/c2c/upload`），响应头 `x-encrypted-param` 就是下载参数 → `sendmessage` 带 `context_token` 发一条：图片（png/jpg/jpeg/gif/webp/bmp）是 `image_item`（`mid_size` = 密文大小），其余是 `file_item`（文件名、原文大小）。`aes_key` 写成「hex 字符串的 base64」，和收附件时认的一样。
+- **护栏**：上传地址只认 CDN 那台机器的 `/upload`、https、不带账号（YOS `trustedCdnUploadUrl`）。文件最大 100MB（YOS 同；`send_file` 自己限 30MB）。CDN 一次最多 2 分钟；5xx 和网络错误最多传 3 次（这时还没发消息，重传不会让对方收到两份），4xx 不重传。错误信息里不带凭证、key、上传地址（里面有加密参数）。
+- **额度和补发**（`connector.ts`）：一个文件算一条额度，和文字进同一个队——跟在这一轮文字后面，额度用完、`-2`、网络错误都把它（和后面的）记下来，等对方下一条消息按原顺序补发；不原地重试，不往公共层报错，所以渠道重启不会整条重发。记下来的是路径，补发时重新上传（不把 key 存盘）。
+- **本地文件发不了**（补发时已经删了、读不了、太大）：`WechatFileError`，还没碰平台、不占额度。换成一句「（文件 x 没发出去：原因）」照常发，不堵住后面的；只写文件名，不写路径。
+- 测试：加密/上传/发文件消息（解密 CDN 收到的密文和原文一致）、图片走图片消息、不受信的上传地址、CDN 重传规则、太大/读不了；连接器里文字后跟文件同一个 context_token、额度满了文件等下一条消息且重启不重发、上传失败下一条消息补发一次、文件没了换成说明。变异 7 个（去掉说明替换、绕过队列、不重传、4xx 也重传、不查上传域名、不查大小、图片当文件）都被测出来。
+- **限制**：「后面还有 N 段」只算文字（文件是公共层之后单独给的），文字正好用完额度时，后面的文件会默默等下一条消息。没在真微信上跑过：图片要不要缩略图（现在 `no_need_thumb`）、大文件和视频按文件发能不能打开，要真机确认。
+
 ## 怎么跑（给 Leo 统一测时用）
 
 ```
@@ -72,7 +84,6 @@ pnpm wechat --data ./data                  # 收发
 ## 没做的
 
 - **群聊**：协议不支持。
-- **发图片、文件**：公共渠道层只发文字（YOS 有 CDN 上传，`media-upload.mjs`）。要发附件得先在公共层加「回复带文件」。
 - **附件下载失败重试**：YOS 重试 2 次；这里失败就告诉模型「没下载下来」，让对方重发。
 - **`-14` 三振清凭证**：YOS 连续 3 次失效就删凭证回未绑定。这里一直每 5 分钟试一次并提示重新登录（删凭证也只是让人重新扫码）。
 - **多账号、管理端、健康状态、配额查询、兜底诊断话术**：YOS 的多账号管理和母机上报，这里用不上。兜底诊断话术（发送失败再发一条「⚠️ 发送失败」）本身也吃额度，没做。

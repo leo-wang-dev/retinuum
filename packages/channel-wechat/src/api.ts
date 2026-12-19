@@ -4,15 +4,20 @@
  * - 收消息：长轮询 getupdates（游标 get_updates_buf）。
  * - 发消息：sendmessage，带上这个人最近一条消息给的 context_token（没有也照发，平台决定放不放）。
  * - 附件：CDN 上的文件是 AES-128-ECB 加密的，下载后解密。
+ * - 发文件：本地加密（每个文件一把新 key）→ getuploadurl → 传到 CDN 拿下载参数 → sendmessage 发图片/文件消息（YOS media-upload.mjs）。
  * 只做私聊：协议里没有群聊回复的办法（YOS 也只做了私聊）。
  */
-import { createDecipheriv, randomBytes, randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { basename, extname } from "node:path";
 
 const DEFAULT_BASE = "https://ilinkai.weixin.qq.com";
 const DEFAULT_CDN = "https://novac2c.cdn.weixin.qq.com/c2c";
 const CHANNEL_VERSION = "2.4.6"; // YOS 实测可用的协议版本
 const CLIENT_VERSION = String((2 << 16) | (4 << 8) | 6);
+/** 发出去的文件最大多少（YOS 100MB；send_file 工具本身限 30MB）。 */
+const MAX_UPLOAD = 100 * 1024 * 1024;
+const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
 
 /** 微信接口返回了错误码（请求到了、被拒了）。-2：拒发（会话过期或额度用完，要等对方再发一条）；-14：登录失效。 */
 export class WechatError extends Error {
@@ -23,6 +28,9 @@ export class WechatError extends Error {
     super(message);
   }
 }
+
+/** 本地文件发不了（读不了、太大）：重试没用。消息里不带路径。 */
+export class WechatFileError extends Error {}
 
 /** CDN 上一个附件：下载参数或完整地址，加解密的 key（消息里给的两种写法之一）。 */
 export interface WechatMedia {
@@ -37,6 +45,8 @@ export interface WechatMedia {
 export interface WechatApi {
   getUpdates(cursor: string, signal?: AbortSignal): Promise<{ msgs: any[]; cursor?: string }>;
   sendText(to: string, text: string, contextToken?: string): Promise<void>;
+  /** 上传一个本地文件并发出去（图片按图片发，其余按文件发）。本地的问题抛 WechatFileError。 */
+  sendFile(to: string, path: string, contextToken?: string): Promise<void>;
   typingTicket(to: string, contextToken?: string): Promise<string | undefined>;
   sendTyping(to: string, ticket: string, on: boolean): Promise<void>;
   /** 下载并解密一个附件，最多 maxBytes（默认 50MB）。 */
@@ -60,7 +70,7 @@ const codeOf = (j: any): number | undefined => {
   return Number.isFinite(c) ? c : undefined;
 };
 
-export function createWechatApi(o: { token: string; baseUrl?: string; cdnBaseUrl?: string; fetch?: typeof fetch; timeoutMs?: number; stallMs?: number }): WechatApi {
+export function createWechatApi(o: { token: string; baseUrl?: string; cdnBaseUrl?: string; fetch?: typeof fetch; timeoutMs?: number; stallMs?: number; maxUploadBytes?: number }): WechatApi {
   const f = o.fetch ?? fetch;
   const base = (o.baseUrl || DEFAULT_BASE).replace(/\/+$/, "");
   const cdn = (o.cdnBaseUrl || DEFAULT_CDN).replace(/\/+$/, "");
@@ -101,23 +111,84 @@ export function createWechatApi(o: { token: string; baseUrl?: string; cdnBaseUrl
     throw new Error("附件地址跳转太多次");
   }
 
+  /** 服务端给的上传地址：只认 CDN 那台机器的 /upload，https（YOS trustedCdnUploadUrl）。 */
+  function uploadUrl(r: any, filekey: string): string {
+    const c = new URL(cdn);
+    let u: URL;
+    if (r.upload_full_url) u = new URL(String(r.upload_full_url));
+    else if (r.upload_param) {
+      u = new URL(`${cdn}/upload`);
+      u.searchParams.set("encrypted_query_param", String(r.upload_param));
+      u.searchParams.set("filekey", filekey);
+    } else throw new Error("微信上传：没给上传地址");
+    if (u.protocol !== "https:" || u.hostname !== c.hostname || (u.port && u.port !== "443") || u.pathname !== `${c.pathname.replace(/\/+$/, "")}/upload` || u.username || u.password) throw new Error(`上传地址不受信：${u.hostname}`);
+    return u.toString();
+  }
+
+  async function sendItem(to: string, item: object, contextToken?: string) {
+    await post("/ilink/bot/sendmessage", {
+      msg: {
+        from_user_id: "",
+        to_user_id: to,
+        client_id: `retinuum:${randomUUID()}`,
+        message_type: 2,
+        message_state: 2,
+        ...(contextToken ? { context_token: contextToken } : {}),
+        item_list: [item],
+      },
+    });
+  }
+
   return {
     async getUpdates(cursor, signal) {
       const j = await post("/ilink/bot/getupdates", { get_updates_buf: cursor }, 40_000, signal);
       return { msgs: Array.isArray(j.msgs) ? j.msgs : [], cursor: j.get_updates_buf || undefined };
     },
     async sendText(to, text, contextToken) {
-      await post("/ilink/bot/sendmessage", {
-        msg: {
-          from_user_id: "",
-          to_user_id: to,
-          client_id: `retinuum:${randomUUID()}`,
-          message_type: 2,
-          message_state: 2,
-          ...(contextToken ? { context_token: contextToken } : {}),
-          item_list: [{ type: 1, text_item: { text } }],
-        },
+      await sendItem(to, { type: 1, text_item: { text } }, contextToken);
+    },
+    async sendFile(to, path, contextToken) {
+      const name = basename(path);
+      const max = o.maxUploadBytes ?? MAX_UPLOAD;
+      const size = await stat(path).then((s) => (s.isFile() ? s.size : -1), () => -1);
+      if (size < 0) throw new WechatFileError("读不了这个文件");
+      if (size > max) throw new WechatFileError(`文件太大（超过 ${Math.floor(max / 1024 / 1024)}MB）`);
+      const plain = await readFile(path).catch(() => {
+        throw new WechatFileError("读不了这个文件");
       });
+      const image = IMAGE_EXT.has(extname(name).slice(1).toLowerCase());
+      const key = randomBytes(16);
+      const filekey = randomBytes(16).toString("hex");
+      const c = createCipheriv("aes-128-ecb", key, null);
+      const data = Buffer.concat([c.update(plain), c.final()]);
+      const r = await post("/ilink/bot/getuploadurl", {
+        filekey,
+        media_type: image ? 1 : 3,
+        to_user_id: to,
+        rawsize: plain.length,
+        rawfilemd5: createHash("md5").update(plain).digest("hex"),
+        filesize: data.length,
+        no_need_thumb: true,
+        aeskey: key.toString("hex"),
+      });
+      const url = uploadUrl(r, filekey);
+      // 传 CDN 还没发消息，重传不会让对方收到两份：5xx、网络错误最多传 3 次；4xx 不重传。地址里有加密参数，不打出来
+      let param: string | null = null;
+      for (let i = 1; ; i++) {
+        let status = 0;
+        try {
+          const res = await f(url, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: data, signal: AbortSignal.timeout(120_000) });
+          status = res.status;
+          if (!res.ok) throw new Error(`微信 CDN 上传：HTTP ${res.status}`);
+          param = res.headers.get("x-encrypted-param");
+          if (!param) throw new Error("微信 CDN 上传：没给下载参数");
+          break;
+        } catch (err) {
+          if (i >= 3 || (status > 0 && status < 500)) throw err;
+        }
+      }
+      const media = { encrypt_query_param: param, aes_key: Buffer.from(key.toString("hex")).toString("base64"), encrypt_type: 1 };
+      await sendItem(to, image ? { type: 2, image_item: { media, mid_size: data.length } } : { type: 4, file_item: { media, file_name: name, len: String(plain.length) } }, contextToken);
     },
     async typingTicket(to, contextToken) {
       const j = await post("/ilink/bot/getconfig", { ilink_user_id: to, ...(contextToken ? { context_token: contextToken } : {}) }, 10_000);
