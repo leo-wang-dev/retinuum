@@ -26,6 +26,7 @@ export type ClientMsg =
   | { id: number; type: "new-persona"; persona: string; instructions: string }
   /** 主人才能读：有哪些线、某条线的日志（控制台用）。 */
   | { id: number; type: "threads" }
+  | { id: number; type: "status" }
   | { id: number; type: "history"; persona: string; thread: string; before?: number; limit?: number };
 
 export type ServerMsg =
@@ -266,6 +267,7 @@ export async function serveGateway(
       return void (await home.newPersona(m.persona, m.instructions));
     }
     if (m.type === "threads") return listThreads(home.dataDir);
+    if (m.type === "status") return home.spend ? await home.spend() : undefined;
     if (m.type === "history") {
       if (!ID.test(m.persona) || !ID.test(m.thread)) throw new Error("history 要 persona 和 thread");
       return readHistory(home.dataDir, m.persona, m.thread, m.before, m.limit);

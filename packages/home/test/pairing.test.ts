@@ -1,0 +1,41 @@
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { describe, expect, it } from "vitest";
+import { connectGateway, createPairing, openClients, pairRoute, redeemPairing, serveGateway, startHome } from "../src/index.ts";
+
+describe("device pairing", () => {
+  it("a one-time code becomes the device's own owner token; the code works once, expires after 10 minutes, and the device can be revoked alone", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-pair-"));
+    const clients = openClients(data, "owner-token");
+    const code = createPairing(data, "iphone");
+    expect(redeemPairing(data, clients, "wrong")).toBeUndefined();
+    const r = redeemPairing(data, clients, code)!;
+    expect(r.name).toBe("iphone");
+    expect(clients.check(r.token)).toMatchObject({ name: "iphone", role: "owner" });
+    expect(redeemPairing(data, clients, code)).toBeUndefined(); // 只能用一次
+    const old = createPairing(data, "ipad", Date.now() - 11 * 60_000);
+    expect(redeemPairing(data, clients, old)).toBeUndefined(); // 过期
+    clients.revoke("iphone");
+    expect(clients.check(r.token)).toBeUndefined();
+  });
+
+  it("POST /pair over the gateway: the token connects as owner; bad codes count toward the 429 limit", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-pair-"));
+    const home = await startHome({ data, ownerId: "leo", llm: { modelId: "f", contextWindow: 1e5, maxOutput: 1000, call: async () => fauxAssistantMessage("好") } });
+    const clients = openClients(data, "owner-token");
+    const gw = await serveGateway(home, { token: "owner-token", clients, routes: [pairRoute(data, clients)] });
+    const base = `http://127.0.0.1:${gw.port}`;
+    const code = createPairing(data, "laptop");
+    const res = await fetch(`${base}/pair`, { method: "POST", body: JSON.stringify({ code }) });
+    const { token } = (await res.json()) as { token: string };
+    const c = await connectGateway(`ws://127.0.0.1:${gw.port}`, token);
+    expect(c.dataDir).toBe(data); // owner 才拿得到
+    await c.stop();
+    for (let i = 0; i < 20; i++) expect((await fetch(`${base}/pair`, { method: "POST", body: JSON.stringify({ code: `x${i}` }) })).status).toBe(401);
+    expect((await fetch(`${base}/pair`, { method: "POST", body: JSON.stringify({ code: createPairing(data, "late") }) })).status).toBe(429);
+    await gw.close();
+    await home.stop();
+  });
+});

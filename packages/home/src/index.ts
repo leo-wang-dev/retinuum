@@ -106,6 +106,8 @@ export interface Home {
   pending(): Approval[];
   /** 数据目录（网关的；渠道据此核对 --data）。 */
   dataDir?: string;
+  /** 今天一家子花了多少、每天上限多少（控制台显示）。 */
+  spend?(): Promise<{ todayUsd: number; dailyUsd: number }>;
   /** 最近做完的轮（最近 200 个，加上最近 500 个要推给主人的）：渠道重启后据此补发没发出去的回复。 */
   recentTurns(): TurnDone[];
   subscribe(fn: (e: HomeEvent) => void): () => void;
@@ -397,6 +399,7 @@ export async function startHome(o: HomeOptions): Promise<Home> {
     pending: () => [...approvals],
     recentTurns: () => [...recent],
     dataDir: o.data,
+    spend: async () => ({ todayUsd: await spent(), dailyUsd: o.dailyUsd ?? 5 }),
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -419,3 +422,4 @@ export async function startHome(o: HomeOptions): Promise<Home> {
 export * from "./gateway.ts";
 export * from "./boot.ts";
 export * from "./clients.ts";
+export * from "./pairing.ts";
