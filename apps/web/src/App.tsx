@@ -21,20 +21,13 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { Blob } from "./Blob.tsx";
 import { conversation, personas, spend, type Item, type Persona } from "./mock.ts";
 
 const cx = (...c: (string | false | undefined)[]) => c.filter(Boolean).join(" ");
 
-/** 分身头像：每个分身一个颜色，写名字的第一个字。 */
-function Avatar({ p, size = 36 }: { p: Pick<Persona, "name" | "hue">; size?: number }) {
-  return (
-    <div
-      className="flex shrink-0 items-center justify-center rounded-full font-semibold text-white"
-      style={{ width: size, height: size, fontSize: size * 0.42, background: `linear-gradient(140deg, hsl(${p.hue} 85% 62%), hsl(${p.hue + 25} 75% 48%))` }}
-    >
-      {p.name.slice(0, 1)}
-    </div>
-  );
+function Avatar({ p, size = 36, busy }: { p: Pick<Persona, "id" | "hue">; size?: number; busy?: boolean }) {
+  return <Blob id={p.id} hue={p.hue} size={size} mood={busy ? "thinking" : "idle"} />;
 }
 
 function IconButton({ children, label, onClick }: { children: ReactNode; label: string; onClick?: () => void }) {
@@ -67,7 +60,7 @@ function Sidebar({ active, onPick, onSettings }: { active: string; onPick: (id: 
             onClick={() => onPick(p.id)}
             className={cx("flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition", active === p.id ? "bg-[var(--surface-2)]" : "hover:bg-[var(--surface)]")}
           >
-            <Avatar p={p} />
+            <Avatar p={p} busy={p.busy} />
             <div className="min-w-0 flex-1">
               <div className="flex items-baseline justify-between gap-2">
                 <span className="truncate text-[14px] font-medium">{p.name}</span>
@@ -215,7 +208,7 @@ function Chat({ persona, onMenu }: { persona: Persona; onMenu: () => void }) {
         </span>
         <div className="flex-1" />
         <div className="flex items-center gap-2 rounded-full border border-[var(--line)] py-1 pl-1 pr-3 shadow-sm">
-          <Avatar p={persona} size={24} />
+          <Avatar p={persona} size={26} busy={persona.busy} />
           <span className="text-[14px] font-medium">{persona.name}</span>
         </div>
         <div className="flex-1" />
@@ -223,10 +216,20 @@ function Chat({ persona, onMenu }: { persona: Persona; onMenu: () => void }) {
       </header>
       <div className="flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-[760px] flex-col gap-5 px-4 py-4">
-          <div className="text-center text-[12px] text-[var(--fg-3)]">今天 22:28</div>
-          {conversation.map((m, i) => (
-            <Message key={i} item={m} />
-          ))}
+          {persona.id === "main" ? (
+            <>
+              <div className="text-center text-[12px] text-[var(--fg-3)]">今天 22:28</div>
+              {conversation.map((m, i) => (
+                <Message key={i} item={m} />
+              ))}
+            </>
+          ) : (
+            <div className="flex flex-col items-center gap-4 pt-[18vh] text-center">
+              <Avatar p={persona} size={96} />
+              <div className="text-[22px] font-semibold tracking-tight">{persona.name}</div>
+              <div className="max-w-[360px] text-[14px] text-[var(--fg-2)]">{persona.intro}</div>
+            </div>
+          )}
         </div>
       </div>
       <Composer name={persona.name} />
