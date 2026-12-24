@@ -327,7 +327,7 @@ function Spend({ gw, personas, ready }: { gw: Gateway; personas: Persona[]; read
           <div className="mb-1 text-[13px] text-[var(--fg-2)]">今天全家</div>
           <div className="mb-2 text-[28px] font-semibold tracking-tight">${s.todayUsd.toFixed(2)}</div>
           <div className="mb-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-2)]">
-            <div className="h-full rounded-full bg-[var(--fg)]" style={{ width: `${Math.min(100, (s.todayUsd / s.dailyUsd) * 100)}%` }} />
+            <div className="h-full rounded-full bg-[var(--fg)]" style={{ width: `${s.dailyUsd > 0 ? Math.min(100, (s.todayUsd / s.dailyUsd) * 100) : 100}%` }} />
           </div>
           <div className="mb-6 text-[12.5px] text-[var(--fg-2)]">每天上限 ${s.dailyUsd}，到了当天就停</div>
         </>
@@ -350,7 +350,7 @@ function Qr({ text }: { text: string }) {
   return <img alt="配对二维码" className="h-44 w-44 rounded-xl border border-[var(--line)] bg-white p-2" src={q.createDataURL(5, 0)} />;
 }
 
-function Devices({ gw }: { gw: Gateway }) {
+function Devices({ gw, self }: { gw: Gateway; self: string }) {
   const [conns, setConns] = useState<Conn[]>([]);
   const [name, setName] = useState("");
   const [link, setLink] = useState("");
@@ -359,6 +359,8 @@ function Devices({ gw }: { gw: Gateway }) {
   useEffect(() => void gw.call<Conn[]>({ type: "clients" }).then(setConns, () => {}), []);
   const add = async (e: FormEvent) => {
     e.preventDefault();
+    if (name.trim() === self) return setMsg("这是现在这台设备的名字：用它配对会把这台顶下线。换个名字。");
+    if (conns.some((c) => c.role === "owner" && c.name === name.trim()) && !confirm(`${name.trim()} 现在连着：新设备配对后它会被顶下线。继续？`)) return;
     try {
       const r = await gw.call({ type: "pair-device", name: name.trim() });
       setLink(`${location.origin}/pair#${r.code}`);
@@ -463,7 +465,7 @@ export function Settings({ gw, ready, personas, tab: start, persona, onClose, on
             {tab === "channels" && <Channels gw={gw} />}
             {tab === "vault" && <Vault gw={gw} personas={personas} />}
             {tab === "spend" && <Spend gw={gw} personas={personas} ready={ready} />}
-            {tab === "devices" && <Devices gw={gw} />}
+            {tab === "devices" && <Devices gw={gw} self={ready.client} />}
           </div>
         </div>
       </div>

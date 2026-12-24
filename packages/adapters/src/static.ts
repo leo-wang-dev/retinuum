@@ -37,7 +37,7 @@ export function staticRoute(dir: string): Route {
       "content-security-policy": CSP,
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
-      "cache-control": /\.[0-9a-f]{8,}\./.test(real) ? "public, max-age=31536000, immutable" : "no-cache",
+      "cache-control": /\.[0-9a-f]{8,}\./.test(real) || real.startsWith(join(root, "assets") + sep) ? "public, max-age=31536000, immutable" : "no-cache",
     });
     ctx.res.end(ctx.req.method === "HEAD" ? undefined : readFileSync(real));
     return true;

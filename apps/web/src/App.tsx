@@ -1,6 +1,6 @@
 // 主人界面：左边分身，右边对话；设置在弹窗里。手机上左栏收成抽屉。
 import { ChevronRight, PanelLeftClose, PanelLeftOpen, Plug, Settings as Cog, SquarePen } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Chat } from "./Chat.tsx";
 import { connect, nameOf, namesOf, pair, PROTOCOL, TOKEN, type Approval, type ConnState, type Gateway, type Key, type Ready } from "./gateway.ts";
 import { Orb } from "./Orb.tsx";
@@ -80,11 +80,14 @@ function Sidebar(props: {
           const on = active.persona === p.id;
           const waits = pending.filter((a) => a.key.persona === p.id).length;
           const pv = previews[p.id];
-          const others = threads.filter((t) => t.persona === p.id && t.thread !== DM);
+          const listed = threads.filter((t) => t.persona === p.id && t.thread !== DM);
+          const waiting = [...new Set(pending.filter((a) => a.key.persona === p.id && a.key.thread !== DM).map((a) => a.key.thread))];
+          const others = [...waiting.map((thread) => listed.find((t) => t.thread === thread) ?? { persona: p.id, thread, updated: "" }), ...listed.filter((t) => !waiting.includes(t.thread)).slice(0, Math.max(0, 8 - waiting.length))];
+          const target = pending.some((a) => a.key.persona === p.id && a.key.thread === DM) || !waiting.length ? DM : waiting[0]!;
           const badge = waits || unread[p.id];
           return (
             <div key={p.id}>
-              <button onClick={() => onPick({ persona: p.id, thread: DM })} className={cx("flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition", on && active.thread === DM ? "bg-[var(--surface-2)]" : "hover:bg-[var(--surface)]")}>
+              <button onClick={() => onPick({ persona: p.id, thread: on ? DM : target })} className={cx("flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition", on && active.thread === DM ? "bg-[var(--surface-2)]" : "hover:bg-[var(--surface)]")}>
                 <Orb id={p.id} size={38} busy={busy[p.id]} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline justify-between gap-2">
@@ -140,12 +143,17 @@ export function App() {
   const [drawer, setDrawer] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const ready = st.ready;
+  const [epoch, setEpoch] = useState(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
 
   // 连上（含重连）：分身、在等的审批、各分身最近一句、有哪些对话
   useEffect(() => {
     if (!ready || !gw) return;
     setPersonas(ready.personas);
     setPending(ready.pending);
+    setBusy({}); // 断线期间的 turn/end 收不到：各对话重新拉历史时再算
+    setEpoch((n) => n + 1);
     const pv: Record<string, { text: string; ts?: string }> = {};
     for (const t of ready.recent) if (t.key.thread === DM && t.text) pv[t.key.persona] = { text: t.text };
     void gw.call<ThreadInfo[]>({ type: "threads" }).then(
@@ -178,14 +186,21 @@ export function App() {
         if (ev.type === "turn-done" && ev.turn.key.thread === DM && ev.turn.text) {
           const p = ev.turn.key.persona;
           setPreviews((x) => ({ ...x, [p]: { text: ev.turn.text, ts: new Date().toISOString() } }));
-          setActive((cur) => {
-            if (cur.persona !== p || cur.thread !== DM || document.hidden) setUnread((u) => ({ ...u, [p]: (u[p] ?? 0) + 1 }));
-            return cur;
-          });
+          const cur = activeRef.current;
+          if (cur.persona !== p || cur.thread !== DM || document.hidden) setUnread((u) => ({ ...u, [p]: (u[p] ?? 0) + 1 }));
         }
       }),
     [gw],
   );
+
+  useEffect(() => {
+    const f = () => {
+      const cur = activeRef.current;
+      if (!document.hidden && cur.thread === DM) setUnread((u) => (u[cur.persona] ? { ...u, [cur.persona]: 0 } : u));
+    };
+    document.addEventListener("visibilitychange", f);
+    return () => document.removeEventListener("visibilitychange", f);
+  }, []);
 
   if (!token || st.unauthorized) return <Login error={st.error} />;
   if (!ready || !gw) return <div className="flex h-full items-center justify-center text-[13px] text-[var(--fg-3)]">{st.offline ? "连不上网关，在重试…" : "连接中…"}</div>;
@@ -227,6 +242,7 @@ export function App() {
         <Chat
           key={`${active.persona}/${active.thread}`}
           gw={gw}
+          epoch={epoch}
           tkey={{ ...active, trust: ready.owner }}
           title={active.thread === DM ? name : `${name} · ${active.thread}`}
           intro={intro}

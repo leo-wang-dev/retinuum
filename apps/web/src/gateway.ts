@@ -25,6 +25,7 @@ export interface Ev {
 export interface Ready {
   protocol: number;
   role: string;
+  client: string;
   owner: unknown;
   personas: { id: string; instructions: string }[];
   pending: Approval[];

@@ -1,6 +1,6 @@
 // 一条对话：历史 + 实时事件 → 你的消息、分身的回复（工具步骤折成一行）、审批卡、停下的原因。
 import { ArrowUp, ChevronRight, Globe, Menu, ShieldCheck, Sparkles, Square, Wrench } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Approval, Ev, Gateway, Key } from "./gateway.ts";
@@ -42,6 +42,9 @@ type Block =
   | { k: string; kind: "assistant"; text: string; steps: Step[] }
   | { k: string; kind: "steps"; steps: Step[] }
   | { k: string; kind: "approval"; seq: number; name: string; args: unknown; reason: string; answer?: string };
+
+// 回复里的链接新开一页（不离开控制台）
+const mdComponents = { a: (p: ComponentProps<"a">) => <a {...p} target="_blank" rel="noopener noreferrer" /> };
 
 const textOf = (content: any) => (Array.isArray(content) ? content.filter((c) => c.type === "text").map((c) => c.text).join("") : "");
 
@@ -96,7 +99,7 @@ function Steps({ steps }: { steps: Step[] }) {
 }
 
 const ASK_TITLE: Record<string, string> = { write: "要写文件", edit: "要改文件", bash: "要跑命令", send: "要发消息", send_file: "要发文件", web_fetch: "要访问网页", routine: "要设定时任务" };
-const ANSWER_LABEL: Record<string, string> = { once: "你同意了这一次", always: "你同意了，以后同类的不再问", deny: "你没同意" };
+const ANSWER_LABEL: Record<string, string> = { once: "你同意了这一次", always: "你同意了，以后同类的不再问", deny: "你没同意", expired: "没等到回答，过期了", aborted: "这一轮停了，没用上" };
 
 function ApprovalCard({ b, pending, gw }: { b: Extract<Block, { kind: "approval" }>; pending?: Approval; gw: Gateway }) {
   const [busy, setBusy] = useState(false);
@@ -176,7 +179,7 @@ function Composer({ placeholder, busy, onSend, onStop }: { placeholder: string; 
   );
 }
 
-export function Chat({ gw, tkey, title, intro, pending, readOnly, onMenu, onBusy }: { gw: Gateway; tkey: Key; title: string; intro?: string; pending: Approval[]; readOnly?: boolean; onMenu: () => void; onBusy: (busy: boolean) => void }) {
+export function Chat({ gw, epoch, tkey, title, intro, pending, readOnly, onMenu, onBusy }: { gw: Gateway; epoch: number; tkey: Key; title: string; intro?: string; pending: Approval[]; readOnly?: boolean; onMenu: () => void; onBusy: (busy: boolean) => void }) {
   const [events, setEvents] = useState<Ev[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [stream, setStream] = useState("");
@@ -198,7 +201,7 @@ export function Chat({ gw, tkey, title, intro, pending, readOnly, onMenu, onBusy
         if (ev.event.type === "llm/response" || ev.event.type === "turn/end") setStream("");
       } else if (ev.type === "delta" && ev.delta.type === "text") setStream((s) => s + ev.delta.text);
     });
-  }, [gw, tkey.persona, tkey.thread]);
+  }, [gw, epoch, tkey.persona, tkey.thread]);
   const list = useMemo(() => blocks(events), [events]);
   const busy = useMemo(() => {
     let b = false;
@@ -206,7 +209,7 @@ export function Chat({ gw, tkey, title, intro, pending, readOnly, onMenu, onBusy
     else if (e.type === "turn/end") b = false;
     return b;
   }, [events]);
-  useEffect(() => onBusy(busy), [busy]);
+  useEffect(() => void (loaded && onBusy(busy)), [busy, loaded]);
   useEffect(() => bottom.current?.scrollIntoView({ block: "end" }), [list.length, stream, loaded]);
   const mine = pending.filter((a) => a.key.persona === tkey.persona && a.key.thread === tkey.thread);
   const send = async (text: string) => {
@@ -269,14 +272,14 @@ export function Chat({ gw, tkey, title, intro, pending, readOnly, onMenu, onBusy
               <div key={b.k} className="max-w-[680px]">
                 {b.steps.length > 0 && <Steps steps={b.steps} />}
                 <div className="md break-words rounded-3xl bg-[var(--surface)] px-5 py-3.5">
-                  <Markdown remarkPlugins={[remarkGfm]}>{b.text}</Markdown>
+                  <Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{b.text}</Markdown>
                 </div>
               </div>
             );
           })}
           {stream && (
             <div className="md max-w-[680px] break-words rounded-3xl bg-[var(--surface)] px-5 py-3.5">
-              <Markdown remarkPlugins={[remarkGfm]}>{stream}</Markdown>
+              <Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{stream}</Markdown>
             </div>
           )}
           {busy && !stream && (
