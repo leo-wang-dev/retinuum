@@ -21,13 +21,46 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Blob } from "./Blob.tsx";
+import { Blob, type AvatarStyle } from "./Blob.tsx";
 import { conversation, personas, spend, type Item, type Persona } from "./mock.ts";
 
 const cx = (...c: (string | false | undefined)[]) => c.filter(Boolean).join(" ");
 
+// 样稿：#av=iris|orb|dots 切头像风格
+const avatarStyle = ((/av=(\w+)/.exec(location.hash)?.[1] ?? "iris") as AvatarStyle);
+
 function Avatar({ p, size = 36, busy }: { p: Pick<Persona, "id" | "hue">; size?: number; busy?: boolean }) {
-  return <Blob id={p.id} hue={p.hue} size={size} mood={busy ? "thinking" : "idle"} />;
+  return <Blob id={p.id} hue={p.hue} size={size} mood={busy ? "thinking" : "idle"} variant={avatarStyle} />;
+}
+
+/** 样稿：三种头像并排给主人挑（#avatars） */
+function Gallery() {
+  const styles: [AvatarStyle, string, string][] = [
+    ["iris", "虹膜", "一只会呼吸的眼睛：纹理慢慢转，瞳孔一缩一放、跟着鼠标，偶尔眨眼。呼应 Retinuum（视网膜）"],
+    ["orb", "光球", "一团流动的彩色光，干活时转快、发亮"],
+    ["dots", "点阵", "3×3 圆点此起彼伏地呼吸，干活时像波浪一样扫过去；抽象、没有脸"],
+  ];
+  return (
+    <div className="mx-auto max-w-[980px] space-y-6 p-10">
+      {styles.map(([v, name, note]) => (
+        <a key={v} href={`#av=${v}`} onClick={() => setTimeout(() => location.reload())} className="block rounded-3xl border border-[var(--line)] p-6 transition hover:bg-[var(--surface)]">
+          <div className="mb-1 text-[17px] font-semibold">{name}</div>
+          <div className="mb-5 text-[13px] text-[var(--fg-2)]">{note}</div>
+          <div className="flex items-end gap-8">
+            <Blob id="main" hue={222} size={96} variant={v} />
+            <Blob id="main" hue={222} size={96} variant={v} mood="thinking" />
+            {personas.slice(1).map((p) => (
+              <Blob key={p.id} id={p.id} hue={p.hue} size={44} variant={v} />
+            ))}
+          </div>
+          <div className="mt-2 flex gap-8 text-[12px] text-[var(--fg-3)]">
+            <span className="w-24 text-center">平时</span>
+            <span className="w-24 text-center">在干活</span>
+          </div>
+        </a>
+      ))}
+    </div>
+  );
 }
 
 function IconButton({ children, label, onClick }: { children: ReactNode; label: string; onClick?: () => void }) {
@@ -377,6 +410,7 @@ export function App() {
   useEffect(() => setSettings(settingsTab), [settingsTab]);
   useEffect(() => void document.documentElement.classList.toggle("dark", dark), [dark]);
   const persona = personas.find((p) => p.id === active)!;
+  if (hash.includes("avatars")) return <Gallery />;
   return (
     <div className="flex h-full">
       <div className="hidden md:block">

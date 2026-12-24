@@ -48,40 +48,56 @@ body { background: var(--bg); color: var(--fg); -webkit-font-smoothing: antialia
 .md strong { font-weight: 600; }
 
 /* ---------- 分身头像（Blob.tsx） ---------- */
-.blob { position: relative; width: var(--size); height: var(--size); flex-shrink: 0; }
-.blob-body {
-  position: absolute; inset: 0;
-  background: radial-gradient(120% 120% at 30% 25%, var(--c1), var(--c2));
-  box-shadow: inset 0 calc(var(--size) * -0.06) calc(var(--size) * 0.12) rgba(0,0,0,0.12), inset 0 calc(var(--size) * 0.05) calc(var(--size) * 0.1) rgba(255,255,255,0.35);
-  border-radius: 46% 54% 52% 48% / 50% 46% 54% 50%;
-  animation: blob-morph var(--morph) ease-in-out var(--morph-delay) infinite;
+.av { position: relative; width: var(--size); height: var(--size); flex-shrink: 0; border-radius: 999px; overflow: hidden; isolation: isolate; }
+
+/* 虹膜 */
+.iris { background: radial-gradient(circle at 50% 45%, #fff 0 58%, #eef0f3 70%, #d9dde3 100%); box-shadow: inset 0 0 0 1px rgba(0,0,0,0.06); }
+.iris-look { position: absolute; inset: 0; transition: transform 0.3s ease-out; }
+.iris-ring {
+  position: absolute; inset: 16%; border-radius: 999px;
+  background:
+    radial-gradient(circle, transparent 0 34%, rgba(0,0,0,0.25) 70%, rgba(0,0,0,0.45) 100%),
+    repeating-conic-gradient(from 0deg, var(--c1) 0deg 9deg, var(--c2) 9deg 14deg, var(--c3) 14deg 20deg);
+  animation: iris-spin var(--slow) linear var(--d1) infinite;
 }
-.blob-eyes {
-  position: absolute; left: 50%; top: 46%; display: flex; gap: calc(var(--size) * var(--gap));
-  translate: -50% -50%; transition: transform 0.25s ease-out;
+.iris-pupil {
+  position: absolute; left: 50%; top: 50%; width: 26%; height: 26%; border-radius: 999px; background: #121316;
+  translate: -50% -50%; animation: iris-breathe 4.5s ease-in-out var(--d2) infinite;
 }
-.blob-eye {
-  width: calc(var(--size) * 0.13); height: calc(var(--size) * 0.2); border-radius: 999px; background: #fff;
-  box-shadow: 0 0 calc(var(--size) * 0.04) rgba(0,0,0,0.12);
-  animation: blob-blink var(--blink) ease-in-out var(--blink-delay) infinite;
+.iris-glint { position: absolute; left: 56%; top: 30%; width: 13%; height: 13%; border-radius: 999px; background: rgba(255,255,255,0.9); }
+.iris-lid {
+  position: absolute; inset: 0; background: hsl(var(--h) 25% 88%); transform-origin: top; scale: 1 0;
+  animation: iris-blink var(--blink) ease-in-out var(--d1) infinite;
 }
-@keyframes blob-morph {
-  0%, 100% { border-radius: 46% 54% 52% 48% / 50% 46% 54% 50%; scale: 1 1; }
-  33% { border-radius: 55% 45% 47% 53% / 45% 55% 45% 55%; scale: 1.03 0.97; }
-  66% { border-radius: 48% 52% 56% 44% / 54% 48% 52% 46%; scale: 0.98 1.02; }
-}
-@keyframes blob-blink {
-  0%, 92%, 100% { scale: 1 1; }
-  95% { scale: 1 0.1; }
-}
-/* 在干活：往上看、轻轻弹、眼睛左右扫 */
-.blob-thinking .blob-body { animation: blob-morph 2.4s ease-in-out infinite, blob-bounce 1.2s ease-in-out infinite; }
-.blob-thinking .blob-eyes { animation: blob-scan 2.4s ease-in-out infinite; }
-@keyframes blob-bounce { 0%, 100% { translate: 0 0; } 50% { translate: 0 calc(var(--size) * -0.05); } }
-@keyframes blob-scan {
-  0%, 100% { transform: translate(calc(var(--size) * -0.05), calc(var(--size) * -0.06)); }
-  50% { transform: translate(calc(var(--size) * 0.05), calc(var(--size) * -0.06)); }
-}
+.dark .iris { background: radial-gradient(circle at 50% 45%, #f4f4f4 0 58%, #d5d7db 100%); }
+.dark .iris-lid { background: hsl(var(--h) 15% 22%); }
+@keyframes iris-spin { to { rotate: 360deg; } }
+@keyframes iris-breathe { 0%, 100% { scale: 1; } 50% { scale: 1.25; } }
+@keyframes iris-blink { 0%, 93%, 100% { scale: 1 0; } 96% { scale: 1 1; } }
+.iris.av-thinking .iris-ring { animation-duration: 1.6s; }
+.iris.av-thinking .iris-pupil { animation: iris-focus 1.2s ease-in-out infinite; }
+.iris.av-thinking .iris-look { animation: iris-scan 2.4s ease-in-out infinite; }
+@keyframes iris-focus { 0%, 100% { scale: 0.75; } 50% { scale: 1.15; } }
+@keyframes iris-scan { 0%, 100% { transform: translate(calc(var(--size) * -0.08), 0); } 50% { transform: translate(calc(var(--size) * 0.08), 0); } }
+
+/* 光球 */
+.orb { background: hsl(var(--h) 70% 30%); box-shadow: 0 0 calc(var(--size) * 0.25) hsl(var(--h) 90% 60% / 0.35); }
+.orb-a, .orb-b { position: absolute; inset: -30%; border-radius: 999px; filter: blur(calc(var(--size) * 0.12)); }
+.orb-a { background: conic-gradient(from 0deg, var(--c1), var(--c3), var(--c2), var(--c1)); animation: iris-spin var(--slow) linear var(--d1) infinite; }
+.orb-b { inset: 5%; background: radial-gradient(circle at 35% 35%, hsl(var(--h) 100% 85% / 0.9), transparent 55%); animation: orb-drift 5s ease-in-out var(--d2) infinite alternate; }
+.orb-shine { position: absolute; inset: 0; border-radius: 999px; background: radial-gradient(circle at 30% 22%, rgba(255,255,255,0.7), transparent 30%); }
+@keyframes orb-drift { 0% { translate: -12% -8%; scale: 0.9; } 100% { translate: 14% 12%; scale: 1.1; } }
+.orb.av-thinking .orb-a { animation-duration: 1.4s; }
+.orb.av-thinking { animation: orb-pulse 1.2s ease-in-out infinite; }
+@keyframes orb-pulse { 0%, 100% { box-shadow: 0 0 calc(var(--size) * 0.15) hsl(var(--h) 90% 60% / 0.3); } 50% { box-shadow: 0 0 calc(var(--size) * 0.45) hsl(var(--h) 90% 60% / 0.7); } }
+
+/* 点阵 */
+.dots { display: grid; grid-template-columns: repeat(3, 1fr); gap: calc(var(--size) * 0.09); padding: calc(var(--size) * 0.2); border-radius: 30%; background: linear-gradient(145deg, var(--c1), var(--c2)); }
+.dot { border-radius: 999px; background: #fff; animation: dot-breathe 3.2s ease-in-out infinite; animation-delay: calc(var(--o) * -3.2s); }
+@keyframes dot-breathe { 0%, 100% { opacity: 0.35; scale: 0.6; } 50% { opacity: 1; scale: 1; } }
+.dots.av-thinking .dot { animation: dot-wave 0.9s ease-in-out infinite; animation-delay: calc(var(--i) * 0.1s); }
+@keyframes dot-wave { 0%, 100% { opacity: 0.3; scale: 0.55; } 40% { opacity: 1; scale: 1.05; } }
+
 @media (prefers-reduced-motion: reduce) {
-  .blob-body, .blob-eye, .blob-eyes { animation: none !important; transition: none; }
+  .av, .av * { animation: none !important; transition: none !important; }
 }
