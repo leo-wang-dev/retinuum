@@ -202,3 +202,40 @@ describe("web_search", () => {
     expect(text(bin)).toContain("application/pdf");
   });
 });
+
+describe("web_fetch through an HTTP proxy (Clash fake-ip machines)", () => {
+  it("a fake-ip answer (198.18/15) goes through the proxy; a real internal answer is still refused", async () => {
+    const net = await import("node:net");
+    const site = createServer((_q, s) => s.end("hello via proxy"));
+    await new Promise<void>((r) => site.listen(0, "127.0.0.1", r));
+    const sitePort = (site.address() as AddressInfo).port;
+    const seen: string[] = [];
+    // 最小的 CONNECT 代理：不管请求哪个主机，都接到本机的 site（假装是代理替我们连了外网）
+    const proxy = createServer();
+    proxy.on("connect", (req, sock, head) => {
+      seen.push(req.url ?? "");
+      const up = net.connect(sitePort, "127.0.0.1", () => {
+        sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        up.write(head);
+        up.pipe(sock);
+        sock.pipe(up);
+      });
+    });
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+    const addrs: Record<string, string[]> = { "news.example": ["198.18.3.7"], "intranet.example": ["10.1.2.3"] };
+    const tool = webFetchTool({ proxy: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`, lookup: async (h) => addrs[h] ?? [] });
+    const text = (r: { content: { type: string; text?: string }[] }) => r.content.map((c) => c.text ?? "").join("");
+    const okRes = await tool.execute({ url: "http://news.example/a" }, ctx);
+    expect(text(okRes)).toContain("hello via proxy");
+    expect(seen[0]).toBe("news.example:80");
+    const bad = await tool.execute({ url: "http://intranet.example/" }, ctx);
+    expect(bad.isError).toBe(true);
+    expect(text(bad)).toContain("内网");
+    expect((await tool.execute({ url: "http://127.0.0.1:1/" }, ctx)).isError).toBe(true);
+    expect(seen).toHaveLength(1);
+    // 不走代理时假 IP 照旧拒
+    expect((await webFetchTool({ proxy: "", lookup: async (h) => addrs[h] ?? [] }).execute({ url: "http://news.example/a" }, ctx)).isError).toBe(true);
+    proxy.close();
+    site.close();
+  });
+});
