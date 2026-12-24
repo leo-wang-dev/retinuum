@@ -4,11 +4,12 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc -p .",
+    "typecheck": "tsc -p . && tsc -p apps/web",
     "rt-trace": "tsx packages/core/bin/trace.ts",
     "compact-eval": "tsx apps/compact-eval/src/main.ts",
     "chat": "tsx apps/chat/src/main.ts",
-    "gateway": "tsx apps/gateway/src/main.ts",
+    "gateway": "pnpm -s build:web && tsx apps/gateway/src/main.ts",
+    "build:web": "pnpm --filter @retinuum/web exec vite build --logLevel error",
     "feishu": "tsx apps/feishu/src/main.ts",
     "dingtalk": "tsx apps/dingtalk/src/main.ts",
     "wecom": "tsx apps/wecom/src/main.ts",
@@ -22,8 +23,7 @@
     "day-eval": "tsx apps/day-eval/src/main.ts",
     "desktop:dev": "pnpm --filter @retinuum/desktop dev",
     "desktop:build": "pnpm --filter @retinuum/desktop build",
-    "typecheck:mobile": "pnpm --filter @retinuum/mobile typecheck",
-    "typecheck:web": "tsc -p apps/web"
+    "typecheck:mobile": "pnpm --filter @retinuum/mobile typecheck"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

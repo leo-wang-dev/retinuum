@@ -1,5 +1,5 @@
 /**
- * 控制台的静态文件（apps/console/public），网关在 / 下提供。只读这个目录里的普通文件，
+ * 控制台的静态文件（apps/web 构建出的 dist），网关在 / 下提供。只读这个目录里的普通文件，
  * 带 CSP（只许同源脚本、不许被别的页面嵌）；index.html 不缓存（新版本协议对得上），带 hash 的资源长缓存。
  */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";

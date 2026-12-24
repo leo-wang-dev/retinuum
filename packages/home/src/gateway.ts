@@ -16,6 +16,7 @@ import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { join, resolve } from "node:path";
 import { gatewayToken } from "./boot.ts";
 import { openClients, RESERVED_PREFIXES, revoked, type ClientRecord, type ClientRole, type ClientScope, type Clients } from "./clients.ts";
+import { createPairing } from "./pairing.ts";
 import { parseCapabilities, type Devices, type NodeLink, type NodeResult } from "./devices.ts";
 import { CONNECTORS, type ChannelStatus } from "./connectors.ts";
 import { keepTurn, turnOf, type AnswerResult, type Approval, type Home, type HomeEvent, type TurnDone } from "./index.ts";
@@ -32,6 +33,8 @@ export type ClientMsg =
   | { id: number; type: "history"; persona: string; thread: string; before?: number; limit?: number }
   /** 主人给这台设备要一把 node 令牌（名字 <这把 owner 令牌的名字>-node，换掉旧的）：手机 App 开「设备节点」时用。 */
   | { id: number; type: "node-token" }
+  /** 主人在控制台「添加设备」：生成一次性配对码（和 pnpm gateway pair 一样，10 分钟、用一次）。 */
+  | { id: number; type: "pair-device"; name: string }
   /** node：报上能力（devices.ts）；回调用结果。 */
   | { type: "node/advertise"; capabilities: unknown }
   | NodeResult
@@ -346,6 +349,10 @@ export async function serveGateway(
     if (m.type === "history") {
       if (!ID.test(m.persona) || !ID.test(m.thread)) throw new Error("history 要 persona 和 thread");
       return readHistory(home.dataDir, m.persona, m.thread, m.before, m.limit);
+    }
+    if (m.type === "pair-device") {
+      if (!home.dataDir) throw new Error("这个网关不能配对");
+      return { code: createPairing(home.dataDir, String(m.name)) };
     }
     if (m.type === "node-token") {
       const name = `${c.name}-node`;

@@ -33,14 +33,12 @@ describe("console static files", () => {
     await home.stop();
   });
 
-  it("the shipped console's scripts parse as modules and only import same-origin files", async () => {
+  it("the shipped console has no inline scripts and the service worker loads nothing remote", async () => {
     const { readFile } = await import("node:fs/promises");
-    const dir = join(import.meta.dirname, "../../../apps/console/public");
-    for (const f of ["app.js", "sw.js"]) {
-      const src = await readFile(join(dir, f), "utf8");
-      expect(src).not.toMatch(/import[^;]*from\s+["']https?:/);
-      expect(src).not.toMatch(/eval\(|new Function/);
-    }
+    const dir = join(import.meta.dirname, "../../../apps/web");
+    const sw = await readFile(join(dir, "public/sw.js"), "utf8");
+    expect(sw).not.toMatch(/importScripts|import\s/);
+    expect(sw).not.toMatch(/eval\(|new Function/);
     const index = await readFile(join(dir, "index.html"), "utf8");
     expect(index).not.toMatch(/<script(?![^>]*src="\/)/); // 没有内联脚本（CSP 不许）
   });
