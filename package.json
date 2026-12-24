@@ -22,7 +22,8 @@
     "day-eval": "tsx apps/day-eval/src/main.ts",
     "desktop:dev": "pnpm --filter @retinuum/desktop dev",
     "desktop:build": "pnpm --filter @retinuum/desktop build",
-    "typecheck:mobile": "pnpm --filter @retinuum/mobile typecheck"
+    "typecheck:mobile": "pnpm --filter @retinuum/mobile typecheck",
+    "typecheck:web": "tsc -p apps/web"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

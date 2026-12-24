@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+}
+
+/* 语义色：亮暗两套，组件只用这些名字 */
+:root {
+  --bg: #ffffff;
+  --sidebar: #f7f7f6;
+  --surface: #f3f3f2;
+  --surface-2: #ebebea;
+  --line: #e6e6e4;
+  --fg: #1b1b1a;
+  --fg-2: #5f5f5c;
+  --fg-3: #94948f;
+  --accent: #2f6bff;
+  --warn-bg: #fff7ec;
+  --warn-line: #f6dfbd;
+}
+.dark {
+  --bg: #161616;
+  --sidebar: #1d1d1d;
+  --surface: #242424;
+  --surface-2: #2e2e2e;
+  --line: #2f2f2f;
+  --fg: #ececea;
+  --fg-2: #a9a9a5;
+  --fg-3: #77776f;
+  --accent: #5b8cff;
+  --warn-bg: #2a2219;
+  --warn-line: #4a3a24;
+}
+html, body, #root { height: 100%; }
+body { background: var(--bg); color: var(--fg); -webkit-font-smoothing: antialiased; }
+
+.md { line-height: 1.7; font-size: 15px; }
+.md h3 { font-weight: 600; font-size: 15px; margin: 14px 0 6px; }
+.md p { margin: 6px 0; }
+.md ul { list-style: disc; padding-left: 20px; margin: 6px 0; }
+.md ol { list-style: decimal; padding-left: 20px; margin: 6px 0; }
+.md li { margin: 3px 0; }
+.md code { font-family: var(--font-mono); font-size: 13px; background: var(--surface-2); padding: 1px 5px; border-radius: 6px; }
+.md a { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--fg-3); }
+.md strong { font-weight: 600; }
