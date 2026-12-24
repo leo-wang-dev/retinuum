@@ -348,9 +348,18 @@ function Login({ error }) {
   return html`<main>
     <h2>Retinuum</h2>
     ${error && html`<p>${error}</p>`}
-    <p class="mute">用配对链接打开（<code>pnpm gateway pair --name 这台设备</code>），或者贴令牌：</p>
-    <form class="row" onSubmit=${(e) => (e.preventDefault(), localStorage.setItem(TOKEN, t.trim()), location.replace("/"))}>
-      <input type="password" value=${t} onInput=${(e) => setT(e.target.value)} placeholder="令牌" />
+    <p class="mute">贴配对链接（<code>pnpm gateway pair --name 这台设备</code> 打出来的）或令牌：</p>
+    <form
+      class="row"
+      onSubmit=${async (e) => {
+        e.preventDefault();
+        const v = t.trim();
+        const code = /\/pair#(.+)$/.exec(v)?.[1];
+        // 贴的是配对链接：拿码换令牌；换不成就留在这页，不把链接当令牌存
+        if (code ? await pair(code) : (localStorage.setItem(TOKEN, v), true)) location.replace("/");
+      }}
+    >
+      <input type="password" value=${t} onInput=${(e) => setT(e.target.value)} placeholder="配对链接或令牌" />
       <button class="primary">进</button>
     </form>
   </main>`;
@@ -419,13 +428,17 @@ function App() {
   </div>`;
 }
 
-async function pair() {
-  const code = location.hash.slice(1);
-  history.replaceState(null, "", "/"); // 码别留在地址栏和历史里
+/** 一次性配对码换这台设备的令牌；成功返回 true。 */
+async function pair(code) {
   const res = await fetch("/pair", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }) });
-  if (!res.ok) return alert((await res.json().catch(() => ({}))).error ?? "配对没成功");
+  if (!res.ok) return alert((await res.json().catch(() => ({}))).error ?? "配对没成功"), false;
   localStorage.setItem(TOKEN, (await res.json()).token);
+  return true;
 }
 
-if (location.pathname === "/pair" && location.hash.length > 1) await pair();
+if (location.pathname === "/pair" && location.hash.length > 1) {
+  const code = location.hash.slice(1);
+  history.replaceState(null, "", "/"); // 码别留在地址栏和历史里
+  await pair(code);
+}
 render(html`<${App} />`, document.getElementById("app"));
