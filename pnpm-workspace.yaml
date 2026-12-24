@@ -4,3 +4,5 @@ packages:
 allowBuilds:
   esbuild: true
   protobufjs: false
+minimumReleaseAgeExclude:
+  - vite@8.4.6

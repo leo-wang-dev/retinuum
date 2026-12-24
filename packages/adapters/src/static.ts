@@ -1,5 +1,5 @@
 /**
- * 控制台的静态文件（apps/console/public），网关在 / 下提供。只读这个目录里的普通文件，
+ * 控制台的静态文件（apps/web 构建出的 dist），网关在 / 下提供。只读这个目录里的普通文件，
  * 带 CSP（只许同源脚本、不许被别的页面嵌）；index.html 不缓存（新版本协议对得上），带 hash 的资源长缓存。
  */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -37,7 +37,7 @@ export function staticRoute(dir: string): Route {
       "content-security-policy": CSP,
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
-      "cache-control": /\.[0-9a-f]{8,}\./.test(real) ? "public, max-age=31536000, immutable" : "no-cache",
+      "cache-control": /\.[0-9a-f]{8,}\./.test(real) || real.startsWith(join(root, "assets") + sep) ? "public, max-age=31536000, immutable" : "no-cache",
     });
     ctx.res.end(ctx.req.method === "HEAD" ? undefined : readFileSync(real));
     return true;

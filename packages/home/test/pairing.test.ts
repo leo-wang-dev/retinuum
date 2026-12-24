@@ -65,3 +65,32 @@ describe("device pairing", () => {
     await home.stop();
   });
 });
+
+describe("pair-device over the gateway", () => {
+  it("only the owner can mint a pairing code, and the code works once", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-pair-"));
+    const home = await startHome({ data, ownerId: "leo", llm: { modelId: "f", contextWindow: 1e5, maxOutput: 1000, call: async () => fauxAssistantMessage("好") } });
+    const clients = openClients(data, "owner-token");
+    const gw = await serveGateway(home, { token: "owner-token", clients, routes: [pairRoute(data, clients)] });
+    const url = `ws://127.0.0.1:${gw.port}`;
+    const ask = (token: string, msg: object) =>
+      new Promise<any>((ok) => {
+        const ws = new WebSocket(url);
+        ws.onopen = () => ws.send(JSON.stringify({ type: "hello", token }));
+        ws.onmessage = (m) => {
+          const x = JSON.parse(String(m.data));
+          if (x.type === "ready") ws.send(JSON.stringify({ id: 1, ...msg }));
+          if (x.type === "reply") (ws.close(), ok(x));
+        };
+      });
+    const r = await ask("owner-token", { type: "pair-device", name: "ipad" });
+    expect(r.ok).toBe(true);
+    const base = `http://127.0.0.1:${gw.port}`;
+    expect((await fetch(`${base}/pair`, { method: "POST", body: JSON.stringify({ code: r.value.code }) })).status).toBe(200);
+    expect((await fetch(`${base}/pair`, { method: "POST", body: JSON.stringify({ code: r.value.code }) })).status).toBe(401);
+    const adapter = clients.add("mcp", "adapter", { threadPrefix: "mcp-", trust: "owner" });
+    expect((await ask(adapter, { type: "pair-device", name: "evil" })).ok).toBe(false);
+    await gw.close();
+    await home.stop();
+  });
+});

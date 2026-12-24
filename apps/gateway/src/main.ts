@@ -13,11 +13,11 @@
  * HTTP 接口（同一个端口，令牌用上面 clients 建的）：/hooks/<名字>、/v1/models、/v1/chat/completions（OpenAI 兼容）、
  *   /.well-known/agent-card.json + /a2a（A2A；对端建成访客：clients add peerX --prefix peerX- --trust visitor）
  * 手机 App（apps/mobile）的通知走 APNs 直连：RETINUUM_APNS_KEY_FILE/_KEY_ID/_TEAM_ID/_TOPIC（+ _ENV=production），见 docs/block12-decisions.md。
- * 控制台：网关在 / 提供（apps/console/public）。手机用要 HTTPS：tailscale serve --bg --https=443 http://127.0.0.1:7421
+ * 控制台：网关在 / 提供（apps/web 构建出的 dist；pnpm gateway 会先构建）。手机用要 HTTPS：tailscale serve --bg --https=443 http://127.0.0.1:7421
  * 同一个数据目录只能开一个（data/home.lock）。交给守护进程（pm2、systemd）时让它直接跑 node/tsx，
  * 不要经过 pnpm/npx：只杀到外壳的话真正的网关还活着。
  */
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -103,7 +103,8 @@ home.subscribe((e) => {
 });
 const token = gatewayToken(data);
 const clients = openClients(data, token);
-const consoleDir = join(import.meta.dirname, "../../console/public");
+const consoleDir = join(import.meta.dirname, "../../web/dist");
+if (!existsSync(join(consoleDir, "index.html"))) console.error("控制台还没构建：运行 pnpm build:web（pnpm gateway 会自动构建）");
 // 推送：Web Push 一直开（没订阅就什么都不发）；ntfy 配了主题才发
 const push = startPush(home, { data, subject: process.env.RETINUUM_PUSH_SUBJECT, ntfyUrl: process.env.RETINUUM_NTFY_URL, consoleUrl: process.env.RETINUUM_CONSOLE_URL, log: (s) => console.error(s) });
 // APNs（手机 App 的通知）：配了 RETINUUM_APNS_* 才开；路由要排在 push.route 前面（它接管 /push/ 下其余的地址）
