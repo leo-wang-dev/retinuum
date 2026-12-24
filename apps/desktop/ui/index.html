@@ -4,17 +4,25 @@
 <meta charset="utf-8">
 <title>Retinuum</title>
 <style>
-  body { font: 15px/1.6 -apple-system, "PingFang SC", sans-serif; background: #1f2328; color: #e6e6e6; display: grid; place-items: center; height: 100vh; margin: 0; }
-  form { width: min(480px, 90vw); }
-  input { width: 100%; box-sizing: border-box; padding: 8px 10px; font: inherit; border-radius: 6px; border: 1px solid #555; background: #111; color: inherit; }
-  button { margin-top: 12px; padding: 8px 18px; font: inherit; border-radius: 6px; border: 0; background: #e6e6e6; color: #1f2328; cursor: pointer; }
-  .mute { color: #999; font-size: 13px; }
-  #err { color: #ff8080; }
+  :root { color-scheme: light dark; --bg: #fff; --fg: #1a1a1a; --fg2: #6b6b6b; --line: #e6e6e4; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #161616; --fg: #ececea; --fg2: #a9a9a5; --line: #2f2f2f; } }
+  body { font: 15px/1.6 -apple-system, "PingFang SC", sans-serif; background: var(--bg); color: var(--fg); display: grid; place-items: center; height: 100vh; margin: 0; -webkit-font-smoothing: antialiased; }
+  form { width: min(380px, 88vw); display: flex; flex-direction: column; align-items: center; text-align: center; gap: 14px; }
+  .orb { width: 72px; height: 72px; border-radius: 50%; background: radial-gradient(circle at 30% 22%, rgba(255,255,255,.75), transparent 28%), radial-gradient(circle at 30% 30%, #9db8ff, transparent 55%), radial-gradient(circle at 72% 75%, #8b5cf6, transparent 60%), #3b5bdb; box-shadow: 0 0 28px rgba(91,140,255,.35); animation: spin 9s linear infinite; }
+  @keyframes spin { to { rotate: 360deg; } }
+  @media (prefers-reduced-motion: reduce) { .orb { animation: none; } }
+  h2 { margin: 4px 0 0; font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
+  input { width: 100%; box-sizing: border-box; padding: 9px 12px; font: inherit; font-size: 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); color: inherit; outline: none; }
+  input:focus { border-color: var(--fg2); }
+  button { width: 100%; padding: 9px 18px; font: inherit; font-size: 14px; font-weight: 500; border-radius: 12px; border: 0; background: var(--fg); color: var(--bg); cursor: pointer; }
+  .mute { color: var(--fg2); font-size: 13px; margin: 0; }
+  #err { color: #d64040; font-size: 13px; margin: 0; }
 </style>
 <script type="module" src="setup.js"></script>
 </head>
 <body>
 <form id="f">
+  <div class="orb"></div>
   <h2>连接网关</h2>
   <p class="mute">填网关地址；也可以直接贴 <code>pnpm gateway pair --name 这台电脑</code> 打出来的配对链接，一步配好。</p>
   <input id="url" value="http://127.0.0.1:7421" autofocus spellcheck="false">
