@@ -107,7 +107,8 @@ describe("basic tools", () => {
   });
 
   it("bash timeout is an error and kills the whole process group", async () => {
-    const r = await bash.execute({ command: "sleep 30 & echo $! > child.pid; wait", timeout_ms: 300 }, ctx);
+    // 超时给 2 秒：bash -lc 是登录 shell，忙的 CI 上光启动就可能过 300ms，孙进程号还没写下来就被杀了
+    const r = await bash.execute({ command: "sleep 30 & echo $! > child.pid; wait", timeout_ms: 2000 }, ctx);
     expect(r.isError).toBe(true);
     expect(text(r)).toMatch(/timed out/i);
     const childPid = Number(await readFile(join(ctx.cwd, "child.pid"), "utf8"));
