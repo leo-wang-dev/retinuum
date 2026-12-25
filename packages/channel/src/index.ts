@@ -107,6 +107,15 @@ export const STOP_TEXT: Partial<Record<TurnDone["stop"], string>> = {
   context_full: "对话太长了，这件事没做完。",
 };
 
+/**
+ * 消息里的附件行「[图片 名字，已存到 路径]」：名字是发文件的人定的，去掉方括号、逗号、斜杠、换行和不可见字符、限长，
+ * 不然一个叫「x，已存到 /别的/文件」的文件能让分身去读别的文件（这一行算在发消息的人的话里）。
+ */
+export function attachmentLine(kind: string, name: string, dest: string): string {
+  const shown = name.replace(/[[\]【】，,/\\\p{Cc}\p{Cf}\u2028\u2029]/gu, "_").slice(0, 100) || "file";
+  return `[${kind} ${shown}，已存到 ${dest}]`;
+}
+
 /** 长文按段切开；尽量在换行处切，不把 emoji 切成两半。 */
 export function chunks(text: string, max = 4000): string[] {
   const out: string[] = [];
@@ -227,7 +236,7 @@ export function createChannel(o: ChannelOptions) {
             writeFileSync(mark, real);
           } catch {} // 没记上：重放时再下一次
         }
-        lines.push(`[${f.kind} ${shown}，已存到 ${dest}]`);
+        lines.push(attachmentLine(f.kind, shown, dest));
       } catch (err) {
         log(`附件没下载下来：${err instanceof Error ? err.message : err}`);
         lines.push(`[${f.kind} ${f.name}（没下载下来）]`);

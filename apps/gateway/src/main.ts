@@ -22,7 +22,7 @@ import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { createLlmClient, loadModels, resolveModel } from "@retinuum/core";
-import { a2aRoute, addHook, apnsConfigFromEnv, openaiRoute, readHooks, removeHook, startApns, startPush, staticRoute, webhookRoute, type HookSignature } from "@retinuum/adapters";
+import { a2aRoute, addHook, apnsConfigFromEnv, bailianTranscriber, openaiRoute, readHooks, removeHook, startApns, startPush, staticRoute, uploadRoute, webhookRoute, type HookSignature } from "@retinuum/adapters";
 import { bootOptions, createDevices, createPairing, gatewayToken, openClients, pairRoute, serveGateway, startHome, type ClientRole } from "@retinuum/home";
 import qrcode from "qrcode-terminal";
 
@@ -110,7 +110,9 @@ const push = startPush(home, { data, subject: process.env.RETINUUM_PUSH_SUBJECT,
 // APNs（手机 App 的通知）：配了 RETINUUM_APNS_* 才开；路由要排在 push.route 前面（它接管 /push/ 下其余的地址）
 const apnsConfig = apnsConfigFromEnv();
 const apns = apnsConfig && startApns(home, { ...apnsConfig, data, sign: push.sign, log: (s) => console.error(s) });
-const gw = await serveGateway(home, { token, port: Number(values.port), host: values.host, clients, devices, routes: [webhookRoute(data), openaiRoute(), a2aRoute(), pairRoute(data, clients), ...(apns ? [apns.route] : []), push.route, staticRoute(consoleDir)] });
+// 控制台的语音输入：有百炼的 key 就用百炼识别（模型可用 RETINUUM_ASR_MODEL 换）
+const asr = process.env.DASHSCOPE_API_KEY ? bailianTranscriber(process.env.DASHSCOPE_API_KEY, process.env.RETINUUM_ASR_MODEL) : undefined;
+const gw = await serveGateway(home, { token, port: Number(values.port), host: values.host, clients, devices, routes: [webhookRoute(data), openaiRoute(), a2aRoute(), pairRoute(data, clients), ...(apns ? [apns.route] : []), push.route, uploadRoute(data, { transcribe: asr }), staticRoute(consoleDir)] });
 console.log(`Retinuum 网关 · ${values.model} · 数据 ${data} · ws://${values.host}:${gw.port} · 长期记忆 ${home.memory ? "开" : "关"} · 沙箱 ${home.sandbox ? "开" : "关"}`);
 
 let stopping = false;

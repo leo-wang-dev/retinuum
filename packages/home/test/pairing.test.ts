@@ -94,3 +94,44 @@ describe("pair-device over the gateway", () => {
     await home.stop();
   });
 });
+
+describe("devices and revoke over the gateway", () => {
+  it("the owner lists tokens without hashes and revokes one; its live connection is dropped", async () => {
+    const data = await mkdtemp(join(tmpdir(), "rt-revoke-"));
+    const home = await startHome({ data, ownerId: "leo", llm: { modelId: "f", contextWindow: 1e5, maxOutput: 1000, call: async () => fauxAssistantMessage("好") } });
+    const clients = openClients(data, "owner-token");
+    const phone = clients.add("iphone", "owner");
+    const gw = await serveGateway(home, { token: "owner-token", clients });
+    const url = `ws://127.0.0.1:${gw.port}`;
+    const open = (token: string) =>
+      new Promise<{ ws: WebSocket; closed: Promise<number>; ask: (msg: object) => Promise<any> }>((ok) => {
+        const ws = new WebSocket(url);
+        let n = 0;
+        const waiting = new Map<number, (x: any) => void>();
+        const closed = new Promise<number>((c) => (ws.onclose = (e) => c(e.code)));
+        ws.onopen = () => ws.send(JSON.stringify({ type: "hello", token }));
+        ws.onmessage = (m) => {
+          const x = JSON.parse(String(m.data));
+          if (x.type === "ready") ok({ ws, closed, ask: (msg) => new Promise((r) => (waiting.set(++n, r), ws.send(JSON.stringify({ id: n, ...msg })))) });
+          if (x.type === "reply") waiting.get(x.id)?.(x);
+        };
+      });
+    const me = await open("owner-token");
+    const it = await open(phone);
+    const list = (await me.ask({ type: "devices" })).value;
+    expect(list.map((d: any) => d.name)).toContain("iphone");
+    expect(JSON.stringify(list)).not.toContain("hash");
+    expect((await it.ask({ type: "devices" })).ok).toBe(true); // 设备也是主人
+    expect((await me.ask({ type: "revoke", name: "iphone" })).value).toEqual({ revoked: true });
+    expect(await it.closed).toBe(4003);
+    expect((await me.ask({ type: "devices" })).value.map((d: any) => d.name)).not.toContain("iphone");
+    expect((await me.ask({ type: "revoke", name: "nobody" })).value).toEqual({ revoked: false });
+    const adapter = await open(clients.add("mcp", "adapter", { threadPrefix: "mcp-", trust: "owner" }));
+    expect((await adapter.ask({ type: "devices" })).ok).toBe(false);
+    expect((await adapter.ask({ type: "revoke", name: "mcp" })).ok).toBe(false);
+    adapter.ws.close();
+    me.ws.close();
+    await gw.close();
+    await home.stop();
+  });
+});

@@ -35,6 +35,9 @@ export type ClientMsg =
   | { id: number; type: "node-token" }
   /** 主人在控制台「添加设备」：生成一次性配对码（和 pnpm gateway pair 一样，10 分钟、用一次）。 */
   | { id: number; type: "pair-device"; name: string }
+  /** 主人在控制台看所有令牌（设备、渠道连接器等；不含哈希），吊销其中一个（正连着的立刻断开）。 */
+  | { id: number; type: "devices" }
+  | { id: number; type: "revoke"; name: string }
   /** node：报上能力（devices.ts）；回调用结果。 */
   | { type: "node/advertise"; capabilities: unknown }
   | NodeResult
@@ -353,6 +356,13 @@ export async function serveGateway(
     if (m.type === "pair-device") {
       if (!home.dataDir) throw new Error("这个网关不能配对");
       return { code: createPairing(home.dataDir, String(m.name)) };
+    }
+    if (m.type === "devices") return clients.list().map(({ name, role, scope, created }) => ({ name, role, created, ...(scope ? { threadPrefix: scope.threadPrefix } : {}) }));
+    if (m.type === "revoke") {
+      if (typeof m.name !== "string") throw new Error("revoke 要 name");
+      const ok = clients.revoke(m.name);
+      for (const [ws, c] of who) if (revoked(clients.list(), c)) ws.close(4003, "revoked");
+      return { revoked: ok };
     }
     if (m.type === "node-token") {
       const name = `${c.name}-node`;
