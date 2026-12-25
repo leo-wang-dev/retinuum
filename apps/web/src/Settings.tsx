@@ -356,7 +356,22 @@ function Devices({ gw, self }: { gw: Gateway; self: string }) {
   const [link, setLink] = useState("");
   const [msg, setMsg] = useState("");
   const [push, setPush] = useState("");
-  useEffect(() => void gw.call<Conn[]>({ type: "clients" }).then(setConns, () => {}), []);
+  const [all, setAll] = useState<{ name: string; role: string; created: string; threadPrefix?: string }[]>([]);
+  const load = () => Promise.all([gw.call<Conn[]>({ type: "clients" }), gw.call({ type: "devices" })]).then(([c, d]) => (setConns(c), setAll(d)), (e) => setMsg(errText(e)));
+  useEffect(() => void load(), []);
+  const revoke = async (n: string) => {
+    const me = n === self;
+    if (!confirm(me ? `吊销「${n}」就是这台设备：会马上退出登录，要重新配对才能进来。继续？` : `吊销「${n}」？它会马上断开，令牌作废，要重新配对才能再连。`)) return;
+    try {
+      if (me) localStorage.removeItem(TOKEN);
+      await gw.call({ type: "revoke", name: n }).catch(() => {}); // 吊的是自己时连接先断，收不到回复
+      if (me) return location.replace("/");
+      setMsg(`已吊销 ${n}`);
+      void load();
+    } catch (x) {
+      setMsg(errText(x));
+    }
+  };
   const add = async (e: FormEvent) => {
     e.preventDefault();
     if (name.trim() === self) return setMsg("这是现在这台设备的名字：用它配对会把这台顶下线。换个名字。");
@@ -383,13 +398,38 @@ function Devices({ gw, self }: { gw: Gateway; self: string }) {
       setPush(`开不了：${errText(x)}（iPhone 要先「添加到主屏幕」，并且要 HTTPS）`);
     }
   };
-  const owners = conns.filter((c) => c.role === "owner");
+  const online = (n: string) => conns.some((c) => c.name === n);
+  const owners = all.filter((d) => d.role === "owner");
+  // <设备>-node 是设备的「能力」令牌（位置、剪贴板等），跟着设备走，不单列
+  const others = all.filter((d) => d.role !== "owner" && !(d.role === "node" && owners.some((o) => d.name === `${o.name}-node`)));
+  const row = (d: (typeof all)[number], sub: string) => (
+    <Row
+      key={d.name}
+      title={
+        <span className="flex items-center gap-2">
+          {d.name}
+          {d.name === self && <span className="rounded-full bg-[var(--surface-2)] px-2 text-[11px] text-[var(--fg-2)]">这台</span>}
+        </span>
+      }
+      sub={`${sub} · ${new Date(d.created).toLocaleDateString("zh-CN")} 加的`}
+      right={
+        <div className="flex items-center gap-3">
+          <Dot on={online(d.name)} text={online(d.name) ? "在线" : "不在线"} />
+          <button className="text-[13px] text-[#d64040]" onClick={() => void revoke(d.name)}>
+            吊销
+          </button>
+        </div>
+      }
+    />
+  );
+  const ROLE: Record<string, string> = { adapter: "接入", node: "设备能力" };
   return (
     <div className="py-2">
-      <div className="pb-1 text-[13px] text-[var(--fg-2)]">现在连着的</div>
-      {owners.map((c, i) => (
-        <Row key={i} title={c.name} sub={`连上于 ${new Date(c.since).toLocaleString("zh-CN", { hour12: false })}`} right={<Dot on text="在线" />} />
-      ))}
+      <div className="pb-1 text-[13px] text-[var(--fg-2)]">你的设备</div>
+      {!owners.some((d) => d.name === self) && <Row title={<span className="flex items-center gap-2">{self === "owner" ? "主令牌" : self}<span className="rounded-full bg-[var(--surface-2)] px-2 text-[11px] text-[var(--fg-2)]">这台</span></span>} sub={self === "owner" ? "用的是网关的主令牌（data/gateway.token），不能在这里吊销" : undefined} right={<Dot on text="在线" />} />}
+      {owners.map((d) => row(d, "设备"))}
+      {others.length > 0 && <div className="pb-1 pt-5 text-[13px] text-[var(--fg-2)]">接入的渠道和插件</div>}
+      {others.map((d) => row(d, `${ROLE[d.role] ?? d.role}${d.threadPrefix ? ` · 对话前缀 ${d.threadPrefix}` : ""}`))}
       <div className="mt-6 rounded-2xl border border-[var(--line)] p-4">
         <div className="mb-3 text-[14px] font-medium">添加设备</div>
         {link ? (

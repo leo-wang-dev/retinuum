@@ -1,9 +1,10 @@
 // 一条对话：历史 + 实时事件 → 你的消息、分身的回复（工具步骤折成一行）、审批卡、停下的原因。
-import { ArrowUp, ChevronRight, Globe, Menu, ShieldCheck, Sparkles, Square, Wrench } from "lucide-react";
+import { ArrowUp, Check, ChevronRight, FileText, Globe, Image, Loader2, Menu, Mic, Paperclip, Plus, ShieldCheck, Sparkles, Square, Wrench, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { Approval, Ev, Gateway, Key } from "./gateway.ts";
+import { startRecording, MAX_SECONDS, type Recording } from "./audio.ts";
+import { TOKEN, type Approval, type Ev, type Gateway, type Key } from "./gateway.ts";
 import { Orb } from "./Orb.tsx";
 import { btnMain, btnSoft, Card, cx, IconButton, short, when } from "./ui.tsx";
 
@@ -34,6 +35,9 @@ const STOP_LABEL: Record<string, string> = {
   aborted: "你让它停了",
   context_full: "对话太长了",
 };
+
+// 附件在消息里是一行「[图片 名字，已存到 路径]」（和渠道收到的附件一样）：显示成小卡片
+const FILE_LINE = /^\[(图片|文件|语音|视频) (.+?)，已存到 (.+)\]$/gm;
 
 type Step = { name: string; args: unknown };
 type Block =
@@ -138,42 +142,173 @@ function ApprovalCard({ b, pending, gw }: { b: Extract<Block, { kind: "approval"
   );
 }
 
-function Composer({ placeholder, busy, onSend, onStop }: { placeholder: string; busy: boolean; onSend: (t: string) => Promise<boolean>; onStop: () => void }) {
+type Att = { id: number; name: string; line?: string; err?: string };
+let attSeq = 0;
+const authHeader = () => ({ authorization: `Bearer ${localStorage.getItem(TOKEN)}` });
+
+async function postJson(path: string, body: Blob): Promise<any> {
+  const r = await fetch(path, { method: "POST", headers: authHeader(), body });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error ?? `出错了（${r.status}）`);
+  return j;
+}
+
+function Composer({ persona, placeholder, busy, onSend, onStop }: { persona: string; placeholder: string; busy: boolean; onSend: (t: string) => Promise<boolean>; onStop: () => void }) {
   const [draft, setDraft] = useState("");
+  const [atts, setAtts] = useState<Att[]>([]);
+  const [rec, setRec] = useState<{ r: Recording; t0: number }>();
+  const [secs, setSecs] = useState(0);
+  const [hearing, setHearing] = useState(false);
+  const [err, setErr] = useState("");
+  const [drag, setDrag] = useState(false);
   const ta = useRef<HTMLTextAreaElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const el = ta.current;
     if (el) (el.style.height = "auto"), (el.style.height = `${Math.min(el.scrollHeight, 180)}px`);
   }, [draft]);
+  // 录音计时；到上限自动停
+  useEffect(() => {
+    if (!rec) return;
+    const t = setInterval(() => {
+      const s = Math.floor((Date.now() - rec.t0) / 1000);
+      setSecs(s);
+      if (s >= MAX_SECONDS) void finish();
+    }, 250);
+    return () => clearInterval(t);
+  }, [rec]);
+  // 离开这条对话时还在录：丢掉（只在卸载时；点「说完了」时 rec 变了不能算）
+  const live = useRef<Recording>(undefined);
+  live.current = rec?.r;
+  useEffect(() => () => live.current?.cancel(), []);
+
+  const upload = (files: FileList | File[]) => {
+    for (const f of files) {
+      const id = ++attSeq;
+      setAtts((a) => [...a, { id, name: f.name || "粘贴的图片.png" }]);
+      postJson(`/upload?persona=${encodeURIComponent(persona)}&name=${encodeURIComponent(f.name || "粘贴的图片.png")}`, f).then(
+        (j) => setAtts((a) => a.map((x) => (x.id === id ? { ...x, line: j.line } : x))),
+        (e) => setAtts((a) => a.map((x) => (x.id === id ? { ...x, err: (e as Error).message } : x))),
+      );
+    }
+  };
+  const record = async () => {
+    setErr("");
+    try {
+      setRec({ r: await startRecording(), t0: Date.now() });
+      setSecs(0);
+    } catch (e) {
+      setErr((e as Error).name === "NotAllowedError" ? "没有麦克风权限" : (e as Error).message);
+    }
+  };
+  const finish = async () => {
+    if (!rec) return;
+    const r = rec.r;
+    setRec(undefined);
+    setHearing(true);
+    try {
+      const { text } = await postJson("/transcribe", await r.stop());
+      if (text) setDraft((d) => (d.trim() ? `${d.trimEnd()} ${text}` : text));
+      else setErr("没听清，再说一次？");
+      ta.current?.focus();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setHearing(false);
+    }
+  };
+  const uploading = atts.some((a) => !a.line && !a.err);
+  const ready = atts.filter((a) => a.line);
+  const canSend = (draft.trim() || ready.length) && !uploading && !rec && !hearing;
   const send = async () => {
-    const t = draft.trim();
-    if (!t) return;
+    if (!canSend) return;
+    const t = [draft.trim(), ...ready.map((a) => a.line)].filter(Boolean).join("\n");
+    const keep = { draft, atts };
     setDraft("");
-    if (!(await onSend(t))) setDraft(t);
+    setAtts([]);
+    if (!(await onSend(t))) setDraft(keep.draft), setAtts(keep.atts);
   };
   return (
     <div className="mx-auto w-full max-w-[760px] px-3 pb-[max(env(safe-area-inset-bottom),16px)] sm:px-4">
-      <div className="flex items-end gap-2 rounded-[26px] border border-[var(--line)] bg-[var(--bg)] py-2 pl-4 pr-2 shadow-[0_2px_12px_rgba(0,0,0,0.05)]">
-        <textarea
-          ref={ta}
-          rows={1}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) e.preventDefault(), void send();
-          }}
-          placeholder={placeholder}
-          className="max-h-[180px] flex-1 resize-none bg-transparent py-1.5 text-[15px] outline-none placeholder:text-[var(--fg-3)]"
-        />
-        {busy && !draft.trim() ? (
-          <button aria-label="停下" title="停下" onClick={onStop} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--fg)] text-[var(--bg)]">
-            <Square size={12} fill="currentColor" />
-          </button>
-        ) : (
-          <button aria-label="发送" title="发送（Enter；换行 Shift+Enter）" disabled={!draft.trim()} onClick={() => void send()} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--fg)] text-[var(--bg)] disabled:opacity-30">
-            <ArrowUp size={17} />
-          </button>
+      {err && <div className="pb-2 text-center text-[12.5px] text-[#d64040]">{err}</div>}
+      <div
+        onDragOver={(e) => (e.preventDefault(), setDrag(true))}
+        onDragLeave={() => setDrag(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDrag(false);
+          if (e.dataTransfer.files.length) upload(e.dataTransfer.files);
+        }}
+        className={cx("rounded-[26px] border bg-[var(--bg)] py-2 pl-2 pr-2 shadow-[0_2px_12px_rgba(0,0,0,0.05)] transition", drag ? "border-[var(--accent)]" : "border-[var(--line)]")}
+      >
+        {atts.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 px-2 pb-2 pt-1">
+            {atts.map((a) => (
+              <span key={a.id} className={cx("flex max-w-[240px] items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[12.5px]", a.err ? "border-[#f3c4c4] text-[#d64040]" : "border-[var(--line)] bg-[var(--surface)]")} title={a.err}>
+                {a.line || a.err ? <Paperclip size={12} className="shrink-0" /> : <Loader2 size={12} className="shrink-0 animate-spin" />}
+                <span className="truncate">{a.name}</span>
+                {a.err && <span className="shrink-0">没传上</span>}
+                <button aria-label="去掉" onClick={() => setAtts((x) => x.filter((y) => y.id !== a.id))} className="shrink-0 text-[var(--fg-3)] hover:text-[var(--fg)]">
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+          </div>
         )}
+        <div className="flex items-end gap-1">
+          <input ref={picker} type="file" multiple hidden onChange={(e) => (e.target.files && upload(e.target.files), (e.target.value = ""))} />
+          <IconButton label="附件" onClick={() => picker.current?.click()}>
+            <Plus size={19} />
+          </IconButton>
+          {rec ? (
+            <div className="flex flex-1 items-center gap-2 py-1.5 text-[14px]">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-[#e5484d]" />
+              在听… {Math.floor(secs / 60)}:{String(secs % 60).padStart(2, "0")}
+              <button onClick={() => (rec.r.cancel(), setRec(undefined))} className="ml-auto text-[13px] text-[var(--fg-2)] hover:text-[var(--fg)]">
+                取消
+              </button>
+            </div>
+          ) : (
+            <textarea
+              ref={ta}
+              rows={1}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onPaste={(e) => {
+                const files = [...e.clipboardData.files];
+                if (files.length) e.preventDefault(), upload(files);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) e.preventDefault(), void send();
+              }}
+              placeholder={hearing ? "在识别…" : placeholder}
+              className="max-h-[180px] flex-1 resize-none bg-transparent px-1 py-1.5 text-[15px] outline-none placeholder:text-[var(--fg-3)]"
+            />
+          )}
+          {rec ? (
+            <button aria-label="说完了" title="说完了" onClick={() => void finish()} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#e5484d] text-white">
+              <Check size={17} />
+            </button>
+          ) : hearing ? (
+            <span className="flex h-8 w-8 items-center justify-center text-[var(--fg-2)]">
+              <Loader2 size={17} className="animate-spin" />
+            </span>
+          ) : (
+            <IconButton label="语音输入" onClick={() => void record()}>
+              <Mic size={18} />
+            </IconButton>
+          )}
+          {!rec &&
+            (busy && !canSend ? (
+              <button aria-label="停下" title="停下" onClick={onStop} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--fg)] text-[var(--bg)]">
+                <Square size={12} fill="currentColor" />
+              </button>
+            ) : (
+              <button aria-label="发送" title="发送（Enter；换行 Shift+Enter）" disabled={!canSend} onClick={() => void send()} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--fg)] text-[var(--bg)] disabled:opacity-30">
+                <ArrowUp size={17} />
+              </button>
+            ))}
+        </div>
       </div>
     </div>
   );
@@ -254,12 +389,21 @@ export function Chat({ gw, epoch, tkey, title, intro, pending, readOnly, onMenu,
           )}
           {lastTs && list.length > 0 && <div className="text-center text-[12px] text-[var(--fg-3)]">最近 {when(lastTs)}</div>}
           {list.map((b) => {
-            if (b.kind === "user")
+            if (b.kind === "user") {
+              const files = [...b.text.matchAll(FILE_LINE)];
+              const text = b.text.replace(FILE_LINE, "").trim();
               return (
-                <div key={b.k} className="flex justify-end">
-                  <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-3xl bg-[var(--surface-2)] px-4 py-2.5 text-[15px] leading-relaxed">{b.text}</div>
+                <div key={b.k} className="flex flex-col items-end gap-1.5">
+                  {files.map((f, i) => (
+                    <div key={i} title={f[3]} className="flex max-w-[82%] items-center gap-2 rounded-2xl border border-[var(--line)] px-3 py-2 text-[13.5px]">
+                      {f[1] === "图片" ? <Image size={16} className="shrink-0 text-[var(--fg-2)]" /> : f[1] === "语音" ? <Mic size={16} className="shrink-0 text-[var(--fg-2)]" /> : <FileText size={16} className="shrink-0 text-[var(--fg-2)]" />}
+                      <span className="truncate">{f[2]}</span>
+                    </div>
+                  ))}
+                  {text && <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-3xl bg-[var(--surface-2)] px-4 py-2.5 text-[15px] leading-relaxed">{text}</div>}
                 </div>
               );
+            }
             if (b.kind === "note")
               return (
                 <div key={b.k} className="text-center text-[12.5px] text-[var(--fg-3)]">
@@ -298,7 +442,7 @@ export function Chat({ gw, epoch, tkey, title, intro, pending, readOnly, onMenu,
       {readOnly ? (
         <div className="pb-5 text-center text-[12.5px] text-[var(--fg-3)]">这是 {title} 在别处的对话，只能看</div>
       ) : (
-        <Composer placeholder={`给${title}发消息`} busy={busy} onSend={send} onStop={() => void gw.call({ type: "abort", key: tkey }).catch(() => {})} />
+        <Composer persona={tkey.persona} placeholder={`给${title}发消息`} busy={busy} onSend={send} onStop={() => void gw.call({ type: "abort", key: tkey }).catch(() => {})} />
       )}
     </main>
   );
