@@ -9,6 +9,7 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { extname, join } from "node:path";
+import { attachmentLine } from "@retinuum/channel";
 import { threadWorkDir } from "@retinuum/core";
 import type { Route } from "@retinuum/home";
 
@@ -73,6 +74,6 @@ export function uploadRoute(data: string, o: { transcribe?: Transcribe } = {}): 
     if (realpathSync(dir) !== join(realpathSync(base), "files")) return ctx.json(500, { error: "附件目录不对" }), true;
     const dest = join(dir, `${Date.now()}-${randomBytes(3).toString("hex")}-${safeName(name)}`);
     writeFileSync(dest, body, { flag: "wx" });
-    return ctx.json(200, { line: `[${kindOf(name)} ${name.replace(/[\]\n\r]/g, "_")}，已存到 ${dest}]` }), true;
+    return ctx.json(200, { line: attachmentLine(kindOf(name), name, dest) }), true;
   };
 }

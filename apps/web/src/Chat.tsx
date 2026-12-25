@@ -201,8 +201,10 @@ function Composer({ persona, placeholder, busy, onSend, onStop }: { persona: str
       setErr((e as Error).name === "NotAllowedError" ? "没有麦克风权限" : (e as Error).message);
     }
   };
+  const stopping = useRef(false);
   const finish = async () => {
-    if (!rec) return;
+    if (!rec || stopping.current) return;
+    stopping.current = true;
     const r = rec.r;
     setRec(undefined);
     setHearing(true);
@@ -215,6 +217,7 @@ function Composer({ persona, placeholder, busy, onSend, onStop }: { persona: str
       setErr((e as Error).message);
     } finally {
       setHearing(false);
+      stopping.current = false;
     }
   };
   const uploading = atts.some((a) => !a.line && !a.err);
@@ -275,8 +278,9 @@ function Composer({ persona, placeholder, busy, onSend, onStop }: { persona: str
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onPaste={(e) => {
+                // Office 复制的一段字会同时带一张图：有文字就当文字粘
                 const files = [...e.clipboardData.files];
-                if (files.length) e.preventDefault(), upload(files);
+                if (files.length && !e.clipboardData.types.includes("text/plain")) e.preventDefault(), upload(files);
               }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) e.preventDefault(), void send();
@@ -299,7 +303,7 @@ function Composer({ persona, placeholder, busy, onSend, onStop }: { persona: str
             </IconButton>
           )}
           {!rec &&
-            (busy && !canSend ? (
+            (busy && !draft.trim() && !atts.length ? (
               <button aria-label="停下" title="停下" onClick={onStop} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--fg)] text-[var(--bg)]">
                 <Square size={12} fill="currentColor" />
               </button>

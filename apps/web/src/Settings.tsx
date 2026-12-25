@@ -359,16 +359,18 @@ function Devices({ gw, self }: { gw: Gateway; self: string }) {
   const [all, setAll] = useState<{ name: string; role: string; created: string; threadPrefix?: string }[]>([]);
   const load = () => Promise.all([gw.call<Conn[]>({ type: "clients" }), gw.call({ type: "devices" })]).then(([c, d]) => (setConns(c), setAll(d)), (e) => setMsg(errText(e)));
   useEffect(() => void load(), []);
-  const revoke = async (n: string) => {
+  const revoke = async (n: string, device: boolean) => {
     const me = n === self;
-    if (!confirm(me ? `吊销「${n}」就是这台设备：会马上退出登录，要重新配对才能进来。继续？` : `吊销「${n}」？它会马上断开，令牌作废，要重新配对才能再连。`)) return;
+    const after = device ? "要重新配对才能再连" : "要重新发令牌（pnpm gateway clients add）才能再接";
+    if (!confirm(me ? `吊销「${n}」就是这台设备：会马上退出登录，${after}。继续？` : `吊销「${n}」？它会马上断开，令牌作废，${after}。`)) return;
     try {
-      if (me) localStorage.removeItem(TOKEN);
-      await gw.call({ type: "revoke", name: n }).catch(() => {}); // 吊的是自己时连接先断，收不到回复
-      if (me) return location.replace("/");
-      setMsg(`已吊销 ${n}`);
+      const r = await gw.call<{ revoked: boolean }>({ type: "revoke", name: n });
+      if (me) return localStorage.removeItem(TOKEN), location.replace("/");
+      setMsg(r.revoked ? `已吊销 ${n}` : `没有 ${n}（可能已经吊销过了）`);
       void load();
     } catch (x) {
+      // 吊的是自己：网关先断开这条连接，收不到回复——这正说明吊上了
+      if (me && errText(x) === "断开了") return localStorage.removeItem(TOKEN), location.replace("/");
       setMsg(errText(x));
     }
   };
@@ -415,7 +417,7 @@ function Devices({ gw, self }: { gw: Gateway; self: string }) {
       right={
         <div className="flex items-center gap-3">
           <Dot on={online(d.name)} text={online(d.name) ? "在线" : "不在线"} />
-          <button className="text-[13px] text-[#d64040]" onClick={() => void revoke(d.name)}>
+          <button className="text-[13px] text-[#d64040]" onClick={() => void revoke(d.name, d.role !== "adapter")}>
             吊销
           </button>
         </div>

@@ -125,6 +125,11 @@ describe("devices and revoke over the gateway", () => {
     expect((await me.ask({ type: "revoke", name: "iphone" })).value).toEqual({ revoked: true });
     expect(await it.closed).toBe(4003);
     expect((await me.ask({ type: "devices" })).value.map((d: any) => d.name)).not.toContain("iphone");
+    expect((await me.ask({ type: "revoke", name: "nobody" })).value).toEqual({ revoked: false });
+    const adapter = await open(clients.add("mcp", "adapter", { threadPrefix: "mcp-", trust: "owner" }));
+    expect((await adapter.ask({ type: "devices" })).ok).toBe(false);
+    expect((await adapter.ask({ type: "revoke", name: "mcp" })).ok).toBe(false);
+    adapter.ws.close();
     me.ws.close();
     await gw.close();
     await home.stop();
